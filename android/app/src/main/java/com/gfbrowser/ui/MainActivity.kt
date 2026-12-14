@@ -309,7 +309,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStateCard() {
-        app.state.tabCount = runCatching { app.engine.listTabs().size }.getOrDefault(app.state.tabCount)
+        app.state.tabCount = app.state.tabCount.coerceAtLeast(1)
         stateTitle.text = if (app.state.title.isNotBlank()) app.state.title else app.state.url
         val relay = app.relayStatus()
         val battery = batteryPercent()
@@ -320,7 +320,7 @@ class MainActivity : AppCompatActivity() {
             ((info.totalMem - info.availMem) / (1024 * 1024)).toInt()
         }
         app.state.ramUsedMb = ram
-        app.state.relayConnected = app.relay?.isConnected == true
+        app.state.relayConnected = app.relayStatus() == "connected"
         val pausedText = if (app.state.paused) " · ⏸ PAUSED BY YOU" else ""
         stateMeta.text = "GF Mode: ${if (app.state.gfMode) "ON" else "OFF"}$pausedText · Relay: $relay · " +
             "API: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "OFF"} · " +
@@ -394,8 +394,7 @@ class MainActivity : AppCompatActivity() {
                 .putString(GfApp.KEY_RELAY_URL, url.ifBlank { null })
                 .putString(GfApp.KEY_RELAY_HMAC, key.ifBlank { null })
                 .apply()
-            app.relay?.stop()
-            app.relay = null
+            app.stopRelay()
             app.applyRuntimePreferences()
             toast("Relay settings saved")
             refreshSettings()

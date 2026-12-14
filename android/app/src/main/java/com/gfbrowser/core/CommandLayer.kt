@@ -500,7 +500,7 @@ class CommandLayer(
         val limit = (query["max_nodes"] ?: query["maxNodes"])?.toIntOrNull()?.coerceIn(1, 5000) ?: 2000
         val raw = engine.evaluate(SnapshotScripts.snapshot(limit)) ?: "{}"
         val parsed = runCatching { JSONObject(raw.toString()) }.getOrElse { JSONObject() }
-        val result = Responses.from(parsed)
+        val result: MutableMap<String, Any?> = Responses.from(parsed).toMutableMap()
         result["url"] = state.url
         result["title"] = state.title
         result["intervention"] = linkedMapOf("required" to state.intervention, "markers" to state.interventionMarkers)

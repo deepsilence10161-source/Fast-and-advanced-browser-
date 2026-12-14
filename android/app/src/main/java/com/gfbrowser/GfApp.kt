@@ -118,6 +118,12 @@ class GfApp : Application() {
         }
     }
 
+    /** Stops and clears the relay client (used from Settings when relay config changes). */
+    fun stopRelay() {
+        relay?.stop()
+        relay = null
+    }
+
     /** Hard kill for panic handling: closes listener and relay instantly. */
     fun emergencyStopAgentChannels() {
         httpApi.stop()

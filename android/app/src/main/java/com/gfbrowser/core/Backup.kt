@@ -54,8 +54,15 @@ object AbbBackup {
                     }.toList()
                 }
                 for ((file, name) in entries) {
-                    if (file.name.lowercase() in SKIP_NAMES) continue
-                    val safeName = safeMember(name) ?: run { skipped += name; continue }
+                    if (file.name.lowercase() in SKIP_NAMES) {
+                        skipped += name
+                        continue
+                    }
+                    val safeName = safeMember(name)
+                    if (safeName == null) {
+                        skipped += name
+                        continue
+                    }
                     val bytes = file.readBytes()
                     zip.putNextEntry(ZipEntry(safeName))
                     zip.write(bytes)
