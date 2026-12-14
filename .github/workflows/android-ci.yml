@@ -41,7 +41,7 @@ jobs:
           "$SDKM" "platforms;android-35" "build-tools;35.0.0" "platform-tools" 2>&1 | tail -3
 
       - name: Gradle wrapper
-        run: gradle wrapper --gradle-version 8.7 --distribution-type bin
+        run: gradle wrapper --gradle-version 8.9 --distribution-type bin
 
       - name: Unit tests (JVM, pure Kotlin command layer)
         run: ./gradlew --no-daemon :app:testDebugUnitTest --console=plain
