@@ -31,6 +31,13 @@ jobs:
         run: playwright install --with-deps chromium
       - name: Real Chromium E2E
         run: pytest -m browser --junitxml=browser-results.xml -v
+      - name: Upload Chromium failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-failure-diagnostics
+          path: /tmp/pytest-of-runner/**/browser-data/logs/*-chrome.log
+          if-no-files-found: warn
       - name: Benchmark warm browser
         run: python scripts/benchmark.py --samples 10 --output benchmark.json
         env:
