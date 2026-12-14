@@ -344,6 +344,12 @@ class CommandLayer(
     private suspend fun type(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
         authorizeAndBudget(principal, "type")
         if (state.intervention) throw ApiError.intervention()
+        if (state.passwordFieldFocused) {
+            throw ApiError.forbidden(
+                "A password/OTP field is focused; the agent never receives typed secrets.",
+                "credential_field_focused",
+            )
+        }
         val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
         val text = Json.str(body, "text") ?: ""
         val delayMs = Json.long(body, "perKeyDelayMs", 0L)

@@ -184,7 +184,7 @@ class CoreLogicTest {
         override suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?> =
             mapOf("file_ref" to "gf-test", "bytes" to 1234, "content_type" to "audio/mp4")
         override suspend fun listTabs(): List<Map<String, Any?>> = listOf(mapOf("id" to "main", "title" to "Fake", "url" to lastUrl, "active" to true))
-        override suspend fun openTab(url: String, name: String?): Map<String, Any?> = mapOf("id" to "tab-1", "url" to url, "title" to name ?: "New")
+        override suspend fun openTab(url: String, name: String?): Map<String, Any?> = mapOf<String, Any?>("id" to "tab-1", "url" to url, "title" to (name ?: "New"))
         override suspend fun closeTab(tabId: String) {}
         override suspend fun focusTab(tabId: String): Map<String, Any?> = mapOf("id" to tabId, "title" to "Fake", "url" to lastUrl, "active" to true)
         override suspend fun pollEvents(): Map<String, Any?> = mapOf("console" to emptyList<Map<String, Any?>>())
@@ -241,10 +241,8 @@ class CoreLogicTest {
 
     @Test
     fun readOnlyTokenCanReadButNotMutate() = runBlocking {
-        val issued = layer().access.issue("phone", "read", 24.0)
-        val store = AccessStore()
         val l = layer()
-        val token = l.access.issue("phone", "read", 24.0).token
+        val issued = l.access.issue("phone", "read", 24.0)
         val readPrincipal = AuthPrincipal("scoped", "read", "phone")
         val tabs = l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, readPrincipal)
         assertNotNull(tabs["tabs"])
@@ -253,33 +251,42 @@ class CoreLogicTest {
         }.exceptionOrNull() as ApiError
         assertEquals(403, denied.status)
         assertNotNull(issued.token)
-        assertNotNull(token)
-        assertNotNull(store)
     }
 
     @Test
     fun checkpointGuardBlocksInputButAllowsNavigation() = runBlocking {
-        val engine = FakeEngine().apply { passwordFocused = true }
-        val state = AgentState(gfMode = true)
-        val l = layer(engine, state)
+        val engine = FakeEngine().apply { body = "Please solve the captcha to continue" }
+        val l = layer(engine, AgentState(gfMode = true))
+        // goto detects the checkpoint markers on the page
+        l.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), JSONObject().put("url", "https://example.com/challenge"), master)
+        assertEquals(true, l.state.intervention)
         val blocked = runCatching {
             l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
         }.exceptionOrNull() as ApiError
         assertEquals(429, blocked.status)
         assertEquals("manual_intervention", blocked.reason)
+        val typedBlocked = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/human/type", emptyMap(), JSONObject().put("selector", "#q").put("text", "hi"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(429, typedBlocked.status)
         // navigation stays allowed so the human can leave the challenge page
-        l.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), JSONObject().put("url", "https://example.com"), master)
-        assertEquals("https://example.com", engine.lastUrl)
+        engine.body = "still captcha here"
+        l.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), JSONObject().put("url", "https://example.com/other"), master)
         // clear-intervention is false while the page is still dirty
         val notCleared = l.dispatch("POST", "/v1/profiles/default/clear-intervention", emptyMap(), null, master)
         assertEquals(false, notCleared["cleared"])
-        engine.passwordFocused = false
         engine.body = "welcome home"
-        engine.lastUrl = "https://example.com"
         val cleared = l.dispatch("POST", "/v1/profiles/default/clear-intervention", emptyMap(), null, master)
         assertEquals(true, cleared["cleared"])
         l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
         assertEquals(listOf("#x"), engine.clicks)
+        // password field focused -> typed secrets are refused with 403
+        engine.passwordFocused = true
+        val secretBlocked = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/type", emptyMap(), JSONObject().put("selector", "#pw").put("text", "hunter2"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(403, secretBlocked.status)
+        assertEquals("credential_field_focused", secretBlocked.reason)
     }
 
     @Test
