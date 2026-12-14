@@ -32,3 +32,11 @@ class BackupError(AgentBrowserError):
 
 class ManualInterventionRequired(AgentBrowserError):
     pass
+
+
+class RateLimitExceeded(AgentBrowserError):
+    """The configured action budget for the current window is exhausted."""
+
+
+class InterventionBlocked(RateLimitExceeded):
+    """Automation was halted because a checkpoint needs manual resolution."""

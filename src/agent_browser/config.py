@@ -71,6 +71,19 @@ class Settings:
     command_timeout_seconds: float = 30.0
     disk_cache_bytes: int = 1_073_741_824
     upload_roots: tuple[Path, ...] = ()
+    # --- PRO performance knobs (all optional, safe defaults) ---
+    locale: str = "en-US"
+    timezone_id: str = "Asia/Kolkata"
+    window_width: int = 1366
+    window_height: int = 860
+    viewport_width: int = 0
+    viewport_height: int = 0
+    force_prefers_color_scheme: str = ""
+    # --- PRO safety knobs ---
+    action_rate_limit: int = 240
+    action_rate_window_seconds: float = 60.0
+    qps_limit: float = 0.0
+    block_private_navigation: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "data_dir", self.data_dir.expanduser().resolve())
@@ -88,6 +101,10 @@ class Settings:
             raise ConfigurationError("The API token must contain at least 24 UTF-8 bytes.")
         if self.disk_cache_bytes < 0:
             raise ConfigurationError("The disk cache size cannot be negative.")
+        if self.action_rate_limit < 1:
+            raise ConfigurationError("The action rate limit must be at least 1.")
+        if self.action_rate_window_seconds <= 0:
+            raise ConfigurationError("The action rate window must be positive.")
         roots = self.upload_roots or (self.data_dir / "uploads",)
         object.__setattr__(
             self, "upload_roots", tuple(path.expanduser().resolve() for path in roots)
@@ -153,4 +170,22 @@ class Settings:
             no_sandbox=os.environ.get("AGENT_BROWSER_NO_SANDBOX", "false").lower()
             in {"1", "true", "yes"},
             upload_roots=upload_roots,
+            locale=os.environ.get("AGENT_BROWSER_LOCALE", "en-US"),
+            timezone_id=os.environ.get("AGENT_BROWSER_TIMEZONE", "Asia/Kolkata"),
+            window_width=int(os.environ.get("AGENT_BROWSER_WINDOW_WIDTH", "1366")),
+            window_height=int(os.environ.get("AGENT_BROWSER_WINDOW_HEIGHT", "860")),
+            viewport_width=int(os.environ.get("AGENT_BROWSER_VIEWPORT_WIDTH", "0")),
+            viewport_height=int(os.environ.get("AGENT_BROWSER_VIEWPORT_HEIGHT", "0")),
+            force_prefers_color_scheme=os.environ.get(
+                "AGENT_BROWSER_FORCE_COLOR_SCHEME", ""
+            ),
+            action_rate_limit=int(os.environ.get("AGENT_BROWSER_ACTION_RATE_LIMIT", "240")),
+            action_rate_window_seconds=float(
+                os.environ.get("AGENT_BROWSER_ACTION_RATE_WINDOW", "60")
+            ),
+            qps_limit=float(os.environ.get("AGENT_BROWSER_QPS_LIMIT", "0")),
+            block_private_navigation=os.environ.get(
+                "AGENT_BROWSER_BLOCK_PRIVATE_NAVIGATION", "false"
+            ).lower()
+            in {"1", "true", "yes"},
         )

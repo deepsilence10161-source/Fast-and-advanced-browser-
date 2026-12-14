@@ -441,3 +441,141 @@ async def test_real_http_api_end_to_end(
         await stop_quietly(service)
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_pro_endpoints_humanized_reel_screencast_and_intervention_guard(
+    tmp_path: Path, chrome_executable: Path, web_server: str
+) -> None:
+    """Real Chrome E2E for the PRO layer: humanized input, screencast, reel grab,
+    intervention guard and metrics/egress tracking."""
+
+    settings = browser_settings(tmp_path, chrome_executable)
+    app = create_app(settings, ensure_defaults=False)
+    service: BrowserService = app.state.service
+    service.registry.create("gf-main", free_port())
+    api_port = free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=api_port, log_level="error", access_log=False)
+    )
+    server_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+    assert server.started
+    headers = {"Authorization": f"Bearer {settings.api_token}"}
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{api_port}", timeout=60) as client:
+            launched = await client.post("/v1/profiles/gf-main/launch", headers=headers)
+            assert launched.status_code == 200, launched.text
+            created = await client.post(
+                "/v1/profiles/gf-main/tabs",
+                headers=headers,
+                json={"url": f"{web_server}/", "name": "pro"},
+            )
+            assert created.status_code == 201, created.text
+            tab = created.json()["id"]
+
+            # humanized click -> bezier pointer moves + real click
+            human_click = await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/human/click",
+                headers=headers,
+                json={"selector": "#increment", "seed": 42},
+                timeout=30,
+            )
+            assert human_click.status_code == 200, human_click.text
+            assert human_click.json()["humanized"] is True
+            assert (
+                await client.post(
+                    f"/v1/profiles/gf-main/tabs/{tab}/evaluate",
+                    headers=headers,
+                    json={"expression": "document.querySelector('#increment').textContent"},
+                )
+            ).json()["result"] == "clicked"
+
+            # humanized typing with paced keys
+            human_type = await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/human/type",
+                headers=headers,
+                json={"selector": "#name", "text": "Gf", "seed": 7},
+                timeout=30,
+            )
+            assert human_type.status_code == 200, human_type.text
+            assert (
+                await client.post(
+                    f"/v1/profiles/gf-main/tabs/{tab}/evaluate",
+                    headers=headers,
+                    json={"expression": "document.querySelector('#name').value"},
+                )
+            ).json()["result"] == "Gf"
+
+            # reel-style scroll returns a structured step report
+            scrolled = await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/human/scroll",
+                headers=headers,
+                json={"direction": 1, "kind": "reel"},
+                timeout=30,
+            )
+            assert scrolled.status_code == 200, scrolled.text
+
+            # screencast frames stream back (live-view substitute)
+            cast = await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/screencast",
+                headers=headers,
+                json={"duration_ms": 900, "every_nth": 1, "quality": 50},
+                timeout=30,
+            )
+            assert cast.status_code == 200, cast.text
+            payload = cast.json()
+            assert payload["frame_count"] >= 1
+            assert payload["total_bytes"] > 0
+            assert payload["frames"][0]["data_b64"]
+
+            # metrics + egress were recorded by the middleware
+            metrics = await client.get("/v1/metrics", headers=headers)
+            assert metrics.status_code == 200
+            assert metrics.json()["egress"]["total_bytes"] > 0
+            latency_keys = metrics.json()["latency"]
+            assert any("screencast" in key or "click" in key for key in latency_keys)
+
+            # intervention guard: a challenge page blocks actions until cleared
+            await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/goto",
+                headers=headers,
+                json={"url": f"{web_server}/challenge"},
+            )
+            blocked = await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/click",
+                headers=headers,
+                json={"selector": "#increment"},
+            )
+            assert blocked.status_code == 429, blocked.text
+            assert "Manual intervention required" in blocked.json()["detail"]
+            assert (
+                await client.post(
+                    f"/v1/profiles/gf-main/tabs/{tab}/clear-intervention", headers=headers
+                )
+            ).json()["cleared"] is False
+            await client.post(
+                f"/v1/profiles/gf-main/tabs/{tab}/goto",
+                headers=headers,
+                json={"url": f"{web_server}/"},
+            )
+            # still flagged until explicitly cleared after leaving the challenge
+            assert (
+                await client.post(
+                    f"/v1/profiles/gf-main/tabs/{tab}/clear-intervention", headers=headers
+                )
+            ).json()["cleared"] is True
+            assert (
+                await client.post(
+                    f"/v1/profiles/gf-main/tabs/{tab}/click",
+                    headers=headers,
+                    json={"selector": "#increment"},
+                )
+            ).status_code == 200
+    finally:
+        server.should_exit = True
+        await server_task
+        await stop_quietly(service)

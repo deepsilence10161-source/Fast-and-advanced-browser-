@@ -91,6 +91,15 @@ class ChromeProcessManager:
             "--disable-session-crashed-bubble",
             f"--disk-cache-size={self.settings.disk_cache_bytes}",
         ]
+        # --- PRO speed + identity flags ---
+        if self.settings.locale:
+            arguments.append(f"--lang={self.settings.locale}")
+        if self.settings.window_width and self.settings.window_height:
+            arguments.append(
+                f"--window-size={self.settings.window_width},{self.settings.window_height}"
+            )
+        # Honesty boundary: no automation-hiding flag is added here. The project
+        # deliberately keeps real-Chrome behaviour and leaves pacing to the client.
         if self.settings.headless:
             arguments.append("--headless=new")
         if self.settings.no_sandbox:

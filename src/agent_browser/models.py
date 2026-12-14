@@ -113,3 +113,58 @@ class BackupRequest(BaseModel):
 class RestoreRequest(BaseModel):
     backup_name: str = Field(min_length=1)
     confirm_profile: str = Field(min_length=1)
+
+
+class HumanClickRequest(BaseModel):
+    selector: str = Field(min_length=1)
+    frame: str | None = Field(default=None, max_length=500)
+    button: Literal["left", "middle", "right"] = "left"
+    click_count: int = Field(default=1, ge=1, le=3)
+    timeout_ms: int = Field(default=30_000, ge=1, le=120_000)
+    seed: int | None = None
+
+
+class HumanTypeRequest(BaseModel):
+    selector: str = Field(min_length=1)
+    frame: str | None = Field(default=None, max_length=500)
+    text: str
+    clear: bool = True
+    delay_ms: float | None = Field(default=None, ge=0, le=1000)
+    seed: int | None = None
+
+
+class HumanScrollRequest(BaseModel):
+    direction: int = Field(default=1, ge=-1, le=1)
+    kind: Literal["reel", "wheel"] = "reel"
+
+
+class ReelOpenRequest(BaseModel):
+    url: str
+    wait_ms: int = Field(default=1500, ge=0, le=30_000)
+    timeout_ms: int = Field(default=30_000, ge=1, le=120_000)
+
+
+class ReelGrabRequest(BaseModel):
+    max_bytes: int = Field(default=52_428_800, ge=1, le=524_288_000)
+    limit: int = Field(default=3, ge=1, le=10)
+    filename: str | None = None
+
+
+class ScreencastRequest(BaseModel):
+    duration_ms: int = Field(default=3000, ge=100, le=30_000)
+    every_nth: int = Field(default=2, ge=1, le=120)
+    format: Literal["jpeg"] = "jpeg"
+    quality: int = Field(default=60, ge=0, le=100)
+    max_width: int = Field(default=960, ge=160, le=3840)
+    max_height: int = Field(default=720, ge=120, le=2160)
+
+
+class AccessCreate(BaseModel):
+    profile: str
+    label: str = Field(default="device", max_length=80)
+    scope: Literal["full", "read"] = "full"
+    ttl_hours: float = Field(default=24.0, gt=0, le=720)
+
+
+class AccessRevoke(BaseModel):
+    token: str = Field(min_length=16)

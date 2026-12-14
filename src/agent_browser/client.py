@@ -81,17 +81,119 @@ class AgentBrowserClient:
             "POST", f"/v1/profiles/{profile}/tabs", json={"url": url, "name": name}
         )
 
-    async def navigate(self, profile: str, tab: str, url: str) -> dict:
+    async def navigate(
+        self, profile: str, tab: str, url: str, *, wait_until: str = "domcontentloaded"
+    ) -> dict:
         return await self.request(
-            "POST", f"/v1/profiles/{profile}/tabs/{tab}/goto", json={"url": url}
+            "POST",
+            f"/v1/profiles/{profile}/tabs/{tab}/goto",
+            json={"url": url, "wait_until": wait_until},
         )
 
-    async def screenshot(self, profile: str, tab: str, destination: Path) -> Path:
-        content = await self.request(
-            "POST", f"/v1/profiles/{profile}/tabs/{tab}/screenshot", json={}
+    async def click(self, profile: str, tab: str, selector: str, **kwargs: Any) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/click",
+            json={"selector": selector, **kwargs},
         )
-        destination.write_bytes(content)
-        return destination
+
+    async def type_text(
+        self, profile: str, tab: str, selector: str, text: str, **kwargs: Any
+    ) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/type",
+            json={"selector": selector, "text": text, **kwargs},
+        )
+
+    async def evaluate(self, profile: str, tab: str, expression: str) -> Any:
+        payload = await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/evaluate",
+            json={"expression": expression},
+        )
+        return payload.get("result")
+
+    async def snapshot(self, profile: str, tab: str, max_nodes: int = 2000) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/snapshot",
+            params={"max_nodes": max_nodes},
+        )
+
+    async def screenshot(
+        self, profile: str, tab: str, destination: Path, **options: Any
+    ) -> Path:
+        content = await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/screenshot", json=options
+        )
+        Path(destination).write_bytes(content)
+        return Path(destination)
+
+    # ---------------- PRO endpoints ----------------
+    async def human_click(self, profile: str, tab: str, selector: str, **kwargs: Any) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/human/click",
+            json={"selector": selector, **kwargs},
+        )
+
+    async def human_type(
+        self, profile: str, tab: str, selector: str, text: str, **kwargs: Any
+    ) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/human/type",
+            json={"selector": selector, "text": text, **kwargs},
+        )
+
+    async def human_scroll(
+        self, profile: str, tab: str, *, direction: int = 1, kind: str = "reel"
+    ) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/human/scroll",
+            json={"direction": direction, "kind": kind},
+        )
+
+    async def reel_open(self, profile: str, tab: str, url: str, wait_ms: int = 1500) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/reel/open",
+            json={"url": url, "wait_ms": wait_ms},
+        )
+
+    async def reel_grab(
+        self, profile: str, tab: str, *, limit: int = 3, max_bytes: int = 52_428_800
+    ) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/reel/grab",
+            json={"limit": limit, "max_bytes": max_bytes},
+        )
+
+    async def screencast(self, profile: str, tab: str, **options: Any) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/screencast", json=options
+        )
+
+    async def media(self, profile: str, tab: str) -> list[dict]:
+        return await self.request("GET", f"/v1/profiles/{profile}/tabs/{tab}/media")
+
+    async def metrics(self) -> dict:
+        return await self.request("GET", "/v1/metrics")
+
+    async def intervention(self, profile: str, tab: str) -> dict:
+        return await self.request("GET", f"/v1/profiles/{profile}/tabs/{tab}/intervention")
+
+    async def clear_intervention(self, profile: str, tab: str) -> dict:
+        return await self.request(
+            "POST", f"/v1/profiles/{profile}/tabs/{tab}/clear-intervention"
+        )
+
+    async def issue_access(
+        self, profile: str, *, label: str = "device", scope: str = "full", ttl_hours: float = 24
+    ) -> dict:
+        return await self.request(
+            "POST", "/v1/access",
+            json={
+                "profile": profile,
+                "label": label,
+                "scope": scope,
+                "ttl_hours": ttl_hours,
+            },
+        )
 
 
 @asynccontextmanager

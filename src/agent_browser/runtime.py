@@ -25,7 +25,14 @@ from playwright.async_api import (
 from playwright.async_api import Error as PlaywrightError
 
 from .config import Settings
-from .errors import BrowserUnavailable, InvalidRequest, TabNotFound
+from .errors import (
+    BrowserUnavailable,
+    InterventionBlocked,
+    InvalidRequest,
+    TabNotFound,
+)
+from .humanize import Humanizer
+from .metrics import LATENCY
 from .network import NetworkRecorder
 from .registry import Profile, ProfileRegistry
 from .security import safe_filename, validate_upload_path, validate_web_url
@@ -52,6 +59,10 @@ class BrowserRuntime:
         self._download_session: CDPSession | None = None
         self._download_records: dict[str, dict[str, Any]] = {}
         self._trace_active = False
+        self._humanizer = Humanizer()
+        self._intervention_flagged = False
+        self._last_snapshot: dict[str, Any] | None = None
+        self._screencast_frames: list[dict[str, Any]] = []
 
     async def connect(self) -> BrowserRuntime:
         try:
@@ -64,6 +75,7 @@ class BrowserRuntime:
             if not self.browser.contexts:
                 raise BrowserUnavailable("The existing default Chrome context is unavailable.")
             self.context = self.browser.contexts[0]
+            await self._apply_profile_overrides()
             for page in self.context.pages:
                 self._attach_page(page)
             self.context.on("page", self._attach_page)
@@ -293,6 +305,7 @@ class BrowserRuntime:
             raise BrowserUnavailable("The browser context is not connected.")
         page = await self.context.new_page()
         self._attach_page(page)
+        await self._emulate_page(page)
         if url != "about:blank":
             await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
         if name:
@@ -328,6 +341,9 @@ class BrowserRuntime:
         timeout_ms: int = 30_000,
     ) -> dict[str, Any]:
         validate_web_url(url)
+        # Navigation stays allowed while a checkpoint is pending: leaving the
+        # challenge page is how the operator resolves or abandons it. Mutating
+        # input actions remain blocked until clear-intervention succeeds.
         page = await self._page(identifier)
         response = await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
         await self._save_session()
@@ -456,6 +472,7 @@ class BrowserRuntime:
         else:
             content = await page.screenshot(full_page=full_page, **options)
         duration_ms = (time.perf_counter() - started) * 1000
+        LATENCY.record("screenshot", duration_ms)
         return content, path, duration_ms
 
     async def snapshot(self, identifier: str, *, max_nodes: int = 2000) -> dict[str, Any]:
@@ -486,7 +503,7 @@ class BrowserRuntime:
                 frames.append({"url": frame.url, "name": frame.name, "dom": frame_dom})
             except PlaywrightError:
                 continue
-        return {
+        result = {
             "url": page.url,
             "title": await page.title(),
             "dom": dom,
@@ -494,6 +511,8 @@ class BrowserRuntime:
             "accessibility": accessibility,
             "intervention": await self.intervention(identifier),
         }
+        self._last_snapshot = result
+        return result
 
     async def intervention(self, identifier: str) -> dict[str, Any]:
         page = await self._page(identifier)
@@ -656,6 +675,223 @@ class BrowserRuntime:
         await self.context.tracing.stop(path=path)
         self._trace_active = False
         return {"path": str(path), "bytes": path.stat().st_size}
+
+    async def _apply_profile_overrides(self) -> None:
+        """Re-apply pinned identity settings (locale, timezone, viewport) per run.
+
+        These live in memory for the run rather than being written into the profile,
+        so manual Chrome changes by the user are never overwritten across restarts.
+        """
+        if not self.context:
+            return
+        for page in self.context.pages:
+            if not page.is_closed():
+                await self._emulate_page(page)
+
+    async def _emulate_page(self, page: Page) -> None:
+        if not self.context:
+            return
+        try:
+            session = await self.context.new_cdp_session(page)
+        except Exception:
+            return
+        try:
+            if self.settings.locale:
+                await session.send(
+                    "Emulation.setLocaleOverride", {"locale": self.settings.locale}
+                )
+            if self.settings.timezone_id:
+                await session.send(
+                    "Emulation.setTimezoneOverride",
+                    {"timezoneId": self.settings.timezone_id},
+                )
+            if self.settings.viewport_width and self.settings.viewport_height:
+                await session.send(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": self.settings.viewport_width,
+                        "height": self.settings.viewport_height,
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                )
+            if self.settings.force_prefers_color_scheme in {"dark", "light"}:
+                await session.send(
+                    "Emulation.setEmulatedMedia",
+                    {
+                        "features": [
+                            {
+                                "name": "prefers-color-scheme",
+                                "value": self.settings.force_prefers_color_scheme,
+                            }
+                        ]
+                    },
+                )
+        except Exception:
+            # Emulation is best-effort: a page mid-navigation must never fail init.
+            pass
+        finally:
+            try:
+                await session.detach()
+            except Exception:
+                pass
+
+    async def _guard_intervention(self, identifier: str) -> None:
+        """Raise before acting if a checkpoint/2FA/captcha page is detected."""
+        await self._page(identifier)
+        verdict = await self.intervention(identifier)
+        if verdict.get("required"):
+            self._intervention_flagged = True
+            markers = ", ".join(verdict.get("markers") or [])
+            raise InterventionBlocked(
+                "Manual intervention required before continuing "
+                f"(markers: {markers}). Solve the challenge in the browser, then "
+                "call POST /tabs/{tab}/clear-intervention or reload the tab."
+            )
+
+    def intervention_state(self) -> bool:
+        return self._intervention_flagged
+
+    def clear_intervention(self) -> None:
+        self._intervention_flagged = False
+
+    async def human_click(
+        self,
+        identifier: str,
+        selector: str,
+        *,
+        button: str = "left",
+        click_count: int = 1,
+        timeout_ms: int = 30_000,
+        frame: str | None = None,
+        seed: int | None = None,
+    ) -> None:
+        page = await self._page(identifier)
+        if seed is not None:
+            self._humanizer = Humanizer(seed=seed)
+        if frame:
+            target = page.frame_locator(frame).locator(selector)
+        else:
+            target = page.locator(selector)
+        await self._humanizer.click(
+            page, target, button=button, click_count=click_count, timeout_ms=timeout_ms
+        )
+
+    async def human_type(
+        self,
+        identifier: str,
+        selector: str,
+        text: str,
+        *,
+        clear: bool = True,
+        delay_ms: float | None = None,
+        frame: str | None = None,
+        seed: int | None = None,
+    ) -> None:
+        page = await self._page(identifier)
+        if seed is not None:
+            self._humanizer = Humanizer(seed=seed)
+        locator = self._locator(page, selector, frame)
+        await locator.wait_for(state="visible")
+        await locator.scroll_into_view_if_needed()
+        if clear:
+            await locator.fill("")
+        await locator.click()
+        await self._humanizer.type_text(page, text, delay_ms=delay_ms)
+
+    async def human_scroll(
+        self, identifier: str, *, direction: int = 1, kind: str = "reel"
+    ) -> dict[str, Any]:
+        page = await self._page(identifier)
+        if kind == "reel":
+            return await self._humanizer.reel_scroll(page, direction=direction)
+        viewport = page.viewport_size or {"width": 1366, "height": 860}
+        result = await self._humanizer.scroll(
+            page,
+            delta_y=direction * float(viewport.get("height") or 860) * 0.85,
+            steps=self._humanizer._rng.randint(6, 12),
+            delay_ms=self._humanizer._rng.uniform(12, 30),
+        )
+        return {**result, "direction": direction}
+
+    async def screencast(
+        self,
+        identifier: str,
+        *,
+        duration_ms: int = 3000,
+        every_nth: int = 2,
+        quality: int = 60,
+        max_width: int = 960,
+        max_height: int = 720,
+    ) -> dict[str, Any]:
+        """Capture a short sequence of JPEG frames via CDP Page.startScreencast.
+
+        This is a lightweight 'live view' substitute: frames are in-memory only and
+        bounded in count so a slow consumer cannot exhaust memory.
+        """
+        page = await self._page(identifier)
+        if not self.context:
+            raise BrowserUnavailable("The browser context is not connected.")
+        session = await self.context.new_cdp_session(page)
+        frames: list[dict[str, Any]] = []
+        started = time.perf_counter()
+
+        def on_frame(event: dict[str, Any]) -> None:
+            # Always ack so Chrome keeps streaming even when we drop a frame.
+            try:
+                asyncio.create_task(
+                    session.send(
+                        "Page.screencastFrameAck",
+                        {"sessionId": event.get("sessionId", 0)},
+                    )
+                )
+            except Exception:
+                pass
+            if len(frames) >= 240:
+                return
+            data = event.get("data") or ""
+            if not data:
+                return
+            frames.append(
+                {
+                    "at_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "metadata": event.get("metadata") or {},
+                    "bytes": len(data),
+                    "data_b64": data,
+                }
+            )
+
+        session.on("Page.screencastFrame", on_frame)
+        await session.send(
+            "Page.startScreencast",
+            {
+                "format": "jpeg",
+                "quality": quality,
+                "maxWidth": max_width,
+                "maxHeight": max_height,
+                "everyNthFrame": every_nth,
+            },
+        )
+        try:
+            await asyncio.sleep(duration_ms / 1000)
+        finally:
+            try:
+                await session.send("Page.stopScreencast")
+            except Exception:
+                pass
+            await session.detach()
+        return {
+            "duration_ms": duration_ms,
+            "frame_count": len(frames),
+            "total_bytes": sum(frame["bytes"] for frame in frames),
+            "frames": frames,
+        }
+
+    async def snapshot_cached(self, identifier: str, *, max_nodes: int = 2000) -> dict[str, Any]:
+        return await self.snapshot(identifier, max_nodes=max_nodes)
+
+    def last_snapshot(self) -> dict[str, Any] | None:
+        return self._last_snapshot
 
     async def stop_browser(self) -> None:
         if not self.browser:

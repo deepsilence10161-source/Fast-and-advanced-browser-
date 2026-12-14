@@ -10,6 +10,10 @@ A loopback-first control plane that keeps **real Chrome or Chromium running** wh
 - Session-cookie-aware media downloads, constrained file uploads and managed downloads.
 - Atomic, AES-256-GCM encrypted profile backups with per-file SHA-256 verification and safe restore.
 - Async client with bounded reconnect backoff and a direct local CDP attachment helper.
+- Humanized input layer (bezier mouse, paced keystrokes, reel-style scroll), screencast frames,
+  reel helpers, action-budget rate limiting, checkpoint guard and per-endpoint metrics.
+- Per-profile scoped relay tokens (TTL, revocable) for phone/NAT access; master token stays host-only.
+- Workbench CLI (`tools/gf_client.py`) that reads the token from an owner-only file only.
 - Real-browser integration tests and GitHub Actions E2E.
 
 This is not a new rendering engine and it does not claim a benchmark-free speed multiplier. Its speed comes from reusing a warm browser, profile cache and connection rather than launching Chrome for every task.
@@ -81,3 +85,4 @@ Backup and restore refuse to run against a live profile. Restores authenticate t
 - `docs/SECURITY.md`: Tailscale deployment, secrets and artifact handling.
 - `docs/TESTING.md`: unit, real-Chrome E2E and manual acceptance checks.
 - `docs/REQUIREMENTS_TRACE.md`: specification coverage and explicit limitations.
+- `docs/PRO_UPGRADE.md`: v0.2.0 PRO layer (N6-N14 mapping, new endpoints, config, verification).
