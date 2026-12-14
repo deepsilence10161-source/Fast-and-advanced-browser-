@@ -284,8 +284,8 @@ class CoreLogicTest {
         assertEquals(true, cleared["cleared"])
         l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
         assertEquals(listOf("#x"), engine.clicks)
-        // password field focused -> typed secrets are refused with 403
-        engine.passwordFocused = true
+        // password field focused (state is set by the WebView JsBridge on focus) -> typed secrets refused with 403
+        l.state.passwordFieldFocused = true
         val secretBlocked = runCatching {
             l.dispatch("POST", "/v1/profiles/default/type", emptyMap(), JSONObject().put("selector", "#pw").put("text", "hunter2"), master)
         }.exceptionOrNull() as ApiError
