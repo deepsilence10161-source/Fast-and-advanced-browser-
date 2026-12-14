@@ -1,2 +1,0 @@
-ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
-Last Timestamp of Persistence Into Persistent Storage: 2026-10-16 14:19:25.960

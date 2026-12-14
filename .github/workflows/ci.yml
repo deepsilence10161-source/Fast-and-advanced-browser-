@@ -1,0 +1,47 @@
+name: unit-and-real-browser-e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install package
+        run: python -m pip install -e '.[test]'
+      - name: Static checks
+        run: |
+          ruff check src tests
+          python scripts/secret_scan.py
+      - name: Unit tests
+        run: pytest -m 'not browser' --junitxml=unit-results.xml
+      - name: Install Chromium
+        run: playwright install --with-deps chromium
+      - name: Real Chromium E2E
+        run: pytest -m browser --junitxml=browser-results.xml -v
+      - name: Benchmark warm browser
+        run: python scripts/benchmark.py --samples 10 --output benchmark.json
+        env:
+          AGENT_BROWSER_HEADLESS: 'true'
+      - name: Upload sanitized reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            unit-results.xml
+            browser-results.xml
+            benchmark.json
+          if-no-files-found: warn

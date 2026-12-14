@@ -1,9 +1,0 @@
-# personal-lean experiment (arm64): measured against the personal-dev build of the same sources.
-# Without these, libchrome.so is 226 MB and the APK 367 MB (docs/apk-size-and-158-rebase.md).
-is_official_build = true
-enable_arcore = false
-enable_cardboard = false
-build_apk_secondary_abi = false
-# official arm64 instantiates the 32-bit toolchain, whose PGO profile (android32) is not fetched here: no PGO/orderfile
-# in this experiment, so it measures ThinLTO + no-XR size only (startup is NOT comparable to personal-dev, which has PGO).
-chrome_pgo_phase = 0

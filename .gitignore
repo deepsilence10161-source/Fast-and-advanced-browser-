@@ -1,10 +1,20 @@
-# secrets / tokens कभी commit न हों
-.secrets/
-*.token
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
 .env
 .env.*
 !.env.example
-
-# build/cache artifacts
-__pycache__/
-*.pyc
+.secrets/
+.agent-browser/
+artifacts/
+backups/
+downloads/
+profiles/
+*.log
+.coverage
+htmlcov/

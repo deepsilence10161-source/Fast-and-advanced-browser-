@@ -1,7 +1,0 @@
-pid=
-forward:
-
-focus:
-
-logcat hits:
-
