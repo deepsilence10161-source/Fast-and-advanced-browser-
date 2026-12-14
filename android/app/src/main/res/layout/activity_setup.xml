@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/gf_bg">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="GF Browser ko zinda rakhne ke liye 4 cheezein"
+            android:textColor="@color/gf_pink"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="ColorOS 15 background me apps ko aggressively kill karta hai. Ye 4 settings ek baar kar lo — phir GF Mode 24×7 chalega."
+            android:textColor="@color/gf_text_muted"
+            android:textSize="13sp" />
+
+        <TextView
+            style="@style/GfSectionTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1 · Battery → Unrestricted" />
+
+        <Button
+            android:id="@+id/setupBattery"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_pill"
+            android:text="Open battery optimization settings"
+            android:textColor="@color/gf_text" />
+
+        <TextView
+            style="@style/GfSectionTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2 · Autostart ON" />
+
+        <Button
+            android:id="@+id/setupAutoStart"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_pill"
+            android:text="Open autostart settings"
+            android:textColor="@color/gf_text" />
+
+        <TextView
+            style="@style/GfSectionTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="3 · Don't optimize (app info)" />
+
+        <Button
+            android:id="@+id/setupAppInfo"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_pill"
+            android:text="Open app info"
+            android:textColor="@color/gf_text" />
+
+        <TextView
+            style="@style/GfSectionTitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="4 · Recents me lock karo" />
+
+        <Button
+            android:id="@+id/setupRecents"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_pill"
+            android:text="How to lock in recents"
+            android:textColor="@color/gf_text" />
+
+        <Button
+            android:id="@+id/setupDone"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="18dp"
+            android:background="@drawable/bg_pink_button"
+            android:text="Done — browser kholo"
+            android:textColor="@color/gf_white"
+            android:textStyle="bold" />
+    </LinearLayout>
+</ScrollView>

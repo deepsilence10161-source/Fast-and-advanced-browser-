@@ -1,0 +1,85 @@
+package com.gfbrowser.core
+
+import org.json.JSONObject
+
+/**
+ * Engine-agnostic bridge. MVP implements this with a WebView + in-page JS bridge;
+ * Phase 2 (custom lean Chromium) can implement the same interface over CDP without
+ * touching the command layer or the HTTP API.
+ */
+interface EngineBridge {
+    /** Evaluate `expression` in the active page. Returns a JSON-serializable value. */
+    suspend fun evaluate(expression: String): Any?
+
+    /** Load a URL in the active tab. `waitFor`: "commit" | "load" | "networkidle". */
+    suspend fun goto(url: String, waitFor: String, timeoutMs: Int): Map<String, Any?>
+
+    suspend fun back(): Map<String, Any?>
+    suspend fun forward(): Map<String, Any?>
+    suspend fun reload(): Map<String, Any?>
+    suspend fun stop(): Map<String, Any?>
+
+    suspend fun click(selector: String?, x: Double?, y: Double?, frame: String? = null)
+    suspend fun doubleClick(x: Double, y: Double)
+    suspend fun typeText(selector: String, text: String, perKeyDelayMs: Long, clear: Boolean)
+    suspend fun select(selector: String, values: List<String>): List<String>
+    suspend fun check(selector: String, checked: Boolean)
+    suspend fun hover(selector: String)
+    suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?>
+    suspend fun pressKey(key: String)
+
+    /** Raw touch/pointer injection used by the humanizer (device pixels). */
+    suspend fun touchDown(x: Double, y: Double)
+    suspend fun touchMove(x: Double, y: Double)
+    suspend fun touchUp(x: Double, y: Double)
+    suspend fun wheelAt(x: Double, y: Double, dy: Double)
+
+    /** Element box in CSS pixels: x, y, width, height, or null. */
+    suspend fun elementBox(selector: String): Map<String, Double>?
+
+    suspend fun viewport(): Map<String, Double>
+    suspend fun currentUrl(): String
+    suspend fun currentTitle(): String
+    suspend fun pageText(): String
+
+    suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray
+    suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray?
+
+    suspend fun mediaList(): List<Map<String, Any?>>
+    suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?>
+
+    suspend fun listTabs(): List<Map<String, Any?>>
+    suspend fun openTab(url: String, name: String?): Map<String, Any?>
+    suspend fun closeTab(tabId: String)
+    suspend fun focusTab(tabId: String): Map<String, Any?>
+
+    suspend fun pollEvents(): Map<String, Any?>
+
+    suspend fun pushFile(fileRef: String, base64Chunk: String, offset: Long): Map<String, Any?>
+    suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?>
+}
+
+/** Thin adapter that turns the active tabId into the engine's implicit active tab. */
+class TabAwareBridge(
+    private val inner: EngineBridge,
+    private val tabs: () -> String,
+) {
+    suspend fun route(tabId: String): EngineBridge {
+        if (tabId != "main") inner.focusTab(tabId)
+        return inner
+    }
+
+    fun describe(): String = tabs()
+}
+
+/** Removes a synchronous JSON value in one place so handlers can stay tiny. */
+object Responses {
+    fun ok(extra: Map<String, Any?> = emptyMap()): Map<String, Any?> =
+        linkedMapOf<String, Any?>("ok" to true).also { it.putAll(extra) }
+
+    fun from(json: JSONObject): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        for (key in json.keys()) out[key] = json.opt(key)
+        return out
+    }
+}

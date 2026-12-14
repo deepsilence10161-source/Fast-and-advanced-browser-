@@ -1,0 +1,948 @@
+package com.gfbrowser.web
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.ApiError
+import com.gfbrowser.core.EngineBridge
+import com.gfbrowser.core.GfConfig
+import com.gfbrowser.core.SnapshotScripts
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * WebViewEngine — MVP engine strategy (spec §7): android.webkit.WebView with
+ * JS + DOM storage + media + a JS bridge, wrapped in the same EngineBridge that a
+ * future lean-Chromium CDP engine will implement. Engine-agnostic on purpose.
+ */
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+class WebViewEngine(
+    private val context: Context,
+    private val state: AgentState,
+) : EngineBridge {
+
+    data class Tab(
+        val id: String,
+        val webView: WebView,
+        var name: String? = null,
+        var title: String = "",
+        var url: String = "about:blank",
+        var lastUsedMs: Long = System.currentTimeMillis(),
+    )
+
+    private val main = Handler(Looper.getMainLooper())
+    private val tabs = LinkedHashMap<String, Tab>()
+    private val tabCounter = AtomicInteger(0)
+    private var activeTabId: String = "main"
+    private var container: FrameLayout? = null
+    private val consoleLog = ArrayDeque<Map<String, Any?>>()
+    private val errorLog = ArrayDeque<Map<String, Any?>>()
+    private val dialogLog = ArrayDeque<Map<String, Any?>>()
+    private val downloads = ArrayDeque<Map<String, Any?>>()
+    private val pendingPageLoads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+    private var lastBackupAtMs = 0L
+
+    val config: GfConfig = GfConfig()
+
+    // ---------------- tab management (main thread) ----------------
+
+    private fun onMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
+    }
+
+    private suspend fun <T> onMainResult(block: () -> T): T = withContext(Dispatchers.Main) { block() }
+
+    fun attachContainer(frame: FrameLayout) {
+        container = frame
+        if (tabs.isEmpty()) {
+            createTabInternal("main", "https://www.google.com", "main", loadImmediately = false)
+        }
+        for ((id, tab) in tabs.toList()) {
+            val parent = tab.webView.parent as? ViewGroup
+            if (parent === frame && tab.webView.visibility != View.VISIBLE) {
+                tab.webView.visibility = if (id == activeTabId) View.VISIBLE else View.GONE
+            }
+        }
+        ensureActiveTabAttached()
+    }
+
+    fun detachContainer() {
+        container = null
+    }
+
+    fun onActivityDestroyed() {
+        container = null
+        // WebViews must be destroyed on the main thread to release renderers.
+        onMain {
+            for (tab in tabs.values) runCatching { tab.webView.destroy() }
+        }
+    }
+
+    private fun ensureActiveTabAttached() {
+        val frame = container ?: return
+        val tab = tabs[activeTabId] ?: return
+        if (tab.webView.parent !== frame) {
+            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+            frame.addView(
+                tab.webView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        tab.webView.visibility = View.VISIBLE
+    }
+
+    private fun createTabInternal(id: String, url: String, name: String?, loadImmediately: Boolean): Tab {
+        val webView = buildWebView(id)
+        val tab = Tab(id = id, webView = webView, name = name, url = url)
+        tabs[id] = tab
+        if (loadImmediately && url.isNotBlank() && url != "about:blank") {
+            webView.loadUrl(url)
+        } else if (url == "about:blank") {
+            webView.loadUrl("about:blank")
+        }
+        return tab
+    }
+
+    private fun newTabId(): String = "tab-" + tabCounter.incrementAndGet()
+
+    private fun buildWebView(tabId: String): WebView {
+        val webView = WebView(context)
+        webView.layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        )
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadsImagesAutomatically = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportZoom(true)
+            allowFileAccess = false
+            allowContentAccess = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = MOBILE_CHROME_UA
+            textZoom = 100
+        }
+        webView.setBackgroundColor(Color.WHITE)
+        webView.setDownloadListener(DownloadListener { url, _, contentDisposition, mimetype, _ ->
+            runCatching {
+                val filename = guessFilename(url, contentDisposition)
+                Thread {
+                    runCatching { downloadMediaSync(url, 52_428_800L, filename) }
+                }.start()
+            }
+        })
+        webView.addJavascriptInterface(JsBridge(webView), "GFBridge")
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val uri = request.url
+                return uri.scheme != "http" && uri.scheme != "https" && uri.scheme != "about"
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                val tab = tabs[tabId] ?: return
+                tab.url = url
+                if (tabId == activeTabId) state.url = url
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                val tab = tabs[tabId] ?: return
+                tab.url = url
+                view.evaluateJavascript("document.title") { title ->
+                    val clean = title?.trim('"') ?: ""
+                    tab.title = clean
+                    if (tabId == activeTabId) {
+                        state.url = url
+                        state.title = clean
+                        state.tabCount = tabs.size
+                    }
+                }
+                view.evaluateJavascript(
+                    "(function(){var f=document.activeElement;var t=f&&f.type?String(f.type).toLowerCase():'';return (t==='password'||/otp|one-time|verification code/i.test(((f&&f.name)||'')+' '+((f&&f.id)||'')))?'1':'0';})()"
+                ) { value ->
+                    if (tabId == activeTabId) state.passwordFieldFocused = value?.contains("1") == true
+                }
+                pendingPageLoads.remove(url)?.complete(true)
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame) {
+                    errorLog.addLast(
+                        mapOf(
+                            "at_ms" to System.currentTimeMillis(),
+                            "url" to request.url.toString(),
+                            "error" to (error.description?.toString() ?: "load_error"),
+                        )
+                    )
+                    trim(errorLog, 300)
+                }
+            }
+        }
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
+                consoleLog.addLast(
+                    mapOf(
+                        "at_ms" to System.currentTimeMillis(),
+                        "level" to message.messageLevel().name.lowercase(),
+                        "text" to (message.message() ?: "").take(600),
+                        "line" to message.lineNumber(),
+                        "source" to message.sourceId(),
+                    )
+                )
+                trim(consoleLog, 500)
+                return true
+            }
+
+            override fun onJsAlert(view: WebView, url: String?, message: String?, result: android.webkit.JsResult?): Boolean {
+                dialogLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "type" to "alert", "message" to (message ?: ""), "url" to (url ?: "")))
+                trim(dialogLog, 200)
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsConfirm(view: WebView, url: String?, message: String?, result: android.webkit.JsResult?): Boolean {
+                dialogLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "type" to "confirm", "message" to (message ?: ""), "url" to (url ?: "")))
+                trim(dialogLog, 200)
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsPrompt(view: WebView, url: String?, message: String?, defaultValue: String?, result: android.webkit.JsPromptResult?): Boolean {
+                dialogLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "type" to "prompt", "message" to (message ?: ""), "url" to (url ?: "")))
+                trim(dialogLog, 200)
+                result?.confirm(defaultValue ?: "")
+                return true
+            }
+        }
+        return webView
+    }
+
+    private fun trim(deque: ArrayDeque<Map<String, Any?>>, limit: Int) {
+        while (deque.size > limit) deque.removeFirst()
+    }
+
+    private fun activeTab(): Tab {
+        val current = tabs[activeTabId]
+        if (current != null) return current
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return runBlocking { onMainResult { createTabInternal("main", "about:blank", "main", true) } }
+        }
+        return createTabInternal("main", "about:blank", "main", true)
+    }
+
+    // ---------------- JS bridge ----------------
+
+    inner class JsBridge(private val webView: WebView) {
+        @JavascriptInterface
+        fun postMessage(payload: String) {
+            runCatching {
+                val json = JSONObject(payload)
+                val type = json.optString("type")
+                when (type) {
+                    "error" -> {
+                        errorLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "url" to json.optString("url"), "error" to json.optString("message").take(500)))
+                        trim(errorLog, 300)
+                    }
+                    "password" -> {
+                        if (webView === tabs[activeTabId]?.webView) {
+                            state.passwordFieldFocused = json.optBoolean("focused", false)
+                        }
+                    }
+                    else -> consoleLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "level" to "log", "text" to payload.take(500)))
+                }
+            }
+        }
+    }
+
+    // ---------------- EngineBridge: evaluate ----------------
+
+    override suspend fun evaluate(expression: String): Any? {
+        val tab = onMainResult { activeTab() }
+        val raw = withTimeout(config.evalTimeoutMs) {
+            evalRaw(tab.webView, expression)
+        }
+        return decodeJsResult(raw)
+    }
+
+    private suspend fun evalRaw(webView: WebView, expression: String): String? {
+        val deferred = CompletableDeferred<String?>()
+        onMain {
+            runCatching {
+                webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
+            }.onFailure { deferred.completeExceptionally(it) }
+        }
+        return try {
+            deferred.await()
+        } catch (error: TimeoutCancellationException) {
+            throw ApiError.upstream("evaluate timed out after ${config.evalTimeoutMs}ms")
+        }
+    }
+
+    private fun decodeJsResult(raw: String?): Any? {
+        if (raw == null || raw == "null" || raw.isEmpty()) return null
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return runCatching { JSONArray("[" + trimmed + "]").getString(0) }.getOrElse { trimmed.trim('"') }
+        }
+        return when (trimmed) {
+            "true" -> true
+            "false" -> false
+            "undefined" -> null
+            else -> trimmed.toLongOrNull() ?: trimmed.toDoubleOrNull() ?: raw
+        }
+    }
+
+    // ---------------- EngineBridge: navigation ----------------
+
+    override suspend fun goto(url: String, waitFor: String, timeoutMs: Int): Map<String, Any?> {
+        val tab = onMainResult { activeTab() }
+        val deferred = CompletableDeferred<Boolean>()
+        pendingPageLoads[url] = deferred
+        onMain { tab.webView.loadUrl(url) }
+        val loaded = runCatching { withTimeout(timeoutMs.toLong()) { deferred.await() } }.getOrDefault(false)
+        if (waitFor == "networkidle") {
+            // Best-effort settle: wait for document.readyState === 'complete' a couple times.
+            repeat(4) {
+                val ready = runCatching { evaluate("document.readyState") }.getOrNull()
+                if (ready == "complete") return@repeat
+                kotlinx.coroutines.delay(250)
+            }
+        }
+        val title = runCatching { evaluate("document.title") }.getOrNull()?.toString() ?: ""
+        val finalUrl = runCatching { evaluate("location.href") }.getOrNull()?.toString() ?: url
+        tab.url = finalUrl
+        tab.title = title
+        state.url = finalUrl
+        state.title = title
+        return linkedMapOf("url" to finalUrl, "status" to if (loaded) 200 else 0, "title" to title, "loaded" to loaded)
+    }
+
+    override suspend fun back(): Map<String, Any?> {
+        val tab = onMainResult { activeTab() }
+        val moved = onMainResult {
+            if (tab.webView.canGoBack()) {
+                tab.webView.goBack()
+                true
+            } else false
+        }
+        kotlinx.coroutines.delay(350)
+        return currentPageInfo(moved)
+    }
+
+    override suspend fun forward(): Map<String, Any?> {
+        val tab = onMainResult { activeTab() }
+        val moved = onMainResult {
+            if (tab.webView.canGoForward()) {
+                tab.webView.goForward()
+                true
+            } else false
+        }
+        kotlinx.coroutines.delay(350)
+        return currentPageInfo(moved)
+    }
+
+    override suspend fun reload(): Map<String, Any?> {
+        val tab = onMainResult { activeTab() }
+        onMain { tab.webView.reload() }
+        kotlinx.coroutines.delay(350)
+        return currentPageInfo(true)
+    }
+
+    override suspend fun stop(): Map<String, Any?> {
+        val tab = onMainResult { activeTab() }
+        onMain { tab.webView.stopLoading() }
+        return currentPageInfo(false)
+    }
+
+    private suspend fun currentPageInfo(moved: Boolean): Map<String, Any?> {
+        val url = runCatching { evaluate("location.href") }.getOrNull()?.toString() ?: state.url
+        val title = runCatching { evaluate("document.title") }.getOrNull()?.toString() ?: state.title
+        state.url = url
+        state.title = title
+        return linkedMapOf("url" to url, "status" to if (moved) 200 else 0, "title" to title)
+    }
+
+    // ---------------- EngineBridge: input ----------------
+
+    override suspend fun click(selector: String?, x: Double?, y: Double?, frame: String?) {
+        if (selector != null) {
+            val raw = evalRaw(activeTab().webView, SnapshotScripts.clickSelector(selector))
+            val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+            if (!json.optBoolean("ok", false)) {
+                // Fallback: scroll into view then tap the centre via real touch events.
+                val box = elementBox(selector) ?: throw ApiError.notFound("Element not found: $selector")
+                val page = viewport()
+                val deviceBox = cssToDevicePoint(
+                    (box["x"] ?: 0.0) + (box["width"] ?: 0.0) / 2.0,
+                    (box["y"] ?: 0.0) + (box["height"] ?: 0.0) / 2.0,
+                    page,
+                )
+                tap(deviceBox.first, deviceBox.second)
+            }
+        } else if (x != null && y != null) {
+            val deviceBox = cssToDevicePoint(x, y, viewport())
+            tap(deviceBox.first, deviceBox.second)
+        }
+    }
+
+    private suspend fun tap(deviceX: Double, deviceY: Double) {
+        val tab = onMainResult { activeTab() }
+        val down = SystemClockCompat.now()
+        onMain {
+            val event = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, deviceX.toFloat(), deviceY.toFloat(), 0)
+            tab.webView.dispatchTouchEvent(event)
+            event.recycle()
+        }
+        kotlinx.coroutines.delay(60)
+        val up = SystemClockCompat.now()
+        onMain {
+            val event = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, deviceX.toFloat(), deviceY.toFloat(), 0)
+            tab.webView.dispatchTouchEvent(event)
+            event.recycle()
+        }
+    }
+
+    override suspend fun doubleClick(x: Double, y: Double) {
+        tap(x, y)
+        kotlinx.coroutines.delay(120)
+        tap(x, y)
+    }
+
+    override suspend fun typeText(selector: String, text: String, perKeyDelayMs: Long, clear: Boolean) {
+        val tab = onMainResult { activeTab() }
+        val focusScript = """
+            (function () {
+              var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
+              if (!el) return 'missing';
+              el.scrollIntoView({ block: 'center' });
+              el.focus();
+              if (${clear}) {
+                try { if ('value' in el) { el.value = ''; } else { el.textContent = ''; } } catch (e) {}
+                try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+              }
+              return 'ok';
+            })()
+        """.trimIndent()
+        val focused = evalRaw(tab.webView, focusScript)
+        if (focused?.contains("missing") == true) throw ApiError.notFound("Element not found: $selector")
+        if (perKeyDelayMs <= 0) {
+            evalRaw(tab.webView, insertScript(text))
+            return
+        }
+        for (character in text) {
+            evalRaw(tab.webView, insertScript(character.toString()))
+            kotlinx.coroutines.delay(perKeyDelayMs)
+        }
+    }
+
+    private fun insertScript(value: String): String = """
+        (function (ch) {
+          var el = document.activeElement || document.querySelector('input, textarea');
+          if (!el) return 'no-target';
+          var inserted = false;
+          try {
+            if (document.activeElement === el) { inserted = document.execCommand('insertText', false, ch); }
+          } catch (e) { inserted = false; }
+          if (!inserted) {
+            if ('value' in el) { el.value = (el.value || '') + ch; }
+            else { el.textContent = (el.textContent || '') + ch; }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          return 'ok';
+        })(${SnapshotScripts.jsonString(value)})
+    """.trimIndent()
+
+    override suspend fun select(selector: String, values: List<String>): List<String> {
+        val raw = evalRaw(activeTab().webView, """
+            (function () {
+              var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
+              if (!el) return JSON.stringify({ error: 'not_found' });
+              var wanted = ${JSONArray(values).toString()};
+              if (el.multiple) {
+                for (var i = 0; i < el.options.length; i++) {
+                  el.options[i].selected = wanted.indexOf(el.options[i].value) >= 0;
+                }
+              } else if (el.options.length > 0) {
+                for (var j = 0; j < el.options.length; j++) {
+                  if (el.options[j].value === wanted[0]) { el.selectedIndex = j; break; }
+                }
+              }
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              return JSON.stringify({ selected: wanted, value: el.value });
+            })()
+        """.trimIndent())
+        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        if (json.has("error")) throw ApiError.notFound("Element not found: $selector")
+        val selected = ArrayList<String>()
+        val array = json.optJSONArray("selected")
+        if (array != null) for (index in 0 until array.length()) selected += array.optString(index)
+        return selected
+    }
+
+    override suspend fun check(selector: String, checked: Boolean) {
+        val raw = evalRaw(activeTab().webView, """
+            (function () {
+              var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
+              if (!el) return 'missing';
+              el.checked = ${checked};
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              return 'ok';
+            })()
+        """.trimIndent())
+        if (raw?.contains("missing") == true) throw ApiError.notFound("Element not found: $selector")
+    }
+
+    override suspend fun hover(selector: String) {
+        val raw = evalRaw(activeTab().webView, """
+            (function () {
+              var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
+              if (!el) return 'missing';
+              el.scrollIntoView({ block: 'center' });
+              el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+              el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));
+              return 'ok';
+            })()
+        """.trimIndent())
+        if (raw?.contains("missing") == true) throw ApiError.notFound("Element not found: $selector")
+    }
+
+    override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?> {
+        val body = SnapshotScripts.scrollBy()
+        val raw = evalRaw(activeTab().webView, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
+        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        return linkedMapOf("x" to json.optDouble("x", 0.0), "y" to json.optDouble("y", 0.0))
+    }
+
+    override suspend fun pressKey(key: String) {
+        evalRaw(activeTab().webView, """
+            (function () {
+              var codes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
+              var el = document.activeElement || document.body;
+              var code = codes[${SnapshotScripts.jsonString(key)}] || (${SnapshotScripts.jsonString(key)}.length === 1 ? ${SnapshotScripts.jsonString(key)}.toUpperCase().charCodeAt(0) : 0);
+              var keyName = ${SnapshotScripts.jsonString(key)};
+              ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+                el.dispatchEvent(new KeyboardEvent(type, { key: keyName, code: keyName, keyCode: code, which: code, bubbles: true, cancelable: true }));
+              });
+              if (keyName === 'Enter' && el.form) { try { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); } catch (e) {} }
+              return 'ok';
+            })()
+        """.trimIndent())
+    }
+
+    // ---------------- EngineBridge: touch + wheel for humanizer ----------------
+
+    override suspend fun touchDown(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_DOWN, x, y)
+    override suspend fun touchMove(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_MOVE, x, y)
+    override suspend fun touchUp(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_UP, x, y)
+
+    private suspend fun dispatchTouch(action: Int, x: Double, y: Double) {
+        val tab = onMainResult { activeTab() }
+        val device = cssToDevicePoint(x, y, viewport())
+        val now = SystemClockCompat.now()
+        onMain {
+            val event = MotionEvent.obtain(now, now, action, device.first.toFloat(), device.second.toFloat(), 0)
+            tab.webView.dispatchTouchEvent(event)
+            event.recycle()
+        }
+    }
+
+    override suspend fun wheelAt(x: Double, y: Double, dy: Double) {
+        // Mobile WebViews have no wheel event; translate a wheel delta into a short drag.
+        val startY = y + 4
+        touchDown(x, startY)
+        kotlinx.coroutines.delay(16)
+        touchMove(x, startY - dy * 0.5)
+        kotlinx.coroutines.delay(16)
+        touchMove(x, startY - dy * 0.85)
+        kotlinx.coroutines.delay(16)
+        touchUp(x, startY - dy)
+    }
+
+    /** CSS px → device px using the WebView's scale + density. */
+    private suspend fun cssToDevicePoint(cssX: Double, cssY: Double, viewport: Map<String, Double>): Pair<Double, Double> {
+        val tab = onMainResult { activeTab() }
+        val density = context.resources.displayMetrics.density.toDouble()
+        val cssWidth = viewport["width"]?.takeIf { it > 0 } ?: 390.0
+        val factor = if (tab.webView.width > 0) tab.webView.width / cssWidth else density
+        return (cssX * factor) to (cssY * factor)
+    }
+
+    override suspend fun elementBox(selector: String): Map<String, Double>? {
+        val raw = evalRaw(activeTab().webView, SnapshotScripts.locate(selector))
+        if (raw == null || raw == "null") return null
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        return linkedMapOf(
+            "x" to json.optDouble("x", 0.0),
+            "y" to json.optDouble("y", 0.0),
+            "width" to json.optDouble("width", 0.0),
+            "height" to json.optDouble("height", 0.0),
+        )
+    }
+
+    override suspend fun viewport(): Map<String, Double> {
+        val raw = evalRaw(activeTab().webView, "JSON.stringify({width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1})")
+        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        val width = json.optDouble("width", 390.0).takeIf { it > 0 } ?: 390.0
+        val height = json.optDouble("height", 780.0).takeIf { it > 0 } ?: 780.0
+        return linkedMapOf("width" to width, "height" to height, "dpr" to json.optDouble("dpr", 2.0))
+    }
+
+    override suspend fun currentUrl(): String = tabs[activeTabId]?.url ?: state.url
+
+    override suspend fun currentTitle(): String = tabs[activeTabId]?.title ?: state.title
+
+    override suspend fun pageText(): String = runCatching { evalRaw(activeTab().webView, SnapshotScripts.bodyText())?.let { unquote(it) } ?: "" }.getOrDefault("")
+
+    private fun unquote(value: String): String {
+        val trimmed = value.trim()
+        if (!trimmed.startsWith("\"")) return trimmed
+        return runCatching { JSONArray("[" + trimmed + "]").getString(0) }.getOrElse { trimmed.trim('"') }
+    }
+
+    // ---------------- EngineBridge: screenshots ----------------
+
+    override suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray {
+        val tab = onMainResult { activeTab() }
+        val frames = ArrayList<Bitmap>()
+        val pageInfo = runCatching {
+            val info = runCatching { JSONObject(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})") ?: "{}") }.getOrDefault(JSONObject())
+            Triple(info.optDouble("h", 0.0), info.optDouble("innerH", 0.0), info.optDouble("y", 0.0))
+        }.getOrDefault(Triple(0.0, 0.0, 0.0))
+        val capture = onMainResult { captureView(tab.webView) }
+        if (!fullPage || pageInfo.first <= pageInfo.second * 1.05) {
+            frames += capture
+        } else {
+            frames += capture
+            val originalY = pageInfo.third
+            val steps = ((pageInfo.first / pageInfo.second).toInt() + 1).coerceAtMost(12)
+            val step = (pageInfo.second * 0.95)
+            for (index in 1 until steps) {
+                evalRaw(tab.webView, "window.scrollTo(0, ${originalY + step * index})")
+                kotlinx.coroutines.delay(180)
+                frames += onMainResult { captureView(tab.webView) }
+            }
+            evalRaw(tab.webView, "window.scrollTo(0, $originalY)")
+        }
+        return stitchAndEncode(frames, quality, maxWidth)
+    }
+
+    private fun captureView(view: WebView): Bitmap {
+        val width = view.width.coerceAtLeast(1)
+        val height = view.height.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        view.draw(canvas)
+        return bitmap
+    }
+
+    private fun stitchAndEncode(frames: List<Bitmap>, quality: Int, maxWidth: Int): ByteArray {
+        val combined: Bitmap = if (frames.size == 1) frames[0] else {
+            val width = frames.maxOf { it.width }
+            val height = frames.sumOf { it.height }
+            val stitched = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(stitched)
+            var y = 0f
+            for (frame in frames) {
+                canvas.drawBitmap(frame, 0f, y, null)
+                y += frame.height
+            }
+            stitched
+        }
+        val scaled = if (combined.width > maxWidth) {
+            val ratio = maxWidth.toDouble() / combined.width
+            Bitmap.createScaledBitmap(combined, maxWidth, (combined.height * ratio).toInt().coerceAtLeast(1), true)
+        } else combined
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
+        return out.toByteArray()
+    }
+
+    override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? {
+        return runCatching {
+            val tab = onMainResult { activeTab() }
+            val bitmap = onMainResult { captureView(tab.webView) }
+            val scaled = if (bitmap.width > maxWidth) {
+                val ratio = maxWidth.toDouble() / bitmap.width
+                Bitmap.createScaledBitmap(bitmap, maxWidth, (bitmap.height * ratio).toInt().coerceAtLeast(1), true)
+            } else bitmap
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
+            out.toByteArray()
+        }.getOrNull()
+    }
+
+    // ---------------- EngineBridge: media ----------------
+
+    override suspend fun mediaList(): List<Map<String, Any?>> {
+        val raw = evalRaw(activeTab().webView, SnapshotScripts.mediaList())
+        val items = runCatching { JSONArray(unquote(raw ?: "[]")) }.getOrElse { JSONArray() }
+        val out = ArrayList<Map<String, Any?>>()
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            val map = LinkedHashMap<String, Any?>()
+            for (key in item.keys()) map[key] = if (item.isNull(key)) null else item.opt(key)
+            out += map
+        }
+        // Blob URLs cannot be fetched by the agent; try to inline them as data URLs.
+        return out.map { maybeResolveBlob(it) }
+    }
+
+    private suspend fun maybeResolveBlob(item: Map<String, Any?>): Map<String, Any?> {
+        val url = item["url"]?.toString() ?: return item
+        if (!url.startsWith("blob:")) return item
+        return item + ("reachable" to false)
+    }
+
+    override suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?> {
+        if (url.startsWith("blob:")) {
+            return downloadBlobViaJs(url, maxBytes, filename)
+        }
+        return kotlinx.coroutines.withContext(Dispatchers.IO) { downloadMediaSync(url, maxBytes, filename) }
+    }
+
+    private suspend fun downloadBlobViaJs(blobUrl: String, maxBytes: Long, filename: String?): Map<String, Any?> {
+        val script = """
+            (async function () {
+              const response = await fetch(${SnapshotScripts.jsonString(blobUrl)});
+              const buffer = await response.arrayBuffer();
+              if (buffer.byteLength > $maxBytes) throw new Error('Media exceeds maxBytes');
+              let binary = '';
+              const bytes = new Uint8Array(buffer);
+              for (let i = 0; i < bytes.length; i += 32768) {
+                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+              }
+              return btoa(binary);
+            })()
+        """.trimIndent()
+        val encoded = runCatching { unquote(evalRaw(activeTab().webView, script) ?: "\"\"") }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+            ?: throw ApiError.badRequest("Blob media could not be fetched.")
+        val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrElse { throw ApiError.badRequest("Blob media decode failed.") }
+        if (bytes.size > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
+        return saveDownload(UUID.randomUUID().toString(), filename ?: "blob-media", "application/octet-stream", bytes)
+    }
+
+    private fun downloadMediaSync(url: String, maxBytes: Long, filename: String?): Map<String, Any?> {
+        val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+        val requestBuilder = Request.Builder().url(url).header("User-Agent", MOBILE_CHROME_UA)
+        if (!cookies.isNullOrBlank()) requestBuilder.header("Cookie", cookies)
+        val tab = tabs[activeTabId]
+        if (tab != null) runCatching { requestBuilder.header("Referer", tab.url) }
+        http.newCall(requestBuilder.build()).execute().use { response ->
+            if (!response.isSuccessful) throw ApiError.badRequest("Media download returned HTTP ${response.code}.")
+            val declared = response.header("Content-Length")?.toLongOrNull() ?: 0L
+            if (declared > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
+            val contentType = response.header("Content-Type")?.substringBefore(';') ?: "application/octet-stream"
+            val body = response.body
+            val bytes = body?.bytes() ?: throw ApiError.badRequest("Empty media response.")
+            if (bytes.size > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
+            val name = filename ?: guessFilename(url, null)
+            return saveDownload(UUID.randomUUID().toString(), name, contentType, bytes)
+        }
+    }
+
+    private fun saveDownload(id: String, filename: String, contentType: String, bytes: ByteArray): Map<String, Any?> {
+        val dir = File(context.filesDir, "gf/downloads").apply { mkdirs() }
+        val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "-").take(160).ifBlank { "media.bin" }
+        val file = File(dir, safeName)
+        val finalFile = if (file.exists()) File(dir, "${System.currentTimeMillis()}-$safeName") else file
+        finalFile.writeBytes(bytes)
+        val record = linkedMapOf<String, Any?>(
+            "file_ref" to "gf-" + com.gfbrowser.core.AbbBackup.sha256Hex((finalFile.name + bytes.size).toByteArray()).take(16),
+            "path" to finalFile.absolutePath,
+            "bytes" to bytes.size,
+            "content_type" to contentType,
+            "sha256" to com.gfbrowser.core.AbbBackup.sha256Hex(bytes),
+            "completed_at_ms" to System.currentTimeMillis(),
+        )
+        downloads.addLast(record)
+        trim(downloads, 200)
+        state.downloads = downloads.toList()
+        return record
+    }
+
+    private fun guessFilename(url: String, contentDisposition: String?): String {
+        val fromHeader = contentDisposition?.let { header ->
+            Regex("filename=\"?([^\";]+)\"?").find(header)?.groupValues?.get(1)
+        }
+        val fromUrl = runCatching { java.net.URLDecoder.decode(url.substringBefore('?').substringAfterLast('/'), "UTF-8") }.getOrNull()
+        val name = (fromHeader ?: fromUrl ?: "download").ifBlank { "download" }
+        return if (name.contains('.') || name.contains('?')) name else "$name.bin"
+    }
+
+    // ---------------- EngineBridge: tabs ----------------
+
+    override suspend fun listTabs(): List<Map<String, Any?>> {
+        return onMainResult {
+            tabs.values.map { tab ->
+                linkedMapOf<String, Any?>(
+                    "id" to tab.id,
+                    "name" to tab.name,
+                    "title" to tab.title.ifBlank { "New tab" },
+                    "url" to tab.url,
+                    "active" to (tab.id == activeTabId),
+                )
+            }
+        }
+    }
+
+    override suspend fun openTab(url: String, name: String?): Map<String, Any?> {
+        return onMainResult {
+            val id = newTabId()
+            val tab = createTabInternal(id, "about:blank", name, loadImmediately = false)
+            if (url != "about:blank") tab.webView.loadUrl(url)
+            tab.url = url
+            tab.title = name ?: "New tab"
+            activeTabId = id
+            state.tabCount = tabs.size
+            ensureActiveTabAttached()
+            linkedMapOf("id" to id, "name" to name, "url" to url, "title" to tab.title, "active" to true)
+        }
+    }
+
+    override suspend fun closeTab(tabId: String) {
+        onMainResult {
+            val tab = tabs.remove(tabId) ?: return@onMainResult
+            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+            runCatching { tab.webView.destroy() }
+            if (activeTabId == tabId) {
+                activeTabId = tabs.keys.firstOrNull() ?: run {
+                    val fresh = createTabInternal("main", "about:blank", "main", true)
+                    fresh.id
+                }
+            }
+            state.tabCount = tabs.size
+            ensureActiveTabAttached()
+        }
+    }
+
+    override suspend fun focusTab(tabId: String): Map<String, Any?> {
+        return onMainResult {
+            if (!tabs.containsKey(tabId)) throw ApiError.notFound("Tab not found: $tabId", "tab_not_found")
+            activeTabId = tabId
+            val tab = tabs[tabId]!!
+            state.tabCount = tabs.size
+            ensureActiveTabAttached()
+            linkedMapOf("id" to tab.id, "name" to tab.name, "title" to tab.title, "url" to tab.url, "active" to true)
+        }
+    }
+
+    // ---------------- EngineBridge: events + files ----------------
+
+    override suspend fun pollEvents(): Map<String, Any?> {
+        val snapshot = linkedMapOf(
+            "console" to consoleLog.toList(),
+            "errors" to errorLog.toList(),
+            "dialogs" to dialogLog.toList(),
+            "downloads" to downloads.toList(),
+        )
+        state.consoleLog = consoleLog.toList()
+        state.errors = errorLog.toList()
+        state.dialogs = dialogLog.toList()
+        state.downloads = downloads.toList()
+        return snapshot
+    }
+
+    override suspend fun pushFile(fileRef: String, base64Chunk: String, offset: Long): Map<String, Any?> {
+        val dir = File(context.filesDir, "gf/files").apply { mkdirs() }
+        val safe = fileRef.replace(Regex("[^A-Za-z0-9._-]"), "-")
+        if (safe.isEmpty()) throw ApiError.badRequest("fileRef is required")
+        val file = File(dir, safe)
+        val bytes = Base64.getDecoder().decode(base64Chunk)
+        java.io.RandomAccessFile(file, "rw").use { randomAccess ->
+            randomAccess.seek(offset)
+            randomAccess.write(bytes)
+        }
+        return linkedMapOf("file_ref" to safe, "written" to bytes.size, "offset" to offset, "total_bytes" to file.length())
+    }
+
+    override suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?> {
+        val dir = File(context.filesDir, "gf/files")
+        val safe = fileRef.replace(Regex("[^A-Za-z0-9._-]"), "-")
+        val file = File(dir, safe)
+        if (!file.exists()) throw ApiError.notFound("File not found: $fileRef", "file_not_found")
+        val total = file.length()
+        if (offset > total) throw ApiError.badRequest("offset past end of file")
+        val chunkSize = minOf(length.toLong(), total - offset).toInt()
+        val bytes = ByteArray(chunkSize)
+        java.io.RandomAccessFile(file, "r").use { randomAccess ->
+            randomAccess.seek(offset)
+            randomAccess.readFully(bytes)
+        }
+        return linkedMapOf(
+            "file_ref" to safe,
+            "offset" to offset,
+            "bytes" to chunkSize,
+            "total_bytes" to total,
+            "eof" to (offset + chunkSize >= total),
+            "chunk_b64" to Base64.getEncoder().encodeToString(bytes),
+        )
+    }
+
+    // ---------------- misc helpers ----------------
+
+    fun currentActiveUrl(): String = tabs[activeTabId]?.url ?: state.url
+
+    fun destroyAll() {
+        onMain {
+            for (tab in tabs.values) runCatching { tab.webView.destroy() }
+            tabs.clear()
+        }
+    }
+
+    companion object {
+        const val MOBILE_CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 15; OPPO A6x 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    }
+}
+
+object SystemClockCompat {
+    fun now(): Long = android.os.SystemClock.uptimeMillis()
+}

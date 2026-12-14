@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">GF Browser</string>
+    <string name="setup_title">GF Browser Setup</string>
+    <string name="url_hint">Search or type URL</string>
+    <string name="nav_browse">Browse</string>
+    <string name="nav_activity">GF Activity</string>
+    <string name="nav_settings">Settings</string>
+</resources>

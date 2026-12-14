@@ -1,0 +1,649 @@
+package com.gfbrowser.core
+
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+
+/** Side-channel events (Kartoot Panel feed, activity notes). */
+interface ActivitySink {
+    fun publish(kind: String, label: String, detail: String = "", ok: Boolean = true)
+}
+
+object NullActivitySink : ActivitySink {
+    override fun publish(kind: String, label: String, detail: String, ok: Boolean) = Unit
+}
+
+data class AuthPrincipal(
+    val kind: String, // "master" | "scoped" | "relay"
+    val scope: String, // "full" | "read"
+    val label: String? = null,
+)
+
+/**
+ * Pure command layer: the whole agent contract lives here, independent of Android.
+ * `HttpApi` (loopback REST) and `RelayClient` (outbound WebSocket) both call `dispatch`.
+ */
+class CommandLayer(
+    val config: GfConfig,
+    private val engine: EngineBridge,
+    val state: AgentState,
+    val rate: RateLimiter = RateLimiter(config.actionRateLimit, config.actionRateWindowSeconds),
+    val metrics: MetricsTracker = MetricsTracker(),
+    val access: AccessStore = AccessStore(),
+    private val activity: ActivitySink = NullActivitySink,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val sleeper: suspend (Double) -> Unit = { delay(it.toLong()) },
+) {
+    private val idCounter = AtomicLong(0L)
+    private var humanizer = Humanizer(config)
+    private val commandLog = ArrayDeque<String>()
+
+    fun newRunId(prefix: String): String = prefix + "-" + idCounter.incrementAndGet().toString().padStart(4, '0')
+
+    fun recentCommands(limit: Int = 20): List<String> = synchronized(commandLog) { commandLog.takeLast(limit) }
+
+    @Suppress("unused")
+    val commandLogSize: Int get() = synchronized(commandLog) { commandLog.size }
+
+    suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        val started = System.nanoTime()
+        val path = rawPath.trimEnd('/').ifEmpty { "/" }
+        val endpoint = "$method $path"
+        try {
+            requireAuth(path, principal)
+            checkMode()
+            val result = route(method, path, query, body, principal)
+            finish(endpoint, started)
+            return result
+        } catch (error: ApiError) {
+            metrics.recordLatency(endpoint, elapsedMs(started))
+            metrics.recordEgress(endpoint, error.toJsonObject().length.toLong())
+            activity.publish(
+                kind = if (error.status >= 500) ActivityKinds.ERROR else ActivityKinds.SYSTEM,
+                label = "API $method $path → ${error.status} ${error.error}",
+                detail = error.detail,
+                ok = false,
+            )
+            throw error
+        }
+    }
+
+    private fun elapsedMs(started: Long): Double = (System.nanoTime() - started) / 1_000_000.0
+
+    private fun finish(endpoint: String, started: Long) {
+        metrics.recordLatency(endpoint, elapsedMs(started))
+        synchronized(commandLog) {
+            commandLog.addLast(endpoint)
+            while (commandLog.size > 500) commandLog.removeFirst()
+        }
+    }
+
+    private fun requireAuth(path: String, principal: AuthPrincipal?) {
+        if (path == "/health") return
+        if (principal == null) throw ApiError.unauthorized()
+    }
+
+    private fun checkMode() {
+        if (!state.gfMode) throw ApiError.unavailable("GF Mode is OFF. Agent channels are disabled.")
+        if (state.paused) throw ApiError.paused()
+    }
+
+    private fun authorize(principal: AuthPrincipal?, endpoint: String): String {
+        val scope = if (principal == null) "master" else principal.scope
+        if (scope == "read" && !isReadOnlyEndpoint(endpoint)) {
+            throw ApiError.forbidden("Read-only token cannot call $endpoint.", "read_only_token")
+        }
+        return scope
+    }
+
+    private fun isReadOnlyEndpoint(endpoint: String): Boolean {
+        return endpoint in setOf(
+            "tabs_get", "snapshot", "console", "errors", "dialogs", "media", "downloads",
+            "screenshot", "metrics", "access_list",
+        )
+    }
+
+    private suspend fun route(
+        method: String,
+        path: String,
+        query: Map<String, String>,
+        body: JSONObject?,
+        principal: AuthPrincipal?,
+    ): Map<String, Any?> {
+        // --- health ---
+        if (path == "/health" && method == "GET") {
+            return linkedMapOf(
+                "status" to "ok",
+                "app_version" to config.versionName,
+                "engine" to config.engine,
+                "battery_percent" to state.batteryPercent,
+                "ram_used_mb" to state.ramUsedMb,
+                "tab_count" to state.tabCount,
+                "gf_mode" to state.gfMode,
+                "paused" to state.paused,
+                "intervention" to state.intervention,
+            )
+        }
+
+        // --- master-only control ---
+        if (path == "/v1/access" && method == "GET") {
+            authorize(principal, "access_list")
+            return mapOf("tokens" to access.list(clock()))
+        }
+        if (path == "/v1/access" && method == "POST") {
+            authorize(principal, "access_issue")
+            return issueAccess(body)
+        }
+        if (path == "/v1/access/revoke" && method == "POST") {
+            authorize(principal, "access_revoke")
+            val token = Json.str(body, "token") ?: throw ApiError.badRequest("token is required")
+            return mapOf("revoked" to access.revoke(token))
+        }
+        if (path == "/v1/metrics" && method == "GET") {
+            authorize(principal, "metrics")
+            val snapshot = metrics.snapshot().toMutableMap()
+            snapshot["rate"] = linkedMapOf(
+                "limit" to rate.snapshot(clock()).limit,
+                "remaining" to rate.snapshot(clock()).remaining,
+                "window_seconds" to rate.windowSeconds,
+            )
+            snapshot["recent_commands"] = recentCommands()
+            return snapshot
+        }
+
+        // --- profile-scoped routes ---
+        val prefix = config.endpointProfiles
+        if (!path.startsWith(prefix)) throw ApiError.notFound("Unknown route: $path", "unknown_route")
+        val rest = path.removePrefix(prefix).ifEmpty { "/" }
+
+        return when {
+            rest == "/health" && method == "GET" -> health(principal)
+            rest == "/tabs" && method == "GET" -> tabsList(principal)
+            rest == "/tabs" && method == "POST" -> tabsMutate(body, principal)
+            rest == "/goto" && method == "POST" -> goto(body, principal)
+            rest == "/back" && method == "POST" -> navAction(principal, "back") { engine.back() }
+            rest == "/forward" && method == "POST" -> navAction(principal, "forward") { engine.forward() }
+            rest == "/reload" && method == "POST" -> navAction(principal, "reload") { engine.reload() }
+            rest == "/stop" && method == "POST" -> navAction(principal, "stop") { engine.stop() }
+            rest == "/click" && method == "POST" -> click(body, principal)
+            rest == "/type" && method == "POST" -> type(body, principal)
+            rest == "/scroll" && method == "POST" -> scroll(body, principal)
+            rest == "/keyboard" && method == "POST" -> keyboard(body, principal)
+            rest == "/select" && method == "POST" -> select(body, principal)
+            rest == "/check" && method == "POST" -> check(body, principal)
+            rest == "/hover" && method == "POST" -> hover(body, principal)
+            rest == "/human/click" && method == "POST" -> humanClick(body, principal)
+            rest == "/human/type" && method == "POST" -> humanType(body, principal)
+            rest == "/human/scroll" && method == "POST" -> humanScroll(body, principal)
+            rest == "/screenshot" && method == "POST" -> screenshot(body, principal)
+            rest == "/snapshot" && method == "GET" -> snapshot(principal, query)
+            rest == "/console" && method == "GET" -> mapOf("entries" to state.consoleLog.takeLast(query["limit"]?.toIntOrNull() ?: 200))
+            rest == "/errors" && method == "GET" -> mapOf("entries" to state.errors.takeLast(query["limit"]?.toIntOrNull() ?: 200))
+            rest == "/dialogs" && method == "GET" -> mapOf("entries" to state.dialogs.takeLast(query["limit"]?.toIntOrNull() ?: 100))
+            rest == "/evaluate" && method == "POST" -> evaluate(body, principal)
+            rest == "/media" && method == "GET" -> media(principal)
+            rest == "/media/download" && method == "POST" -> mediaDownload(body, principal)
+            rest == "/screencast" && method == "POST" -> screencast(body, principal)
+            rest == "/downloads" && method == "GET" -> mapOf("downloads" to state.downloads)
+            rest == "/file/push" && method == "POST" -> filePush(body, principal)
+            rest == "/file/pull" && method == "POST" -> filePull(body, principal)
+            rest == "/intervention" && method == "GET" -> interventionGet(principal)
+            rest == "/clear-intervention" && method == "POST" -> clearIntervention(principal)
+            rest == "/activity/note" && method == "POST" -> activityNote(body, principal)
+            rest == "/upload" && method == "POST" -> throw ApiError.badRequest("Upload requires a file chooser; use the in-app picker.")
+            else -> throw ApiError.notFound("Unknown route: $method $path", "unknown_route")
+        }
+    }
+
+    // ---------------- control (gf mode / pause) ----------------
+
+    fun setGfMode(enabled: Boolean) {
+        state.gfMode = enabled
+        if (!enabled) state.paused = false
+        activity.publish(ActivityKinds.SYSTEM, if (enabled) "GF Mode ON" else "GF Mode OFF")
+    }
+
+    fun setPaused(paused: Boolean) {
+        state.paused = paused
+        activity.publish(
+            ActivityKinds.SYSTEM,
+            if (paused) "GF paused by you" else "GF resumed",
+            ok = true,
+        )
+    }
+
+    // ---------------- auth + budget helpers ----------------
+
+    private fun authorizeAndBudget(principal: AuthPrincipal?, actionName: String): Unit {
+        authorize(principal, actionName)
+        val decision = rate.check(clock())
+        if (!decision.allowed) {
+            throw ApiError.tooManyRequests(
+                "Action budget exhausted (${decision.limit} actions / ${decision.windowSeconds.toInt()}s). Retry after ${decision.retryAfterSeconds}s.",
+                "action_budget_exhausted",
+                decision.retryAfterSeconds,
+            )
+        }
+        metrics.countAction()
+    }
+
+    private suspend fun requireClean(principal: AuthPrincipal?, action: String) {
+        authorizeAndBudget(principal, action)
+        if (state.intervention) {
+            throw ApiError.intervention()
+        }
+        if (state.passwordFieldFocused) {
+            throw ApiError.forbidden(
+                "A password/OTP field is focused; the agent never receives typed secrets.",
+                "credential_field_focused",
+            )
+        }
+    }
+
+    private suspend fun refreshInterventionFromPage() {
+        val verdict = Intervention.detect(state.url, state.title, runCatching { engine.pageText() }.getOrDefault(""))
+        state.intervention = verdict.required
+        state.interventionMarkers = verdict.markers
+    }
+
+    // ---------------- routes: profiles ----------------
+
+    private suspend fun health(principal: AuthPrincipal?): Map<String, Any?> {
+        refreshInterventionFromPage()
+        return linkedMapOf(
+            "profile" to config.defaultProfile,
+            "app_version" to config.versionName,
+            "engine" to config.engine,
+            "gf_mode" to state.gfMode,
+            "paused" to state.paused,
+            "url" to engine.currentUrl(),
+            "title" to engine.currentTitle(),
+            "tabs" to engine.listTabs().size,
+            "battery_percent" to state.batteryPercent,
+            "ram_used_mb" to state.ramUsedMb,
+        )
+    }
+
+    private suspend fun tabsList(principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "tabs_get")
+        val tabs = engine.listTabs()
+        return mapOf("tabs" to tabs, "active" to tabs.firstOrNull { it["active"] == true }?.get("id"))
+    }
+
+    private suspend fun tabsMutate(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "tabs_mutate")
+        val action = Json.str(body, "action") ?: "list"
+        when (action) {
+            "open" -> {
+                val url = Json.str(body, "url") ?: "about:blank"
+                if (!UrlPolicy.isWebUrl(url) && url != "about:blank") throw ApiError.badRequest("Only http/https/about:blank tabs are allowed.")
+                val tab = engine.openTab(url, Json.str(body, "name"))
+                state.tabCount = engine.listTabs().size
+                activity.publish(ActivityKinds.NAVIGATION, "GF opened a new tab: ${url.take(80)}")
+                return mapOf("tab" to tab)
+            }
+            "close" -> {
+                val id = Json.str(body, "tab_id") ?: throw ApiError.badRequest("tab_id is required")
+                engine.closeTab(id)
+                state.tabCount = engine.listTabs().size
+                activity.publish(ActivityKinds.NAVIGATION, "GF closed tab $id")
+                return mapOf("closed" to id)
+            }
+            "focus", "switch" -> {
+                val id = Json.str(body, "tab_id") ?: throw ApiError.badRequest("tab_id is required")
+                val tab = engine.focusTab(id)
+                activity.publish(ActivityKinds.NAVIGATION, "GF switched to tab: ${tab["title"] ?: id}")
+                return mapOf("tab" to tab)
+            }
+            else -> throw ApiError.badRequest("action must be open|close|focus")
+        }
+    }
+
+    // ---------------- routes: navigation ----------------
+
+    private suspend fun goto(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "goto")
+        val url = Json.str(body, "url") ?: throw ApiError.badRequest("url is required")
+        val candidate = if (UrlPolicy.isWebUrl(url)) url else (UrlPolicy.normalizeInput(url) ?: throw ApiError.badRequest("Only http/https/about:blank navigation is allowed."))
+        if (!UrlPolicy.isWebUrl(candidate) && candidate != "about:blank") {
+            throw ApiError.badRequest("Only http/https/about:blank navigation is allowed.")
+        }
+        val wait = Json.str(body, "wait", "load") ?: "load"
+        val timeout = Json.int(body, "timeoutMs", 30_000)
+        val result = engine.goto(candidate, wait, timeout)
+        state.url = (result["url"] as? String) ?: candidate
+        state.title = (result["title"] as? String) ?: ""
+        refreshInterventionFromPage()
+        activity.publish(ActivityKinds.NAVIGATION, "GF opened ${shortUrl(state.url)}", state.title)
+        return result
+    }
+
+    private suspend fun navAction(principal: AuthPrincipal?, name: String, block: suspend () -> Map<String, Any?>): Map<String, Any?> {
+        authorizeAndBudget(principal, name)
+        val result = block()
+        state.url = (result["url"] as? String) ?: state.url
+        refreshInterventionFromPage()
+        activity.publish(ActivityKinds.NAVIGATION, "GF did $name")
+        return result
+    }
+
+    // ---------------- routes: input ----------------
+
+    private suspend fun click(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "click")
+        val selector = Json.str(body, "selector")
+        val x = if (Json.exists(body, "x")) Json.double(body, "x", 0.0) else null
+        val y = if (Json.exists(body, "y")) Json.double(body, "y", 0.0) else null
+        if (selector == null && (x == null || y == null)) throw ApiError.badRequest("selector or x/y is required")
+        engine.click(selector, x, y)
+        activity.publish(ActivityKinds.INPUT, "GF clicked ${selector ?: "at (${x?.toInt()},${y?.toInt()})"}")
+        return Responses.ok()
+    }
+
+    private suspend fun type(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "type")
+        if (state.intervention) throw ApiError.intervention()
+        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        val text = Json.str(body, "text") ?: ""
+        val delayMs = Json.long(body, "perKeyDelayMs", 0L)
+        engine.typeText(selector, text, delayMs, Json.bool(body, "clear", true))
+        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars into $selector")
+        return Responses.ok()
+    }
+
+    private suspend fun humanType(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "human_type")
+        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        val text = Json.str(body, "text") ?: ""
+        val seed = if (Json.exists(body, "seed")) Json.long(body, "seed", 0L) else null
+        val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
+        val delay = Json.long(body, "perKeyDelayMs", -1L).let { if (it >= 0) it.toDouble() else humanizer.keyDelayMs() }
+        engine.typeText(selector, text, delay.toLong(), Json.bool(body, "clear", true))
+        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars (humanized) into $selector")
+        return Responses.ok(linkedMapOf("humanized" to true, "delay_ms" to delay.toLong()))
+    }
+
+    private suspend fun humanClick(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "human_click")
+        val seed = if (Json.exists(body, "seed")) Json.long(body, "seed", 0L) else null
+        val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
+        val selector = Json.str(body, "selector")
+        val (targetX, targetY) = clickTargets(body, humanizer, selector)
+        val rng = humanizer.random()
+        val from = Point(rng.nextDouble(40.0, 160.0), rng.nextDouble(40.0, 160.0))
+        val to = Point(targetX, targetY)
+        val steps = humanizer.stepsFor(from, to)
+        val path = Bezier.path(from, to, steps, rng)
+        for (point in path) {
+            engine.touchMove(point.x, point.y)
+            sleeper(humanizer.moveDelayMs())
+        }
+        engine.touchDown(targetX, targetY)
+        sleeper(humanizer.holdMs())
+        engine.touchUp(targetX, targetY)
+        activity.publish(ActivityKinds.INPUT, "GF clicked (humanized) ${selector ?: "at (${targetX.toInt()},${targetY.toInt()})"}")
+        return Responses.ok(linkedMapOf("humanized" to true, "steps" to steps))
+    }
+
+    private suspend fun clickTargets(body: JSONObject?, humanizer: Humanizer, selector: String?): Pair<Double, Double> {
+        if (selector != null) {
+            val box = engine.elementBox(selector)
+                ?: throw ApiError.notFound("Element not found for selector: $selector")
+            val point = humanizer.clickPoint(box["x"] ?: 0.0, box["y"] ?: 0.0, box["width"] ?: 0.0, box["height"] ?: 0.0)
+            return point.x to point.y
+        }
+        val x = Json.double(body, "x", Double.NaN)
+        val y = Json.double(body, "y", Double.NaN)
+        if (x.isNaN() || y.isNaN()) throw ApiError.badRequest("selector or x/y is required")
+        return x to y
+    }
+
+    private suspend fun scroll(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "scroll")
+        val dy = Json.double(body, "dy", 0.0)
+        val dx = Json.double(body, "dx", 0.0)
+        val result = engine.scroll(dy, dx, Json.bool(body, "smooth", false))
+        activity.publish(ActivityKinds.INPUT, "GF scrolled ${dy.toInt()}px")
+        return result
+    }
+
+    private suspend fun humanScroll(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "human_scroll")
+        val kind = Json.str(body, "kind", "reel") ?: "reel"
+        val direction = Json.int(body, "direction", 1)
+        val seed = if (Json.exists(body, "seed")) Json.long(body, "seed", 0L) else null
+        val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
+        val viewport = engine.viewport()
+        val height = viewport["height"] ?: 800.0
+        val width = viewport["width"] ?: 400.0
+        val plan = if (kind == "reel") humanizer.reelSwipe(height, direction) else humanizer.wheelSwipe(height, direction)
+        val centerX = width / 2.0
+        val centerY = height / 2.0
+        val stepDy = plan.totalDy / plan.steps
+        if (kind == "reel") {
+            val startY = if (direction > 0) height * 0.78 else height * 0.22
+            var currentY = startY
+            engine.touchDown(centerX, currentY)
+            for (index in 0 until plan.steps) {
+                currentY += -stepDy
+                engine.touchMove(centerX, currentY)
+                sleeper(plan.perStepMs)
+            }
+            engine.touchUp(centerX, currentY)
+        } else {
+            for (index in 0 until plan.steps) {
+                engine.wheelAt(centerX, centerY, stepDy)
+                sleeper(plan.perStepMs)
+            }
+        }
+        if (plan.dwellMs > 0) sleeper(plan.dwellMs)
+        activity.publish(ActivityKinds.INPUT, "GF ${if (kind == "reel") "swiped" else "scrolled"} (humanized ${kind})")
+        return linkedMapOf("humanized" to true, "kind" to kind, "steps" to plan.steps, "total_dy" to plan.totalDy, "dwell_ms" to plan.dwellMs)
+    }
+
+    private suspend fun keyboard(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "keyboard")
+        val key = Json.str(body, "key") ?: throw ApiError.badRequest("key is required")
+        engine.pressKey(key)
+        activity.publish(ActivityKinds.INPUT, "GF pressed key $key")
+        return Responses.ok()
+    }
+
+    private suspend fun select(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "select")
+        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        val values = body?.optJSONArray("values")?.let { array ->
+            (0 until array.length()).map { array.optString(it) }
+        } ?: listOfNotNull(Json.str(body, "value"))
+        if (values.isEmpty()) throw ApiError.badRequest("values is required")
+        val selected = engine.select(selector, values)
+        activity.publish(ActivityKinds.INPUT, "GF selected $selected in $selector")
+        return mapOf("selected" to selected)
+    }
+
+    private suspend fun check(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "check")
+        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        engine.check(selector, Json.bool(body, "checked", true))
+        activity.publish(ActivityKinds.INPUT, "GF toggled $selector")
+        return Responses.ok()
+    }
+
+    private suspend fun hover(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        requireClean(principal, "hover")
+        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        engine.hover(selector)
+        return Responses.ok()
+    }
+
+    // ---------------- routes: perception ----------------
+
+    private suspend fun screenshot(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "screenshot")
+        val quality = Json.int(body, "quality", config.screenshotDefaultQuality).coerceIn(10, 100)
+        val maxWidth = Json.int(body, "maxWidth", config.screenshotDefaultMaxWidth).coerceIn(160, 2048)
+        val fullPage = Json.bool(body, "fullPage", false)
+        val bytes = engine.screenshotJpeg(quality, maxWidth, fullPage)
+        activity.publish(ActivityKinds.PERCEPTION, "GF took a screenshot", "${bytes.size / 1024} KB, q$quality, ≤${maxWidth}px")
+        return linkedMapOf(
+            "mime" to "image/jpeg",
+            "quality" to quality,
+            "max_width" to maxWidth,
+            "bytes" to bytes.size,
+            "image_b64" to Base64.getEncoder().encodeToString(bytes),
+        )
+    }
+
+    private suspend fun snapshot(principal: AuthPrincipal?, query: Map<String, String>): Map<String, Any?> {
+        authorize(principal, "snapshot")
+        val limit = (query["max_nodes"] ?: query["maxNodes"])?.toIntOrNull()?.coerceIn(1, 5000) ?: 2000
+        val raw = engine.evaluate(SnapshotScripts.snapshot(limit)) ?: "{}"
+        val parsed = runCatching { JSONObject(raw.toString()) }.getOrElse { JSONObject() }
+        val result = Responses.from(parsed)
+        result["url"] = state.url
+        result["title"] = state.title
+        result["intervention"] = linkedMapOf("required" to state.intervention, "markers" to state.interventionMarkers)
+        return result
+    }
+
+    private suspend fun evaluate(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "evaluate")
+        val expression = Json.str(body, "js") ?: Json.str(body, "expression") ?: throw ApiError.badRequest("js is required")
+        val result = engine.evaluate(expression)
+        val encoded = Json.obj("result" to result).toString()
+        if (encoded.length > config.evalMaxResultBytes) {
+            throw ApiError.payloadTooLarge("evaluate result exceeded ${config.evalMaxResultBytes} bytes.")
+        }
+        return mapOf("result" to result)
+    }
+
+    // ---------------- routes: media ----------------
+
+    private suspend fun media(principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "media")
+        val items = engine.mediaList()
+        val audioFirst = items.sortedBy { if (isAudio(it)) 0 else 1 }
+        activity.publish(ActivityKinds.MEDIA, "GF listed media (${audioFirst.size} sources)")
+        return mapOf("media" to audioFirst)
+    }
+
+    private fun isAudio(item: Map<String, Any?>): Boolean {
+        val type = (item["content_type"] ?: item["type"] ?: "").toString().lowercase()
+        return type.startsWith("audio") || (item["kind"]?.toString() == "audio")
+    }
+
+    private suspend fun mediaDownload(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "media_download")
+        val maxBytes = Json.long(body, "maxBytes", config.mediaDownloadMaxBytes)
+        val filename = Json.str(body, "filename")
+        val url = Json.str(body, "url")
+            ?: body?.let { Json.int(it, "index", -1) }?.takeIf { it >= 0 }?.let { index ->
+                val items = engine.mediaList().sortedBy { if (isAudio(it)) 0 else 1 }
+                (items.getOrNull(index)?.get("url") as? String) ?: throw ApiError.badRequest("No media at index $index")
+            }
+            ?: throw ApiError.badRequest("url or index is required")
+        val record = engine.downloadMedia(url, maxBytes, filename)
+        state.downloads = (state.downloads + mapOf(
+            "file_ref" to record["file_ref"],
+            "url" to url,
+            "bytes" to record["bytes"],
+            "content_type" to record["content_type"],
+            "saved_at_ms" to clock(),
+        )).takeLast(200)
+        activity.publish(ActivityKinds.MEDIA, "GF grabbed media ${(record["file_ref"] as? String) ?: ""}", "${((record["bytes"] as? Number)?.toLong() ?: 0L) / 1024} KB")
+        return record
+    }
+
+    // ---------------- routes: screencast ----------------
+
+    private suspend fun screencast(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "screencast")
+        val durationMs = Json.int(body, "durationMs", 3000).coerceIn(100, 30_000)
+        val fps = Json.double(body, "fps", 1.0).coerceIn(0.1, 2.0)
+        val quality = Json.int(body, "quality", 60).coerceIn(10, 100)
+        val maxWidth = Json.int(body, "maxWidth", 720).coerceIn(160, 2048)
+        val intervalMs = (1000.0 / fps).toLong()
+        val frames = ArrayList<Map<String, Any?>>()
+        var totalBytes = 0L
+        val started = clock()
+        while (frames.size < config.screencastMaxFrames) {
+            val frame = engine.screencastFrame(quality, maxWidth) ?: break
+            frames += linkedMapOf(
+                "at_ms" to (clock() - started),
+                "bytes" to frame.size,
+                "data_b64" to Base64.getEncoder().encodeToString(frame),
+            )
+            totalBytes += frame.size
+            if (clock() - started >= durationMs) break
+            sleeper(intervalMs.toDouble())
+        }
+        activity.publish(ActivityKinds.PERCEPTION, "GF streamed ${frames.size} screencast frames")
+        return linkedMapOf("duration_ms" to durationMs, "fps" to fps, "frame_count" to frames.size, "total_bytes" to totalBytes, "frames" to frames)
+    }
+
+    // ---------------- routes: files ----------------
+
+    private suspend fun filePush(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "file_push")
+        val fileRef = Json.str(body, "fileRef") ?: throw ApiError.badRequest("fileRef is required")
+        val chunk = Json.str(body, "chunk") ?: throw ApiError.badRequest("chunk is required")
+        val raw = runCatching { Base64.getDecoder().decode(chunk) }.getOrElse { throw ApiError.badRequest("chunk must be base64") }
+        if (raw.size > config.fileChunkMaxBytes) throw ApiError.payloadTooLarge("Chunk exceeds ${config.fileChunkMaxBytes} bytes.")
+        val offset = Json.long(body, "offset", 0L)
+        return engine.pushFile(fileRef, chunk, offset)
+    }
+
+    private suspend fun filePull(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "file_pull")
+        val fileRef = Json.str(body, "fileRef") ?: throw ApiError.badRequest("fileRef is required")
+        val offset = Json.long(body, "offset", 0L)
+        val length = Json.int(body, "length", config.fileChunkMaxBytes).coerceIn(1, config.fileChunkMaxBytes)
+        return engine.pullFile(fileRef, offset, length)
+    }
+
+    // ---------------- routes: intervention + activity ----------------
+
+    private suspend fun interventionGet(principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "intervention")
+        refreshInterventionFromPage()
+        return linkedMapOf("required" to state.intervention, "markers" to state.interventionMarkers)
+    }
+
+    private suspend fun clearIntervention(principal: AuthPrincipal?): Map<String, Any?> {
+        authorizeAndBudget(principal, "clear_intervention")
+        refreshInterventionFromPage()
+        if (state.intervention) {
+            return linkedMapOf("cleared" to false, "markers" to state.interventionMarkers)
+        }
+        state.passwordFieldFocused = false
+        activity.publish(ActivityKinds.SYSTEM, "Intervention cleared — page is clean")
+        return linkedMapOf("cleared" to true, "markers" to emptyList<String>())
+    }
+
+    private fun activityNote(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "activity_note")
+        val text = Json.str(body, "text") ?: throw ApiError.badRequest("text is required")
+        activity.publish(ActivityKinds.NOTE, text.take(300))
+        return Responses.ok()
+    }
+
+    private fun issueAccess(body: JSONObject?): Map<String, Any?> {
+        val label = Json.str(body, "label", "device") ?: "device"
+        val scope = Json.str(body, "scope", "full") ?: "full"
+        val ttlHours = Json.double(body, "ttlHours", 24.0)
+        if (scope != "full" && scope != "read") throw ApiError.badRequest("scope must be 'full' or 'read'")
+        if (ttlHours <= 0 || ttlHours > 720) throw ApiError.badRequest("ttlHours must be in (0, 720]")
+        val issued = access.issue(label, scope, ttlHours, clock())
+        return linkedMapOf(
+            "token" to issued.token,
+            "label" to issued.label,
+            "scope" to issued.scope,
+            "created_at" to issued.createdAt,
+            "expires_at" to issued.expiresAt,
+            "note" to "Store this token on the device now; only its SHA-256 fingerprint is kept.",
+        )
+    }
+
+    private fun shortUrl(url: String): String = if (url.length <= 90) url else url.take(87) + "…"
+}

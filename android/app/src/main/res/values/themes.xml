@@ -1,0 +1,23 @@
+<resources>
+    <style name="Theme.GFBrowser" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">@color/gf_bg</item>
+        <item name="android:navigationBarColor">@color/gf_bg</item>
+        <item name="android:windowBackground">@color/gf_bg</item>
+        <item name="colorPrimary">@color/gf_pink</item>
+        <item name="android:textColorPrimary">@color/gf_text</item>
+    </style>
+
+    <style name="GfPanelCard">
+        <item name="android:background">@drawable/bg_card</item>
+        <item name="android:padding">14dp</item>
+        <item name="android:layout_margin">8dp</item>
+    </style>
+
+    <style name="GfSectionTitle">
+        <item name="android:textColor">@color/gf_text</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:paddingTop">12dp</item>
+        <item name="android:paddingBottom">4dp</item>
+    </style>
+</resources>

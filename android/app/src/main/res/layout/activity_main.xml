@@ -1,0 +1,566 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/gf_bg"
+    android:orientation="vertical">
+
+    <!-- ══════════ TAB 0: BROWSER ══════════ -->
+    <LinearLayout
+        android:id="@+id/browserRoot"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <FrameLayout
+            android:id="@+id/webContainer"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="@color/gf_white" />
+
+        <LinearLayout
+            android:id="@+id/bottomBar"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:background="@color/gf_surface"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="6dp">
+
+            <ImageButton
+                android:id="@+id/btnBack"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/nav_browse"
+                android:src="@drawable/ic_back" />
+
+            <ImageButton
+                android:id="@+id/btnForward"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/nav_browse"
+                android:src="@drawable/ic_forward" />
+
+            <LinearLayout
+                android:id="@+id/urlBarContainer"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginHorizontal="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_url_bar"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="14dp">
+
+                <EditText
+                    android:id="@+id/urlInput"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@null"
+                    android:hint="@string/url_hint"
+                    android:imeOptions="actionGo"
+                    android:inputType="textUri"
+                    android:maxLines="1"
+                    android:selectAllOnFocus="true"
+                    android:textColor="@color/gf_text"
+                    android:textColorHint="@color/gf_text_muted"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/btnRefresh"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/nav_browse"
+                android:src="@drawable/ic_refresh" />
+
+            <FrameLayout
+                android:layout_width="44dp"
+                android:layout_height="40dp">
+
+                <ImageButton
+                    android:id="@+id/btnTabs"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="@string/nav_browse"
+                    android:src="@drawable/ic_tabs" />
+
+                <TextView
+                    android:id="@+id/tabCount"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="top|end"
+                    android:background="@drawable/bg_pink_button"
+                    android:gravity="center"
+                    android:text="1"
+                    android:textColor="@color/gf_white"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ══════════ TAB 1: GF ACTIVITY (Kartoot Panel) ══════════ -->
+    <ScrollView
+        android:id="@+id/activityRoot"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@color/gf_bg"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="10dp">
+
+            <!-- Current state card -->
+            <LinearLayout
+                style="@style/GfPanelCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="GF is doing right now"
+                    android:textColor="@color/gf_pink"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/stateTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Nothing yet"
+                    android:textColor="@color/gf_text"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/stateMeta"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="GF Mode: OFF · Relay: OFF"
+                    android:textColor="@color/gf_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- Panic controls -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:layout_marginTop="4dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnPauseGf"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pink_button"
+                    android:text="PAUSE GF"
+                    android:textColor="@color/gf_white"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnGfOff"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="GF OFF"
+                    android:textColor="@color/gf_text" />
+
+                <Button
+                    android:id="@+id/btnClearLog"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="Clear log"
+                    android:textColor="@color/gf_text" />
+            </LinearLayout>
+
+            <!-- Daily recap -->
+            <LinearLayout
+                style="@style/GfPanelCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Today's recap"
+                    android:textColor="@color/gf_pink"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/recapText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Aaj GF ne kuch nahi kiya 😴"
+                    android:textColor="@color/gf_text"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <!-- Live view strip -->
+            <LinearLayout
+                style="@style/GfPanelCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Live view"
+                    android:textColor="@color/gf_pink"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:id="@+id/liveStrip"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal" />
+
+                <TextView
+                    android:id="@+id/livePlaceholder"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="GF Mode ON karte hi live frames yahan aayenge."
+                    android:textColor="@color/gf_text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- Feed filter -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/filterAll"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="All"
+                    android:textColor="@color/gf_text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/filterNav"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="Navigation"
+                    android:textColor="@color/gf_text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/filterMedia"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="Media"
+                    android:textColor="@color/gf_text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/filterErrors"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_pill"
+                    android:text="Errors"
+                    android:textColor="@color/gf_text"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <!-- Feed list -->
+            <LinearLayout
+                android:id="@+id/feedContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="vertical" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- ══════════ TAB 2: SETTINGS ══════════ -->
+    <ScrollView
+        android:id="@+id/settingsRoot"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:background="@color/gf_bg"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="GF Mode"
+                android:textColor="@color/gf_pink"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchGfMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="GF Mode (agent channels)"
+                android:textColor="@color/gf_text" />
+
+            <TextView
+                android:id="@+id/gfModeHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="OFF = koi listener nahi, koi relay nahi. ON = 127.0.0.1:8787 + relay + notification."
+                android:textColor="@color/gf_text_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Agent connection"
+                android:textColor="@color/gf_pink"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/connectInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="api: OFF"
+                android:textColor="@color/gf_text"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnCopyToken"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_pill"
+                android:text="Copy master token"
+                android:textColor="@color/gf_text" />
+
+            <Button
+                android:id="@+id/btnIssueToken"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="Issue scoped token (read)"
+                android:textColor="@color/gf_text" />
+
+            <Button
+                android:id="@+id/btnViewTokens"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="View issued tokens"
+                android:textColor="@color/gf_text" />
+
+            <TextView
+                android:id="@+id/tokenOutput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:fontFamily="monospace"
+                android:text=""
+                android:textColor="@color/gf_text_muted"
+                android:textSize="11sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Relay (optional)"
+                android:textColor="@color/gf_pink"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/relayUrlInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:background="@drawable/bg_url_bar"
+                android:hint="wss://relay.example/device"
+                android:inputType="textUri"
+                android:padding="12dp"
+                android:textColor="@color/gf_text"
+                android:textColorHint="@color/gf_text_muted"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/relayKeyInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_url_bar"
+                android:hint="HMAC key (shared secret)"
+                android:inputType="textPassword"
+                android:padding="12dp"
+                android:textColor="@color/gf_text"
+                android:textColorHint="@color/gf_text_muted"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnSaveRelay"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="Save relay settings"
+                android:textColor="@color/gf_text" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Backup"
+                android:textColor="@color/gf_pink"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnBackupNow"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="Export encrypted backup (.abb)"
+                android:textColor="@color/gf_text" />
+
+            <Button
+                android:id="@+id/btnRestoreBackup"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="Restore latest backup"
+                android:textColor="@color/gf_text" />
+
+            <TextView
+                android:id="@+id/backupInfo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text=""
+                android:textColor="@color/gf_text_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Quick settings"
+                android:textColor="@color/gf_pink"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnNativeBrowserSettings"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="System browser settings"
+                android:textColor="@color/gf_text" />
+
+            <Button
+                android:id="@+id/btnSetupChecklist"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_pill"
+                android:text="First-run setup checklist"
+                android:textColor="@color/gf_text" />
+
+            <TextView
+                android:id="@+id/versionText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:gravity="center"
+                android:text="GF Browser 1.0-mvp · engine: webview-cdp"
+                android:textColor="@color/gf_text_muted"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- ══════════ BOTTOM NAV ══════════ -->
+    <LinearLayout
+        android:id="@+id/navBar"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:background="@color/gf_surface"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/navBrowse"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@null"
+            android:text="@string/nav_browse"
+            android:textColor="@color/gf_pink"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/navActivity"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@null"
+            android:text="@string/nav_activity"
+            android:textColor="@color/gf_text_muted"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/navSettings"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@null"
+            android:text="@string/nav_settings"
+            android:textColor="@color/gf_text_muted"
+            android:textSize="12sp" />
+    </LinearLayout>
+</LinearLayout>

@@ -1,0 +1,13 @@
+<resources>
+    <color name="gf_pink">#FF2D55</color>
+    <color name="gf_pink_dark">#C2185B</color>
+    <color name="gf_bg">#0E0E12</color>
+    <color name="gf_surface">#1A1A22</color>
+    <color name="gf_surface_alt">#24242E</color>
+    <color name="gf_text">#F2F2F7</color>
+    <color name="gf_text_muted">#9A9AA8</color>
+    <color name="gf_green">#2ED573</color>
+    <color name="gf_amber">#FFA502</color>
+    <color name="gf_red">#FF4757</color>
+    <color name="gf_white">#FFFFFF</color>
+</resources>

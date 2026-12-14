@@ -1,0 +1,128 @@
+package com.gfbrowser.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Shared state snapshot persisted by the app and evaluated by the pure command layer. */
+data class AgentState(
+    var gfMode: Boolean = false,
+    var paused: Boolean = false,
+    var intervention: Boolean = false,
+    var interventionMarkers: List<String> = emptyList(),
+    var url: String = "about:blank",
+    var title: String = "",
+    var tabCount: Int = 1,
+    var batteryPercent: Int = -1,
+    var ramUsedMb: Int = -1,
+    var appVersion: String = "1.0-mvp",
+    var engine: String = "webview-cdp",
+    var consoleLog: List<Map<String, Any?>> = emptyList(),
+    var errors: List<Map<String, Any?>> = emptyList(),
+    var dialogs: List<Map<String, Any?>> = emptyList(),
+    var passwordFieldFocused: Boolean = false,
+    var downloads: List<Map<String, Any?>> = emptyList(),
+    var relayConnected: Boolean = false,
+    var lastHeartbeatMs: Long = 0L,
+)
+
+/** Persisted little key-value settings (SharedPreferences-backed on device). */
+interface KeyValueStore {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String)
+    fun remove(key: String)
+}
+
+class InMemoryStore : KeyValueStore {
+    private val map = LinkedHashMap<String, String>()
+    override fun getString(key: String): String? = map[key]
+    override fun putString(key: String, value: String) {
+        map[key] = value
+    }
+
+    override fun remove(key: String) {
+        map.remove(key)
+    }
+}
+
+object StateCodec {
+    fun stateToJson(state: AgentState): String = Json.obj(
+        "gf_mode" to state.gfMode,
+        "paused" to state.paused,
+        "intervention" to state.intervention,
+        "intervention_markers" to state.interventionMarkers,
+        "url" to state.url,
+        "title" to state.title,
+        "tab_count" to state.tabCount,
+        "battery_percent" to state.batteryPercent,
+        "ram_used_mb" to state.ramUsedMb,
+        "app_version" to state.appVersion,
+        "engine" to state.engine,
+        "console" to state.consoleLog,
+        "errors" to state.errors,
+        "dialogs" to state.dialogs,
+        "password_field_focused" to state.passwordFieldFocused,
+        "downloads" to state.downloads,
+        "relay_connected" to state.relayConnected,
+        "last_heartbeat_ms" to state.lastHeartbeatMs,
+    ).toString()
+
+    fun stateFromJson(raw: String?): AgentState {
+        if (raw.isNullOrBlank()) return AgentState()
+        return runCatching {
+            val json = JSONObject(raw)
+            AgentState(
+                gfMode = json.optBoolean("gf_mode", false),
+                paused = json.optBoolean("paused", false),
+                intervention = json.optBoolean("intervention", false),
+                interventionMarkers = json.optJSONArray("intervention_markers")?.let { array ->
+                    (0 until array.length()).map { array.optString(it) }
+                } ?: emptyList(),
+                url = json.optString("url", "about:blank"),
+                title = json.optString("title", ""),
+                tabCount = json.optInt("tab_count", 1),
+                batteryPercent = json.optInt("battery_percent", -1),
+                ramUsedMb = json.optInt("ram_used_mb", -1),
+                appVersion = json.optString("app_version", "1.0-mvp"),
+                engine = json.optString("engine", "webview-cdp"),
+                consoleLog = json.optJSONArray("console")?.let { toList(it) } ?: emptyList(),
+                errors = json.optJSONArray("errors")?.let { toList(it) } ?: emptyList(),
+                dialogs = json.optJSONArray("dialogs")?.let { toList(it) } ?: emptyList(),
+                passwordFieldFocused = json.optBoolean("password_field_focused", false),
+                downloads = json.optJSONArray("downloads")?.let { toList(it) } ?: emptyList(),
+                relayConnected = json.optBoolean("relay_connected", false),
+                lastHeartbeatMs = json.optLong("last_heartbeat_ms", 0L),
+            )
+        }.getOrElse { AgentState() }
+    }
+
+    private fun toList(array: JSONArray): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>(array.length())
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val map = LinkedHashMap<String, Any?>()
+            for (key in item.keys()) map[key] = item.opt(key)
+            out += map
+        }
+        return out
+    }
+}
+
+/** Activity-feed event, the "Kartoot Panel" data unit. */
+data class ActivityEvent(
+    val id: Long,
+    val timestampMs: Long,
+    val kind: String,
+    val label: String,
+    val detail: String = "",
+    val ok: Boolean = true,
+)
+
+object ActivityKinds {
+    const val NAVIGATION = "navigation"
+    const val MEDIA = "media"
+    const val INPUT = "input"
+    const val PERCEPTION = "perception"
+    const val ERROR = "error"
+    const val SYSTEM = "system"
+    const val NOTE = "note"
+}

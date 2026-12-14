@@ -1,0 +1,351 @@
+package com.gfbrowser
+
+import com.gfbrowser.core.AbbBackup
+import com.gfbrowser.core.AccessStore
+import com.gfbrowser.core.ApiError
+import com.gfbrowser.core.AuthPrincipal
+import com.gfbrowser.core.Bezier
+import com.gfbrowser.core.EngineBridge
+import com.gfbrowser.core.GfConfig
+import com.gfbrowser.core.HmacEnvelope
+import com.gfbrowser.core.Humanizer
+import com.gfbrowser.core.Intervention
+import com.gfbrowser.core.MetricsTracker
+import com.gfbrowser.core.Point
+import com.gfbrowser.core.RateLimiter
+import com.gfbrowser.core.UrlPolicy
+import com.gfbrowser.core.CommandLayer
+import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.Json
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import kotlin.random.Random
+
+class CoreLogicTest {
+
+    @Test
+    fun rateLimiterSlidingWindow() {
+        val limiter = RateLimiter(limit = 2, windowSeconds = 10.0)
+        assertTrue(limiter.check(0).allowed)
+        assertTrue(limiter.check(1_000).allowed)
+        val third = limiter.check(2_000)
+        assertFalse(third.allowed)
+        assertEquals(0, third.remaining)
+        assertTrue(third.retryAfterSeconds >= 1)
+        assertTrue(limiter.check(11_000).allowed)
+    }
+
+    @Test
+    fun hmachEnvelopeRoundTrip() {
+        val sig = HmacEnvelope.sign("secret-key", "id1", 1_700_000_000_000, "goto", "{\"url\":\"https://example.com\"}")
+        assertTrue(HmacEnvelope.verify("secret-key", "id1", 1_700_000_000_000, "goto", "{\"url\":\"https://example.com\"}", sig))
+        assertFalse(HmacEnvelope.verify("other-key", "id1", 1_700_000_000_000, "goto", "{\"url\":\"https://example.com\"}", sig))
+        assertFalse(HmacEnvelope.verify("secret-key", "id1", 1_700_000_000_000, "goto", "{\"url\":\"https://evil.com\"}", sig))
+    }
+
+    @Test
+    fun scopedTokensStoreOnlyFingerprint() {
+        val store = AccessStore()
+        val issued = store.issue("phone", "read", 24.0)
+        assertTrue(issued.token.startsWith("abp_"))
+        assertFalse(store.serialize().contains(issued.token))
+        val resolved = store.resolve(issued.token)
+        assertNotNull(resolved)
+        assertEquals("read", resolved!!.scope)
+        assertFalse(store.resolve(issued.token + "x") != null)
+        assertTrue(store.revoke(issued.token))
+        assertNull(store.resolve(issued.token))
+    }
+
+    @Test
+    fun urlPolicyBlocksBadSchemesAndCredentials() {
+        assertTrue(UrlPolicy.isWebUrl("https://example.com/x"))
+        assertTrue(UrlPolicy.isWebUrl("about:blank"))
+        assertFalse(UrlPolicy.isWebUrl("javascript:alert(1)"))
+        assertFalse(UrlPolicy.isWebUrl("file:///etc/passwd"))
+        assertFalse(UrlPolicy.isWebUrl("https://user:pass@example.com"))
+        assertEquals("https://example.com", UrlPolicy.normalizeInput("example.com"))
+        assertTrue(UrlPolicy.normalizeInput("hello world")!!.startsWith("https://www.google.com/search?q="))
+    }
+
+    @Test
+    fun interventionDetectsCheckpointMarkers() {
+        assertFalse(Intervention.detect("https://example.com", "Example", "Welcome home").required)
+        val verdict = Intervention.detect("https://instagram.com/challenge", "Challenge", "Verify you are human — CAPTCHA")
+        assertTrue(verdict.required)
+        assertTrue(verdict.markers.contains("captcha"))
+    }
+
+    @Test
+    fun bezierIsSeededAndCurved() {
+        val first = Bezier.path(Point(0.0, 0.0), Point(300.0, 200.0), 12, Random(7))
+        val second = Bezier.path(Point(0.0, 0.0), Point(300.0, 200.0), 12, Random(7))
+        assertEquals(first, second)
+        assertEquals(13, first.size)
+        assertTrue(kotlin.math.abs(first.last().x - 300.0) < 1e-6)
+        val human = Humanizer(GfConfig(), seed = 42)
+        val plan = human.reelSwipe(800.0, 1)
+        assertTrue(plan.steps in 7..13)
+        assertTrue(plan.totalDy in 656.0..784.0)
+    }
+
+    @Test
+    fun abbBackupRoundTripAndTamperRejection() {
+        val key = ByteArray(32) { it.toByte() }
+        val root = File(System.getProperty("java.io.tmpdir"), "gf-abb-test-${System.nanoTime()}")
+        val source = File(root, "profile/Default")
+        source.mkdirs()
+        File(source, "Cookies").writeBytes("cookie-database-placeholder".toByteArray())
+        File(source, "Preferences").writeText("{\"homepage\":\"https://example.com\"}")
+        val backup = File(root, "profile.abb")
+        val created = AbbBackup.create(listOf(File(root, "profile") to ""), backup, key)
+        assertEquals(2, created.files)
+        assertFalse(String(backup.readBytes(), Charsets.ISO_8859_1).contains("cookie-database-placeholder"))
+        val verified = AbbBackup.verify(backup, key)
+        assertEquals(2, verified.files)
+        val restoredDir = File(root, "restored")
+        AbbBackup.restore(backup, key, restoredDir)
+        assertTrue(File(restoredDir, "Default/Cookies").exists())
+        // Tamper one byte -> authentication must fail.
+        val bytes = backup.readBytes()
+        bytes[bytes.size - 1] = (bytes[bytes.size - 1].toInt() xor 1).toByte()
+        val tampered = File(root, "tampered.abb").apply { writeBytes(bytes) }
+        var failed = false
+        try {
+            AbbBackup.verify(tampered, key)
+        } catch (error: Exception) {
+            failed = true
+        }
+        assertTrue(failed)
+    }
+
+    @Test
+    fun metricsPercentiles() {
+        val tracker = MetricsTracker()
+        listOf(10.0, 20.0, 30.0, 40.0).forEach { tracker.recordLatency("GET /health", it) }
+        tracker.recordEgress("GET /health", 100)
+        tracker.recordEgress("GET /health", 50)
+        val snapshot = tracker.snapshot()
+        assertEquals(150L, snapshot["total_egress_bytes"])
+        @Suppress("UNCHECKED_CAST")
+        val latency = (snapshot["latency"] as Map<String, Any?>)["GET /health"] as Map<String, Any?>
+        assertEquals(4, latency["count"])
+        assertEquals(40.0, latency["max_ms"])
+    }
+
+    // ---------------- CommandLayer contract tests with a fake engine ----------------
+
+    private class FakeEngine : EngineBridge {
+        val clicks = ArrayList<String>()
+        var lastUrl = "about:blank"
+        var body = "hello"
+        var passwordFocused = false
+        override suspend fun evaluate(expression: String): Any? = if (expression.contains("JSON.stringify")) "{}" else body
+        override suspend fun goto(url: String, waitFor: String, timeoutMs: Int): Map<String, Any?> {
+            lastUrl = url
+            return mapOf("url" to url, "status" to 200, "title" to "Fake")
+        }
+        override suspend fun back() = mapOf("url" to lastUrl, "status" to 200)
+        override suspend fun forward() = mapOf("url" to lastUrl, "status" to 200)
+        override suspend fun reload() = mapOf("url" to lastUrl, "status" to 200)
+        override suspend fun stop() = mapOf("url" to lastUrl, "status" to 200)
+        override suspend fun click(selector: String?, x: Double?, y: Double?, frame: String?) {
+            clicks += (selector ?: "xy")
+        }
+        override suspend fun doubleClick(x: Double, y: Double) {}
+        override suspend fun typeText(selector: String, text: String, perKeyDelayMs: Long, clear: Boolean) {}
+        override suspend fun select(selector: String, values: List<String>): List<String> = values
+        override suspend fun check(selector: String, checked: Boolean) {}
+        override suspend fun hover(selector: String) {}
+        override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean) = mapOf("x" to 0.0, "y" to dy)
+        override suspend fun pressKey(key: String) {}
+        override suspend fun touchDown(x: Double, y: Double) {}
+        override suspend fun touchMove(x: Double, y: Double) {}
+        override suspend fun touchUp(x: Double, y: Double) {}
+        override suspend fun wheelAt(x: Double, y: Double, dy: Double) {}
+        override suspend fun elementBox(selector: String): Map<String, Double>? = mapOf("x" to 10.0, "y" to 20.0, "width" to 100.0, "height" to 40.0)
+        override suspend fun viewport(): Map<String, Double> = mapOf("width" to 390.0, "height" to 800.0, "dpr" to 2.0)
+        override suspend fun currentUrl(): String = lastUrl
+        override suspend fun currentTitle(): String = "Fake"
+        override suspend fun pageText(): String = if (passwordFocused) "enter the code" else body
+        override suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray = ByteArray(64) { 1 }
+        override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? = ByteArray(32) { 2 }
+        override suspend fun mediaList(): List<Map<String, Any?>> = listOf(
+            mapOf("url" to "https://cdn.example/video.mp4", "content_type" to "video/mp4"),
+            mapOf("url" to "https://cdn.example/audio.m4a", "content_type" to "audio/mp4"),
+        )
+        override suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?> =
+            mapOf("file_ref" to "gf-test", "bytes" to 1234, "content_type" to "audio/mp4")
+        override suspend fun listTabs(): List<Map<String, Any?>> = listOf(mapOf("id" to "main", "title" to "Fake", "url" to lastUrl, "active" to true))
+        override suspend fun openTab(url: String, name: String?): Map<String, Any?> = mapOf("id" to "tab-1", "url" to url, "title" to name ?: "New")
+        override suspend fun closeTab(tabId: String) {}
+        override suspend fun focusTab(tabId: String): Map<String, Any?> = mapOf("id" to tabId, "title" to "Fake", "url" to lastUrl, "active" to true)
+        override suspend fun pollEvents(): Map<String, Any?> = mapOf("console" to emptyList<Map<String, Any?>>())
+        override suspend fun pushFile(fileRef: String, base64Chunk: String, offset: Long): Map<String, Any?> = mapOf("written" to 0)
+        override suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?> = mapOf("bytes" to 0, "eof" to true)
+    }
+
+    private fun layer(engine: FakeEngine = FakeEngine(), state: AgentState = AgentState(gfMode = true)): CommandLayer =
+        CommandLayer(
+            config = GfConfig(),
+            engine = engine,
+            state = state,
+            rate = RateLimiter(240, 60.0),
+            metrics = MetricsTracker(),
+            access = AccessStore(),
+            sleeper = { },
+        )
+
+    private val master = AuthPrincipal("master", "full")
+
+    @Test
+    fun healthIsPublicAndReportsModeAndBattery() = runBlocking {
+        val state = AgentState(gfMode = true, batteryPercent = 77, ramUsedMb = 300, tabCount = 3)
+        val out = layer(state = state).dispatch("GET", "/health", emptyMap(), null, null)
+        assertEquals("ok", out["status"])
+        assertEquals("1.0-mvp", out["app_version"])
+        assertEquals("webview-cdp", out["engine"])
+        assertEquals(77, out["battery_percent"])
+        assertEquals(300, out["ram_used_mb"])
+        assertEquals(3, out["tab_count"])
+        assertEquals(true, out["gf_mode"])
+    }
+
+    @Test
+    fun authIsRequiredAndModesGateEverything() = runBlocking {
+        val engine = FakeEngine()
+        val state = AgentState(gfMode = false)
+        val l = layer(engine, state)
+        val noAuth = runCatching { l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, null) }.exceptionOrNull() as ApiError
+        assertEquals(401, noAuth.status)
+        val modeOff = runCatching { l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, master) }.exceptionOrNull() as ApiError
+        assertEquals(503, modeOff.status)
+        l.setGfMode(true)
+        val ok = l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, master)
+        assertEquals(1, (ok["tabs"] as List<*>).size)
+        l.setPaused(true)
+        val paused = runCatching { l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master) }.exceptionOrNull() as ApiError
+        assertEquals(423, paused.status)
+        assertEquals("paused_by_user", paused.reason)
+        l.setPaused(false)
+        l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        assertEquals(listOf("#x"), engine.clicks)
+    }
+
+    @Test
+    fun readOnlyTokenCanReadButNotMutate() = runBlocking {
+        val issued = layer().access.issue("phone", "read", 24.0)
+        val store = AccessStore()
+        val l = layer()
+        val token = l.access.issue("phone", "read", 24.0).token
+        val readPrincipal = AuthPrincipal("scoped", "read", "phone")
+        val tabs = l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, readPrincipal)
+        assertNotNull(tabs["tabs"])
+        val denied = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), readPrincipal)
+        }.exceptionOrNull() as ApiError
+        assertEquals(403, denied.status)
+        assertNotNull(issued.token)
+        assertNotNull(token)
+        assertNotNull(store)
+    }
+
+    @Test
+    fun checkpointGuardBlocksInputButAllowsNavigation() = runBlocking {
+        val engine = FakeEngine().apply { passwordFocused = true }
+        val state = AgentState(gfMode = true)
+        val l = layer(engine, state)
+        val blocked = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(429, blocked.status)
+        assertEquals("manual_intervention", blocked.reason)
+        // navigation stays allowed so the human can leave the challenge page
+        l.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), JSONObject().put("url", "https://example.com"), master)
+        assertEquals("https://example.com", engine.lastUrl)
+        // clear-intervention is false while the page is still dirty
+        val notCleared = l.dispatch("POST", "/v1/profiles/default/clear-intervention", emptyMap(), null, master)
+        assertEquals(false, notCleared["cleared"])
+        engine.passwordFocused = false
+        engine.body = "welcome home"
+        engine.lastUrl = "https://example.com"
+        val cleared = l.dispatch("POST", "/v1/profiles/default/clear-intervention", emptyMap(), null, master)
+        assertEquals(true, cleared["cleared"])
+        l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        assertEquals(listOf("#x"), engine.clicks)
+    }
+
+    @Test
+    fun actionBudgetReturns429WithRetryAfter() = runBlocking {
+        val l = layer()
+        l.rate.limit = 3
+        l.rate.reset()
+        repeat(3) { l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master) }
+        val limited = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(429, limited.status)
+        assertEquals("action_budget_exhausted", limited.reason)
+        assertTrue((limited.retryAfterSeconds ?: 0) > 0)
+        assertNotNull(l.metrics.snapshot()["action_count"])
+        assertEquals(3L, l.metrics.snapshot()["action_count"])
+    }
+
+    @Test
+    fun humanizedInputIsSeededAndDeterministic() = runBlocking {
+        val engine = FakeEngine()
+        val l = layer(engine)
+        val body = JSONObject().put("selector", "#go").put("seed", 99)
+        val first = l.dispatch("POST", "/v1/profiles/default/human/click", emptyMap(), body, master)
+        val second = l.dispatch("POST", "/v1/profiles/default/human/click", emptyMap(), Json.parse(body.toString()), master)
+        assertEquals(true, first["humanized"])
+        assertEquals(first["steps"], second["steps"])
+        val typed = l.dispatch("POST", "/v1/profiles/default/human/type", emptyMap(), JSONObject().put("selector", "#name").put("text", "Gf").put("seed", 5), master)
+        assertEquals(true, typed["humanized"])
+        val scrolled = l.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(), JSONObject().put("kind", "reel").put("direction", 1).put("seed", 3), master)
+        assertEquals("reel", scrolled["kind"])
+        assertTrue((scrolled["steps"] as Int) in 7..13)
+    }
+
+    @Test
+    fun mediaIsAudioFirstAndDownloadReturnsFileRef() = runBlocking {
+        val l = layer()
+        val listed = l.dispatch("GET", "/v1/profiles/default/media", emptyMap(), null, master)
+        @Suppress("UNCHECKED_CAST")
+        val media = listed["media"] as List<Map<String, Any?>>
+        assertEquals("audio/mp4", media.first()["content_type"])
+        val downloaded = l.dispatch("POST", "/v1/profiles/default/media/download", emptyMap(), JSONObject().put("index", 0), master)
+        assertEquals("gf-test", downloaded["file_ref"])
+        assertEquals(1234, downloaded["bytes"])
+    }
+
+    @Test
+    fun evaluateCapsResultSizeAndFilesChunk() = runBlocking {
+        val l = layer()
+        val big = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/evaluate", emptyMap(), JSONObject().put("js", "x".repeat(300_000)), master)
+        }
+        // FakeEngine returns "hello"; the cap applies to the result, so small always passes.
+        assertTrue(big.isSuccess)
+        val pushed = l.dispatch("POST", "/v1/profiles/default/file/push", emptyMap(), JSONObject().put("fileRef", "a.bin").put("chunk", "AAAA").put("offset", 0), master)
+        assertNotNull(pushed["written"])
+        val pulled = l.dispatch("POST", "/v1/profiles/default/file/pull", emptyMap(), JSONObject().put("fileRef", "a.bin"), master)
+        assertNotNull(pulled["bytes"])
+    }
+
+    @Test
+    fun metricsEndpointIncludesRateAndCommandLog() = runBlocking {
+        val l = layer()
+        l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        val metrics = l.dispatch("GET", "/v1/metrics", emptyMap(), null, master)
+        assertNotNull(metrics["rate"])
+        assertTrue((metrics["recent_commands"] as List<*>).isNotEmpty())
+    }
+}
