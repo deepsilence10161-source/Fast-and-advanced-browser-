@@ -40,7 +40,8 @@ object Json {
 
     fun str(source: JSONObject?, key: String, fallback: String? = null): String? {
         if (source == null || !source.has(key) || source.isNull(key)) return fallback
-        return source.optString(key, fallback ?: return null).takeIf { it.isNotEmpty() } ?: fallback
+        val value = source.optString(key, "")
+        return value.ifEmpty { fallback }
     }
 
     fun int(source: JSONObject?, key: String, fallback: Int): Int =

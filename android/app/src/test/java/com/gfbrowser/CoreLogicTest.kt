@@ -143,11 +143,15 @@ class CoreLogicTest {
     // ---------------- CommandLayer contract tests with a fake engine ----------------
 
     private class FakeEngine : EngineBridge {
+        var evalResult: Any? = null
         val clicks = ArrayList<String>()
         var lastUrl = "about:blank"
         var body = "hello"
         var passwordFocused = false
-        override suspend fun evaluate(expression: String): Any? = if (expression.contains("JSON.stringify")) "{}" else body
+        override suspend fun evaluate(expression: String): Any? {
+            if (expression.contains("JSON.stringify")) return "{}"
+            return evalResult ?: body
+        }
         override suspend fun goto(url: String, waitFor: String, timeoutMs: Int): Map<String, Any?> {
             lastUrl = url
             return mapOf("url" to url, "status" to 200, "title" to "Fake")
@@ -335,12 +339,16 @@ class CoreLogicTest {
 
     @Test
     fun evaluateCapsResultSizeAndFilesChunk() = runBlocking {
-        val l = layer()
-        val big = runCatching {
-            l.dispatch("POST", "/v1/profiles/default/evaluate", emptyMap(), JSONObject().put("js", "x".repeat(300_000)), master)
-        }
-        // FakeEngine returns "hello"; the cap applies to the result, so small always passes.
-        assertTrue(big.isSuccess)
+        val engine = FakeEngine()
+        val l = layer(engine)
+        val small = l.dispatch("POST", "/v1/profiles/default/evaluate", emptyMap(), JSONObject().put("js", "1+1"), master)
+        assertNotNull(small["result"])
+        engine.evalResult = "x".repeat(300_000)
+        val tooBig = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/evaluate", emptyMap(), JSONObject().put("js", "big()"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(413, tooBig.status)
+        assertEquals("payload_too_large", tooBig.error)
         val pushed = l.dispatch("POST", "/v1/profiles/default/file/push", emptyMap(), JSONObject().put("fileRef", "a.bin").put("chunk", "AAAA").put("offset", 0), master)
         assertNotNull(pushed["written"])
         val pulled = l.dispatch("POST", "/v1/profiles/default/file/pull", emptyMap(), JSONObject().put("fileRef", "a.bin"), master)
