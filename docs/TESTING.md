@@ -18,7 +18,7 @@ pytest -m browser -v
 
 The browser suite launches real Chromium with a temporary custom profile and runs an actual Uvicorn HTTP listener. It verifies bearer authentication, navigation and input, screenshots, DOM/accessibility snapshots, upload containment, managed downloads, media download, network redaction/HAR, traces, manual-intervention detection, detach-without-stop, reconnect, browser restart persistence, cookies, localStorage, IndexedDB, encrypted backup/restore and tamper rejection in the unit suite.
 
-CI uploads the JUnit report and sanitized benchmark output. Temporary profiles are deleted by the test runner only after Chrome has stopped.
+CI uploads the JUnit report and sanitized benchmark output. The hosted Ubuntu runner cannot provide a usable Chrome sandbox, so only that ephemeral CI job sets `AGENT_BROWSER_NO_SANDBOX=true`; local and production defaults keep the sandbox enabled. Temporary profiles are deleted by the test runner only after Chrome has stopped.
 
 ## Manual acceptance on the user's real PC
 

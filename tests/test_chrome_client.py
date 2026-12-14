@@ -19,6 +19,7 @@ def test_chrome_arguments_are_loopback_and_not_stealth(settings, monkeypatch) ->
     arguments = manager.build_arguments(profile)
     assert "--remote-debugging-address=127.0.0.1" in arguments
     assert f"--user-data-dir={registry.profile_dir('gf-main')}" in arguments
+    assert "--no-sandbox" not in arguments
     assert "--disable-blink-features=AutomationControlled" not in arguments
     assert "--enable-automation" not in arguments
     assert not any("0.0.0.0" in argument for argument in arguments)

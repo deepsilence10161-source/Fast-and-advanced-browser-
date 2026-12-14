@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -127,6 +128,8 @@ def browser_settings(tmp_path: Path, executable: Path) -> Settings:
         api_token="e2e-api-token-not-for-production",
         backup_key=bytes(range(32)),
         headless=True,
+        no_sandbox=os.environ.get("AGENT_BROWSER_NO_SANDBOX", "false").lower()
+        in {"1", "true", "yes"},
         launch_timeout_seconds=25,
         command_timeout_seconds=20,
     )
