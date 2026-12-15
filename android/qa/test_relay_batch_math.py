@@ -82,6 +82,18 @@ class RelayBatchMathTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             batch.burst_summary(samples, 12.0)
 
+    def test_fixture_results_are_checked_without_storing_screenshots(self):
+        valid = {"health": {"status": "ok"}, "tabs": {"tabs": []},
+                 "evaluate": {"result": 2}, "screenshot": {"image_b64": "/9j/fixture"}}
+        for op, payload in valid.items():
+            batch.validate_result(op, {"result": payload})
+            with self.assertRaises(AssertionError):
+                batch.validate_result(op, {"result": {}})
+        with self.assertRaises(AssertionError):
+            batch.validate_result("evaluate", {"result": {"result": 1}})
+        with self.assertRaises(AssertionError):
+            batch.validate_result("screenshot", {"result": {"image_b64": "not-a-jpeg"}})
+
     def test_stdout_hierarchy_parsing_never_uses_device_disk(self):
         xml = "<?xml version='1.0'?><hierarchy><node resource-id='test:id/x' text='ephemeral'/></hierarchy>UI hierchary dumped to: /dev/stdout"
         with patch.object(batch.ui, "adb", return_value=xml) as adb, patch.object(batch.ui, "hierarchy", side_effect=AssertionError("disk helper must not run")):

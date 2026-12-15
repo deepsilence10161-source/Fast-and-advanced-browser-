@@ -136,9 +136,29 @@ def burst_summary(samples: list[dict], elapsed_ms: float) -> dict:
             "samples": samples}
 
 
+def validate_result(op: str, response: dict) -> None:
+    """Check the inert fixture result in memory; never save image contents."""
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise AssertionError("Relay result object missing")
+    if op == "health" and result.get("status") != "ok":
+        raise AssertionError("Relay health result invalid")
+    if op == "tabs" and not isinstance(result.get("tabs"), list):
+        raise AssertionError("Relay tabs result invalid")
+    if op == "evaluate" and result.get("result") != 2:
+        raise AssertionError("Relay evaluate fixture result invalid")
+    if op == "screenshot":
+        image = result.get("image_b64")
+        if not isinstance(image, str) or not image.startswith("/9j/"):
+            raise AssertionError("Relay screenshot JPEG result invalid")
+
+
 def send_one(connection, key: str, identifier: str, op: str) -> dict:
     connection.send(envelope(key, identifier, op, args_for(op)))
-    return {"op": op, **check_response(recv_response(connection, {identifier}))}
+    response = recv_response(connection, {identifier})
+    timing = check_response(response)
+    validate_result(op, response)
+    return {"op": op, **timing}
 
 
 def warmup(connection, key: str, label: str) -> list[dict]:
@@ -157,7 +177,9 @@ def run_burst(connection, key: str, label: str) -> tuple[dict, int, int]:
     while outstanding:
         response = recv_response(connection, set(outstanding))
         index, op = outstanding.pop(response["id"])
-        samples.append({"index": index, "op": op, **check_response(response)})
+        timing = check_response(response)
+        validate_result(op, response)
+        samples.append({"index": index, "op": op, **timing})
     finished = time.perf_counter_ns()
     return burst_summary(samples, (finished - started) / 1_000_000), started, finished
 
@@ -516,15 +538,32 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         except queue.Empty:
             raise AssertionError("Isolated WSS relay did not connect") from None
         verify_heartbeat(connection, ephemeral_hmac)
-        # The entry helper has verified the IME is hidden. Do not use Back to
-        # infer/dismiss it: Back can leave the screen or even the app.
-        # PixelCopy requires the browser viewport to be attached and visible.
-        ui.tap_id("navBrowse")
-        ui.wait_url("/one")
-        time.sleep(1)
-        # Cold means first WSS command after connection/heartbeat, NOT a fresh
-        # Android process. The first sample is separate from the five warm-ups.
+        # Establish configuration first, then restart only this disposable CI
+        # process without uninstalling or clearing data. Measure its first WSS
+        # command as soon as the new signed heartbeat arrives. This is a real
+        # process restart, but OS caches and the heartbeat are already warm.
+        previous_pid = ui.adb("shell", "pidof", PACKAGE).strip()
+        if not previous_pid.isdigit():
+            raise AssertionError("Benchmark process identity unavailable before cold restart")
+        ui.adb("shell", "am", "force-stop", PACKAGE)
+        if ui.adb("shell", "pidof", PACKAGE, check=False).strip():
+            raise AssertionError("Benchmark process did not stop before cold restart")
+        ui.adb("shell", "am", "start", "-n", f"{PACKAGE}/com.gfbrowser.ui.MainActivity")
+        try:
+            connection = accepted.get(timeout=45)
+        except queue.Empty:
+            raise AssertionError("Cold-restart WSS relay did not connect") from None
+        verify_heartbeat(connection, ephemeral_hmac)
         cold = send_one(connection, ephemeral_hmac, "cold-first-command", "health")
+        new_pid = ui.adb("shell", "pidof", PACKAGE).strip()
+        if not new_pid.isdigit() or new_pid == previous_pid:
+            raise AssertionError("Fresh benchmark process identity not established")
+        # MainActivity defaults to Browse after restart. Do not tap navBrowse
+        # when already selected: doing so would navigate to about:blank.
+        ui.wait_url("/one")
+        if ui.protected_status(read_token) != 200:
+            raise AssertionError("Scoped screenshot-load token did not survive process restart")
+        time.sleep(1)
         idle_warmup = warmup(connection, ephemeral_hmac, "idle")
         idle, _, _ = run_burst(connection, ephemeral_hmac, "idle")
 
@@ -549,7 +588,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         report = {
             "scope": "isolated Android user emulator; signed non-debug CI-only localhost-CA APK, persistent loopback WSS connection",
             "not_measured": ["production relay", "real network", "physical phone", "real-relay screenshot E2E"],
-            "cold_definition": "first WSS command after connection/heartbeat; app process and WebView already started; not a process-cold test",
+            "cold_definition": "first WSS command after a verified new Android app process and its signed heartbeat; no reinstall/data clearing; OS caches and heartbeat are already warm",
             "acceptance_definition": "complete-message onMessage entry to immediately before successful authenticated command queue insertion",
             "dispatch_definition": "receive-to-accepted plus accepted-to-intended-operation/engine invocation; includes signature, parsing, routing and serial queue wait; excludes network",
             "segments": {"receive_to_processing_ms": "callback entry to dedicated inbound worker start, includes inbox/scheduling wait",

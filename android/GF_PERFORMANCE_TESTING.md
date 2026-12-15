@@ -33,8 +33,9 @@ main-thread contention, crypto, GC or scheduler causes without additional eviden
 ## Protocol
 
 1. Start the app, fixture and one WSS connection; verify its signed heartbeat.
-   Measure the first WSS command separately. The process and WebView are already
-   started, so this is **first-command-after-connect**, not process-cold startup.
+   Measure the first WSS command after an explicitly stopped and newly started Android app
+   process, immediately after its signed heartbeat. App data are not cleared.
+   The OS caches and heartbeat are already warm, so this is not a cold OS boot.
 2. Run exactly five sequential warm-ups; store but exclude all five from statistics.
 3. Send 30 signed mixed health/tabs/evaluate/screenshot commands on the same WSS
    connection without awaiting replies. Verify all 30 ordered replies and their
