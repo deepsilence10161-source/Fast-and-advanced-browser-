@@ -1294,7 +1294,10 @@ class WebViewEngine(
         }.getOrDefault(Triple(0.0, 0.0, 0.0)) else Triple(0.0, 0.0, 0.0)
         var scrolled = false
         try {
-            frames += captureView(tab.webView)
+            // PixelCopy can scale into its destination directly. For a single
+            // visible frame, avoid first allocating/copying the full viewport
+            // and then scaling it on the CPU. Keep multi-frame behavior intact.
+            frames += captureView(tab.webView, if (fullPage) null else maxWidth)
             if (fullPage && pageInfo.second > 0 && pageInfo.first > pageInfo.second * 1.05) {
                 val steps = ((pageInfo.first / pageInfo.second).toInt() + 1).coerceAtMost(12)
                 val step = pageInfo.second * 0.95
@@ -1315,7 +1318,8 @@ class WebViewEngine(
     }
 
     /** Window PixelCopy captures the visible GPU-backed view, not hidden/background content. */
-    private suspend fun captureView(view: WebView): Bitmap {
+    private suspend fun captureView(view: WebView, maxWidth: Int? = null): Bitmap {
+        require(maxWidth == null || maxWidth > 0)
         val deferred = CompletableDeferred<Bitmap>()
         onMain {
             if (deferred.isCancelled) return@onMain
@@ -1327,7 +1331,9 @@ class WebViewEngine(
             val location = IntArray(2)
             view.getLocationInWindow(location)
             val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
-            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            val (targetWidth, targetHeight) = maxWidth?.let { CaptureDimensions.fit(view.width, view.height, it) }
+                ?: (view.width to view.height)
+            val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
             try {
                 PixelCopy.request(window, rect, bitmap, { result ->
                     if (result == PixelCopy.SUCCESS && !deferred.isCancelled) deferred.complete(bitmap)

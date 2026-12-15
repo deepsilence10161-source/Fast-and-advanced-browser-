@@ -859,7 +859,17 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_
         pixels = list(image.resize((image.width // 2, image.height // 2)).getdata())
         if sum(1 for r, g, b in pixels if r > 180 and g < 90 and b > 160) < 100:
             raise AssertionError("PixelCopy did not capture the visible GPU-colored canvas")
-        passed("PixelCopy चित्र में GPU-transformed WebGL canvas के रंगीन पिक्सेल मिले")
+        # Exercise direct PixelCopy scaling too: the same GPU canvas must remain
+        # present, with the same aspect ratio and the requested width cap.
+        status, small_result = post_profile(token, "screenshot", {"quality": 90, "maxWidth": 320})
+        if status != 200:
+            raise AssertionError("Scaled PixelCopy screenshot failed")
+        small = Image.open(io.BytesIO(base64.b64decode(small_result["image_b64"]))).convert("RGB")
+        if small.width != min(320, image.width) or abs(small.height / small.width - image.height / image.width) > .02:
+            raise AssertionError("Scaled PixelCopy dimensions or aspect ratio are incorrect")
+        if sum(1 for r, g, b in small.getdata() if r > 180 and g < 90 and b > 160) < 20:
+            raise AssertionError("Scaled PixelCopy did not capture the GPU-colored canvas")
+        passed("PixelCopy के मूल और 320 px चित्र में GPU-transformed WebGL canvas के रंगीन पिक्सेल मिले")
         status, _ = post_profile(token, "human/scroll", {"kind": "reel", "direction": 1, "seed": 5})
         if status != 200:
             raise AssertionError("Humanized swipe was rejected")
