@@ -1,5 +1,6 @@
 package com.gfbrowser.net
 
+import android.os.Looper
 import com.gfbrowser.core.ApiError
 import com.gfbrowser.core.AuthPrincipal
 import com.gfbrowser.core.CommandLayer
@@ -15,7 +16,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -29,6 +33,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,8 +48,19 @@ class RelayClient(
     private val url: String,
     private val hmacKey: String,
     testClient: OkHttpClient? = null,
+    // Test-only observation contains a thread name, never frame/key contents.
+    private val testInboundThread: ((String) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // A bounded serial inbox preserves frame order without doing authentication,
+    // parsing or routing on a UI thread (or blocking OkHttp's reader callback).
+    private val inboundDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GF-Relay-Receive").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val inbound = Channel<InboundFrame>(64)
+    private val inboundLock = Any()
+    private var inboundChars = 0L
+    private var inboundWorker: Job? = null
     private val client = testClient ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .pingInterval(layer.config.heartbeatSeconds.toLong() * 2, TimeUnit.SECONDS)
@@ -64,9 +80,11 @@ class RelayClient(
     private var stopping = false
     private var activeCommand: Job? = null
 
+    private data class InboundFrame(val socket: WebSocket, val raw: String, val receivedAtNs: Long, val receivedOnMain: Boolean)
     private data class QueuedCommand(
         val socket: WebSocket, val id: String, val method: String, val path: String,
-        val args: JSONObject, val acceptedAtNs: Long, val receivedAtNs: Long, val generation: Long,
+        val args: JSONObject, val receivedAtNs: Long, val processingAtNs: Long,
+        val acceptedAtNs: Long, val receivedOnMain: Boolean, val processingOnMain: Boolean, val generation: Long,
     )
     @Volatile var lastConnectAtMs: Long = 0L
         private set
@@ -79,6 +97,7 @@ class RelayClient(
         require(RelayUrlPolicy.isAllowed(url)) { "Relay requires WSS without URL credentials." }
         check(scope.isActive) { "A stopped relay client cannot be restarted." }
         if (reconnectJob?.isActive == true) return
+        inboundWorker = scope.launch(inboundDispatcher) { consumeInbound() }
         queueWorker = scope.launch { consumeQueue() }
         reconnectJob = scope.launch {
             var backoffMs = 1_000L
@@ -111,7 +130,10 @@ class RelayClient(
         queue.close()
         queueWorker?.cancel()
         synchronized(commandLock) { activeCommand?.cancel() }
+        inbound.cancel()
+        inboundWorker?.cancel()
         scope.cancel()
+        inboundDispatcher.close()
     }
 
     private fun dial(): Boolean {
@@ -121,6 +143,11 @@ class RelayClient(
         val opened = AtomicBoolean(false)
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (currentThreadIsMain()) {
+                    latch.countDown()
+                    webSocket.cancel()
+                    return
+                }
                 val accepted = synchronized(socketLock) {
                     if (socket !== webSocket || !scope.isActive) false else {
                         connected.set(true)
@@ -140,7 +167,12 @@ class RelayClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val receivedAtNs = System.nanoTime()
-                if (connected.get() && socket === webSocket && scope.isActive) acceptEnvelope(webSocket, text, receivedAtNs)
+                val receivedOnMain = currentThreadIsMain()
+                if (receivedOnMain) {
+                    abortOverflow(webSocket)
+                    return
+                }
+                if (connected.get() && socket === webSocket && scope.isActive) enqueueInbound(webSocket, text, receivedAtNs, receivedOnMain)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -197,26 +229,69 @@ class RelayClient(
         sendMeasured(webSocket, HmacEnvelope.envelopeJson(hmacKey, id, now, "heartbeat", args), "WS heartbeat")
     }
 
-    /** Authenticate before enqueuing, and never repeat an ID with an ambiguous outcome. */
-    private fun acceptEnvelope(webSocket: WebSocket, raw: String, receivedAtNs: Long) {
-        if (raw.length > 2_000_000) return
-        val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        val id = envelope.optString("id")
-        val ts = envelope.optLong("ts")
-        val op = envelope.optString("op")
-        val value = envelope.opt("args")
-        // Legacy clients also sent an object or omitted empty args. Match the old
-        // optString coercion for objects, and verify the resulting exact string.
-        val argsJson = when (value) {
-            is String -> value
-            is JSONObject -> value.toString()
-            null, JSONObject.NULL -> "{}"
-            else -> {
-                if (id.isNotEmpty()) reply(webSocket, id, ApiError.badRequest("args must be a JSON string or object."))
-                return
+    private fun currentThreadIsMain(): Boolean = try {
+        val current = Looper.myLooper()
+        current != null && current === Looper.getMainLooper()
+    } catch (_: RuntimeException) {
+        // JVM unit tests use Android stubs without a real Looper.
+        Thread.currentThread().name == "main"
+    }
+
+    private fun abortOverflow(webSocket: WebSocket) {
+        synchronized(socketLock) { if (socket === webSocket) connected.set(false) }
+        // Unverified frames cannot safely receive a command-specific response.
+        // Close instead of silently dropping one; outstanding results are unknown.
+        webSocket.cancel()
+    }
+
+    private fun enqueueInbound(webSocket: WebSocket, raw: String, receivedAtNs: Long, receivedOnMain: Boolean) {
+        if (raw.length > 2_000_000) {
+            abortOverflow(webSocket)
+            return
+        }
+        val queued = synchronized(inboundLock) {
+            if (inboundChars + raw.length > 4_000_000L) false else {
+                inboundChars += raw.length
+                val sent = inbound.trySend(InboundFrame(webSocket, raw, receivedAtNs, receivedOnMain)).isSuccess
+                if (!sent) inboundChars -= raw.length
+                sent
             }
         }
-        val sig = envelope.optString("sig")
+        if (!queued && scope.isActive) abortOverflow(webSocket)
+    }
+
+    private suspend fun consumeInbound() {
+        for (frame in inbound) {
+            synchronized(inboundLock) { inboundChars -= frame.raw.length }
+            if (!scope.isActive || !connected.get() || socket !== frame.socket) continue
+            val processingAtNs = System.nanoTime()
+            val processingOnMain = currentThreadIsMain()
+            if (processingOnMain) {
+                abortOverflow(frame.socket)
+                continue
+            }
+            try {
+                testInboundThread?.invoke(Thread.currentThread().name)
+                acceptEnvelope(frame.socket, frame.raw, frame.receivedAtNs, processingAtNs, frame.receivedOnMain, processingOnMain)
+            } catch (_: Exception) {
+                // Never log an untrusted frame; fail closed if the worker fails.
+                abortOverflow(frame.socket)
+            }
+        }
+    }
+
+    /** Authenticate before enqueuing, and never repeat an ID with an ambiguous outcome. */
+    private fun acceptEnvelope(webSocket: WebSocket, raw: String, receivedAtNs: Long, processingAtNs: Long, receivedOnMain: Boolean, processingOnMain: Boolean) {
+        val envelope = RelayEnvelopeParser.parseEnvelope(raw) ?: return
+        val id = envelope.id
+        val ts = envelope.timestamp
+        val op = envelope.operation
+        // argsJson is the exact signed String; never serialize it after verification.
+        val argsJson = envelope.argsJson ?: run {
+            if (id.isNotEmpty()) reply(webSocket, id, ApiError.badRequest("args must be a JSON string or object."))
+            return
+        }
+        val sig = envelope.signature
         val now = System.currentTimeMillis()
         if (id.isEmpty() || id.length > 256 || op.isEmpty() || op.length > 256 || '|' in id || '|' in op) return
         if (ts < now - 300_000L || ts > now + 300_000L) {
@@ -231,7 +306,7 @@ class RelayClient(
             layer.state.lastHeartbeatMs = now
             return
         }
-        val args = runCatching { JSONObject(argsJson) }.getOrNull()
+        val args = RelayEnvelopeParser.parseVerifiedArgs(argsJson)
         if (args == null) {
             reply(webSocket, id, ApiError.badRequest("args must contain a JSON object string."))
             return
@@ -260,7 +335,11 @@ class RelayClient(
                             cancelled += next
                         }
                     } else {
-                        val command = QueuedCommand(webSocket, id, method, path, args, System.nanoTime(), receivedAtNs, generation)
+                        // This is the last instant before trySend. Only successful
+                        // insertions produce timing samples and count as accepted.
+                        val acceptedAtNs = System.nanoTime()
+                        val command = QueuedCommand(webSocket, id, method, path, args, receivedAtNs, processingAtNs,
+                            acceptedAtNs, receivedOnMain, processingOnMain, generation)
                         if (!queue.trySend(command).isSuccess) {
                             seen.remove(id)
                             failure = notStarted("queue_full_not_started")
@@ -290,36 +369,45 @@ class RelayClient(
 
     private suspend fun consumeQueue() {
         for (command in queue) {
+            val dequeuedAtNs = System.nanoTime()
             val endpoint = "${command.method} ${command.path}"
-            val elapsed = (System.nanoTime() - command.acceptedAtNs) / 1_000_000L
+            val elapsed = (dequeuedAtNs - command.acceptedAtNs) / 1_000_000L
             val remaining = 30_000L - elapsed
             if (!connected.get() || command.socket !== socket || remaining <= 0) {
                 synchronized(commandLock) { seen.remove(command.id) }
                 if (remaining <= 0) reply(command.socket, command.id, notStarted("queue_expired_not_started"), endpoint)
                 continue
             }
-            val trace = RelayOperationTrace(command.receivedAtNs)
-            val task = scope.async(start = CoroutineStart.LAZY) {
-                layer.dispatch(command.method, command.path, emptyMap(), command.args, relayPrincipal, trace)
-            }
+            val trace = RelayOperationTrace(command.receivedAtNs, command.processingAtNs, command.acceptedAtNs,
+                dequeuedAtNs, command.receivedOnMain, command.processingOnMain)
+            // Register the cancellable parent before entering the operation.
+            // UNDISTPATCHED runs the initial non-suspending work on this IO
+            // worker instead of scheduling another worker per command; WebView
+            // methods themselves still explicitly hop to Android's main thread.
+            val executionParent = Job(scope.coroutineContext[Job])
             val allowed = synchronized(commandLock) {
-                if (stopping || command.generation != generation) {
+                if (stopping || command.generation != generation || !scope.isActive) {
                     seen.remove(command.id)
                     false
                 } else {
-                    activeCommand = task
-                    task.start()
+                    activeCommand = executionParent
                     true
                 }
             }
             if (!allowed) {
-                task.cancel()
+                executionParent.cancel()
                 reply(command.socket, command.id, notStarted("queue_cancelled_not_started"), endpoint)
                 continue
             }
+            val duration = if (command.path.endsWith("/evaluate")) minOf(remaining, 10_000L) else remaining
+            val task = scope.async(context = executionParent, start = CoroutineStart.UNDISPATCHED) {
+                currentCoroutineContext().ensureActive()
+                withTimeout(duration) {
+                    layer.dispatch(command.method, command.path, emptyMap(), command.args, relayPrincipal, trace)
+                }
+            }
             try {
-                val duration = if (command.path.endsWith("/evaluate")) minOf(remaining, 10_000L) else remaining
-                val result = withTimeout(duration) { task.await() }
+                val result = task.await()
                 replyWithResult(command.socket, command.id, result, endpoint, trace)
             } catch (_: TimeoutCancellationException) {
                 task.cancel()
@@ -331,7 +419,8 @@ class RelayClient(
             } catch (error: Exception) {
                 reply(command.socket, command.id, ApiError.upstream("Relay handler error: ${error.javaClass.simpleName}"), endpoint)
             } finally {
-                synchronized(commandLock) { if (activeCommand === task) activeCommand = null }
+                synchronized(commandLock) { if (activeCommand === executionParent) activeCommand = null }
+                executionParent.complete()
             }
         }
     }
@@ -343,7 +432,13 @@ class RelayClient(
             val parts = trimmed.split(" ", limit = 2)
             return parts[0].uppercase() to parts[1]
         }
-        val shorthands = mapOf(
+        val mapped = SHORTHANDS[trimmed] ?: "POST /v1/profiles/default/$trimmed"
+        val split = mapped.split(" ", limit = 2)
+        return split[0] to split[1]
+    }
+
+    private companion object {
+        private val SHORTHANDS = mapOf(
             "health" to "GET /health",
             "tabs" to "GET /v1/profiles/default/tabs",
             "snapshot" to "GET /v1/profiles/default/snapshot",
@@ -363,9 +458,6 @@ class RelayClient(
             "evaluate" to "POST /v1/profiles/default/evaluate",
             "screencast" to "POST /v1/profiles/default/screencast",
         )
-        val mapped = shorthands[trimmed] ?: "POST /v1/profiles/default/$trimmed"
-        val split = mapped.split(" ", limit = 2)
-        return split[0] to split[1]
     }
 
     private fun sendMeasured(webSocket: WebSocket, payload: String, endpoint: String) {

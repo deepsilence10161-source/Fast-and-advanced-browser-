@@ -27,7 +27,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Real RelayClient on WSS with a fake engine and an isolated, ephemeral TLS certificate. */
 class RelayClientTest {
-    private class Fixture(engine: EngineBridge, initialUrl: String = "about:blank", initialTitle: String = "") : AutoCloseable {
+    private class Fixture(engine: EngineBridge, initialUrl: String = "about:blank", initialTitle: String = "",
+                          inboundObserver: ((String) -> Unit)? = null) : AutoCloseable {
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val server = MockWebServer()
         val messages = LinkedBlockingQueue<JSONObject>()
@@ -56,7 +57,7 @@ class RelayClientTest {
             server.start()
             val http = OkHttpClient.Builder().sslSocketFactory(clientCert.sslSocketFactory(), clientCert.trustManager).build()
             val address = server.url("/device").toString().replaceFirst("https://", "wss://")
-            client = RelayClient(layer, address, key, http)
+            client = RelayClient(layer, address, key, http, inboundObserver)
             client.start()
             assertTrue("WSS fixture did not connect", opened.await(20, TimeUnit.SECONDS))
             val heartbeat = messages.poll(10, TimeUnit.SECONDS) ?: error("Heartbeat not received")
@@ -184,12 +185,50 @@ class RelayClientTest {
             val secondTiming = second.getJSONObject("timing")
             assertTrue(firstTiming.getDouble("operation_execution_ms") >= 200.0)
             assertTrue("Receive-to-start must include queue wait", secondTiming.getDouble("received_to_operation_start_ms") >= 150.0)
+            assertTrue("Queue wait must be visible in segment b", secondTiming.getDouble("accepted_to_dequeued_ms") >= 150.0)
+            assertEquals(secondTiming.getDouble("received_to_accepted_ms") + secondTiming.getDouble("accepted_to_operation_start_ms"),
+                secondTiming.getDouble("received_to_operation_start_ms"), 0.00001)
+            assertFalse(secondTiming.getBoolean("receive_callback_on_main_thread"))
+            assertFalse(secondTiming.getBoolean("acceptance_worker_on_main_thread"))
             assertTrue(secondTiming.getDouble("operation_execution_ms") < firstTiming.getDouble("operation_execution_ms"))
             assertEquals("monotonic_on_device", secondTiming.getString("clock"))
             val timing = f.layer.metrics.snapshot()["relay_timing"] as Map<*, *>
             val dispatch = timing["dispatch"] as Map<*, *>
             assertTrue(dispatch.containsKey("GET /health"))
             assertTrue(dispatch.containsKey("POST /v1/profiles/default/evaluate"))
+        }
+    }
+
+    @Test fun acceptanceRunsOnDedicatedBackgroundWorkerWithSplitTiming() {
+        val workerNames = LinkedBlockingQueue<String>()
+        Fixture(CoreLogicTest.FakeEngine(), inboundObserver = { workerNames.offer(it) }).use { f ->
+            f.send("thread-check", "health")
+            val timing = f.response("thread-check").getJSONObject("timing")
+            assertEquals("GF-Relay-Receive", workerNames.poll(10, TimeUnit.SECONDS))
+            assertFalse(timing.getBoolean("receive_callback_on_main_thread"))
+            assertFalse(timing.getBoolean("acceptance_worker_on_main_thread"))
+            assertEquals(timing.getDouble("received_to_accepted_ms") + timing.getDouble("accepted_to_operation_start_ms"),
+                timing.getDouble("received_to_operation_start_ms"), 0.00001)
+        }
+    }
+
+    @Test fun boundedInboundOverflowClosesSocketWithoutAssumingResultsAreSafeToRetry() {
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Fixture(CoreLogicTest.FakeEngine(), inboundObserver = {
+            blocked.countDown()
+            release.await(8, TimeUnit.SECONDS)
+        }).use { f ->
+            try {
+                f.send("hold-worker", "health")
+                assertTrue(blocked.await(5, TimeUnit.SECONDS))
+                repeat(160) { f.send("overflow-$it", "health") }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                while (f.client.isConnected && System.nanoTime() < deadline) Thread.sleep(10)
+                assertFalse("Inbox overflow must close the connection, not silently drop a frame", f.client.isConnected)
+            } finally {
+                release.countDown()
+            }
         }
     }
 

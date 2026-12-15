@@ -7,6 +7,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
     private val lock = Any()
     private val latencySamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayDispatchSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayAcceptSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayWaitSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayQueueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayPostDequeueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayExecutionSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val egressByEndpoint = LinkedHashMap<String, Long>()
     private val callsByEndpoint = LinkedHashMap<String, Long>()
@@ -24,14 +28,19 @@ class MetricsTracker(private val capacity: Int = 2000) {
 
     fun recordRelayTiming(endpoint: String, sample: RelayTimingSample) = synchronized(lock) {
         val label = endpointLabel(endpoint)
-        if (label == "OTHER" || sample.dispatchMs < 0 || sample.executionMs < 0 ||
-            !sample.dispatchMs.isFinite() || !sample.executionMs.isFinite()) return@synchronized
+        val components = listOf(sample.receiveToProcessingMs, sample.processingToAcceptedMs,
+            sample.acceptedToDequeueMs, sample.dequeuedToStartMs, sample.executionMs)
+        if (label == "OTHER" || components.any { it < 0 || !it.isFinite() }) return@synchronized
         fun add(map: MutableMap<String, ArrayDeque<Double>>, value: Double) {
             val bucket = map.getOrPut(label) { ArrayDeque() }
             bucket.addLast(value)
             while (bucket.size > capacity) bucket.pollFirst()
         }
         add(relayDispatchSamples, sample.dispatchMs)
+        add(relayAcceptSamples, sample.receiveToAcceptedMs)
+        add(relayWaitSamples, sample.acceptedToStartMs)
+        add(relayQueueSamples, sample.acceptedToDequeueMs)
+        add(relayPostDequeueSamples, sample.dequeuedToStartMs)
         add(relayExecutionSamples, sample.executionMs)
     }
 
@@ -49,6 +58,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
     fun reset() = synchronized(lock) {
         latencySamples.clear()
         relayDispatchSamples.clear()
+        relayAcceptSamples.clear()
+        relayWaitSamples.clear()
+        relayQueueSamples.clear()
+        relayPostDequeueSamples.clear()
         relayExecutionSamples.clear()
         egressByEndpoint.clear()
         callsByEndpoint.clear()
@@ -64,8 +77,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
         // Copy under the same lock as updates/resets, then sort outside it.
         val copy = synchronized(lock) {
             Snapshot(egressTotal, actions, egressByEndpoint.toMap(), callsByEndpoint.toMap(),
-                latencySamples.mapValues { it.value.toList() },
-                relayDispatchSamples.mapValues { it.value.toList() }, relayExecutionSamples.mapValues { it.value.toList() })
+                latencySamples.mapValues { it.value.toList() }, relayDispatchSamples.mapValues { it.value.toList() },
+                relayAcceptSamples.mapValues { it.value.toList() }, relayWaitSamples.mapValues { it.value.toList() },
+                relayQueueSamples.mapValues { it.value.toList() }, relayPostDequeueSamples.mapValues { it.value.toList() },
+                relayExecutionSamples.mapValues { it.value.toList() })
         }
         val latency = LinkedHashMap<String, Any?>()
         for ((endpoint, samples) in copy.latency) {
@@ -88,8 +103,12 @@ class MetricsTracker(private val capacity: Int = 2000) {
             "top_endpoints" to top.map { linkedMapOf("endpoint" to it.key, "bytes" to it.value) },
             "latency" to latency,
             "relay_timing" to linkedMapOf(
-                "definition" to "onMessage entry to operation start; operation execution is separate",
+                "definition" to "onMessage to acceptance plus acceptance to operation start; latter includes serial queue wait, not just thread hopping; execution separate",
                 "dispatch" to summarize(copy.relayDispatch),
+                "receive_to_accepted" to summarize(copy.relayAccept),
+                "accepted_to_start" to summarize(copy.relayWait),
+                "accepted_to_dequeue" to summarize(copy.relayQueue),
+                "dequeue_to_start" to summarize(copy.relayPostDequeue),
                 "execution" to summarize(copy.relayExecution),
             ),
         )
@@ -102,6 +121,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val calls: Map<String, Long>,
         val latency: Map<String, List<Double>>,
         val relayDispatch: Map<String, List<Double>>,
+        val relayAccept: Map<String, List<Double>>,
+        val relayWait: Map<String, List<Double>>,
+        val relayQueue: Map<String, List<Double>>,
+        val relayPostDequeue: Map<String, List<Double>>,
         val relayExecution: Map<String, List<Double>>,
     )
 
