@@ -15,16 +15,17 @@ class MetricsTracker(private val capacity: Int = 2000) {
     val actionCount: Long get() = synchronized(lock) { actions }
 
     fun recordLatency(endpoint: String, milliseconds: Double) = synchronized(lock) {
-        val bucket = latencySamples.getOrPut(endpoint) { ArrayDeque() }
+        val bucket = latencySamples.getOrPut(endpointLabel(endpoint)) { ArrayDeque() }
         bucket.addLast(milliseconds)
         while (bucket.size > capacity) bucket.pollFirst()
     }
 
     fun recordEgress(endpoint: String, bytes: Long) = synchronized(lock) {
         if (bytes <= 0) return@synchronized
+        val label = endpointLabel(endpoint)
         egressTotal += bytes
-        egressByEndpoint[endpoint] = (egressByEndpoint[endpoint] ?: 0L) + bytes
-        callsByEndpoint[endpoint] = (callsByEndpoint[endpoint] ?: 0L) + 1L
+        egressByEndpoint[label] = (egressByEndpoint[label] ?: 0L) + bytes
+        callsByEndpoint[label] = (callsByEndpoint[label] ?: 0L) + 1L
     }
 
     fun countAction() = synchronized(lock) { actions += 1 }
@@ -39,7 +40,7 @@ class MetricsTracker(private val capacity: Int = 2000) {
     }
 
     fun recentLatencySamples(endpoint: String, limit: Int = 100): List<Double> = synchronized(lock) {
-        (latencySamples[endpoint]?.toList() ?: emptyList()).takeLast(limit.coerceIn(0, 200)).map { round3(it) }
+        (latencySamples[endpointLabel(endpoint)]?.toList() ?: emptyList()).takeLast(limit.coerceIn(0, 200)).map { round3(it) }
     }
 
     fun snapshot(): Map<String, Any?> {
@@ -78,6 +79,30 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val calls: Map<String, Long>,
         val latency: Map<String, List<Double>>,
     )
+
+    companion object {
+        private const val PREFIX = "/v1/profiles/default"
+        private val globalPaths = setOf("/health", "/v1/metrics", "/v1/access", "/v1/access/revoke")
+        private val profilePaths = setOf(
+            "/health", "/tabs", "/goto", "/back", "/forward", "/reload", "/stop", "/click", "/type",
+            "/scroll", "/keyboard", "/select", "/check", "/hover", "/human/click", "/human/type",
+            "/human/scroll", "/screenshot", "/snapshot", "/console", "/errors", "/dialogs", "/evaluate",
+            "/network", "/media", "/media/download", "/screencast", "/downloads", "/file/push", "/file/pull",
+            "/intervention", "/clear-intervention", "/activity/note", "/upload",
+        )
+
+        /** Unknown paths are neither stored nor allowed to create unbounded metric keys. */
+        fun endpointLabel(endpoint: String): String {
+            if (endpoint == "WS heartbeat" || endpoint == "WS protocol") return endpoint
+            val split = endpoint.indexOf(' ')
+            if (split <= 0) return "OTHER"
+            val method = endpoint.substring(0, split)
+            if (method != "GET" && method != "POST" && method != "HEAD") return "OTHER"
+            val path = endpoint.substring(split + 1).trimEnd('/').ifEmpty { "/" }
+            val allowed = path in globalPaths || (path.startsWith(PREFIX + "/") && path.removePrefix(PREFIX) in profilePaths)
+            return if (allowed) "$method $path" else "OTHER"
+        }
+    }
 
     private fun round3(value: Double): Double = Math.round(value * 1000.0) / 1000.0
 }

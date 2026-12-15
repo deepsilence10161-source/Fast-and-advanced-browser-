@@ -23,6 +23,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 
 /** Real RelayClient on WSS with a fake engine and an isolated, ephemeral TLS certificate. */
 class RelayClientTest {
@@ -30,6 +31,7 @@ class RelayClientTest {
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val server = MockWebServer()
         val messages = LinkedBlockingQueue<JSONObject>()
+        val outboundBytes = AtomicLong(0)
         val opened = CountDownLatch(1)
         val socket = AtomicReference<WebSocket>()
         val layer = CommandLayer(GfConfig(), engine, AgentState(gfMode = true), sleeper = {})
@@ -46,6 +48,7 @@ class RelayClientTest {
                     opened.countDown()
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    outboundBytes.addAndGet(text.toByteArray(Charsets.UTF_8).size.toLong())
                     messages.offer(JSONObject(text))
                 }
             }))
@@ -122,6 +125,30 @@ class RelayClientTest {
             while ((f.layer.metrics.snapshot()["calls"] as Map<*, *>)["GET /health"] != 2L && System.nanoTime() < deadline) Thread.yield()
             assertEquals(2L, (f.layer.metrics.snapshot()["calls"] as Map<*, *>)["GET /health"])
             assertTrue(f.layer.metrics.totalEgressBytes > 0)
+        }
+    }
+
+    @Test fun websocketPayloadMetricsMatchMessagesAcceptedByTheTestPeer() {
+        Fixture(CoreLogicTest.FakeEngine()).use { f ->
+            f.send("measured", "health")
+            assertEquals(200, f.response("measured").getInt("status"))
+            val expected = f.outboundBytes.get()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (f.layer.metrics.totalEgressBytes < expected && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(expected, f.layer.metrics.totalEgressBytes)
+        }
+    }
+
+    @Test fun delimiterInAnIdIsRejectedAndTamperedObjectArgsFailAuthentication() {
+        Fixture(CoreLogicTest.FakeEngine()).use { f ->
+            val ts = System.currentTimeMillis()
+            f.send("not|allowed", "health", ts = ts)
+            assertNull("Delimiter-bearing ID must not receive a response", f.messages.poll(1, TimeUnit.SECONDS))
+            val args = JSONObject().put("fixture", "actual")
+            val wrong = HmacEnvelope.sign(f.key, "tampered-object", ts, "health", JSONObject().put("fixture", "other").toString())
+            f.socket.get().send(JSONObject().put("id", "tampered-object").put("ts", ts).put("op", "health")
+                .put("args", args).put("sig", wrong).toString())
+            assertEquals(401, f.response("tampered-object").getInt("status"))
         }
     }
 

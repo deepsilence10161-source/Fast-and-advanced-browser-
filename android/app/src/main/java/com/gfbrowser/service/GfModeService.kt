@@ -14,17 +14,22 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.gfbrowser.GfApp
 import com.gfbrowser.R
+import com.gfbrowser.core.ActivityEvent
 import com.gfbrowser.ui.MainActivity
 import com.gfbrowser.ui.SetupActivity
 
 /**
- * Foreground service that keeps GF Mode alive on ColorOS 15 (aggressive killer).
+ * Foreground service intended to improve GF Mode reliability (OEM behavior varies).
  * Started only while GF Mode is ON; holds a partial wakelock only during active
  * agent sessions (command in flight) — never permanently.
  */
 class GfModeService : Service() {
+    private val wakeLockGuard = Any()
     private var wakeLock: PowerManager.WakeLock? = null
-    @Volatile private var lastCommandAtMs = 0L
+    @Volatile private var shuttingDown = false
+    private var observersRegistered = false
+    private val workObserver: (Boolean) -> Unit = { active -> updateWorkWakeLock(active) }
+    private val activityObserver: (ActivityEvent) -> Unit = { event -> runCatching { updateNotification(event.label) }; Unit }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -45,24 +50,31 @@ class GfModeService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        acquireBriefWakeLock(app)
-        app.activityLog.addListener { event ->
-            lastCommandAtMs = System.currentTimeMillis()
-            runCatching { updateNotification(event.label) }
+        if (!observersRegistered) {
+            observersRegistered = true
+            app.activityLog.addListener(activityObserver)
+            app.layer.workTracker.attach(workObserver)
         }
         return START_STICKY
     }
 
-    private fun acquireBriefWakeLock(app: GfApp) {
-        // Partial wakelock only while agent sessions are active; released by timeout.
+    private fun updateWorkWakeLock(active: Boolean) = synchronized(wakeLockGuard) {
+        if (shuttingDown) return@synchronized
         runCatching {
-            if (wakeLock?.isHeld == true) return
-            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gf:agent-session").apply {
-                setReferenceCounted(false)
-                acquire(10 * 60 * 1000L)
+            if (active) {
+                val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "gf:agent-session").apply {
+                        setReferenceCounted(false)
+                        wakeLock = this
+                    }
+                // A timeout is a safety backstop, not a battery-soak guarantee.
+                if (!lock.isHeld) lock.acquire(10 * 60 * 1000L)
+            } else if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
             }
+            Unit
         }
+        Unit
     }
 
     private fun createChannel() {
@@ -81,8 +93,8 @@ class GfModeService : Service() {
 
     private var lastNotificationText: String = ""
 
-    private fun updateNotification(text: String) {
-        if (text == lastNotificationText) return
+    @Synchronized private fun updateNotification(text: String) {
+        if (shuttingDown || text == lastNotificationText) return
         lastNotificationText = text
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, buildNotification((application as GfApp).relayStatus(), text))
@@ -120,8 +132,19 @@ class GfModeService : Service() {
     }
 
     override fun onDestroy() {
-        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        wakeLock = null
+        // A copied ActivityLog listener may already be in flight: serialize its
+        // final update with shutdown so it cannot resurrect the notification.
+        synchronized(this) { shuttingDown = true }
+        val app = application as GfApp
+        if (observersRegistered) {
+            app.layer.workTracker.detach(workObserver)
+            app.activityLog.removeListener(activityObserver)
+            observersRegistered = false
+        }
+        synchronized(wakeLockGuard) {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            wakeLock = null
+        }
         super.onDestroy()
     }
 

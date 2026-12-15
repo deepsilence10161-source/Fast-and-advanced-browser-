@@ -154,6 +154,7 @@ async def run(args):
                 ("human_scroll", {"kind": "wheel", "direction": 1}, "human/scroll", 200),
                 ("media", {}, "audio source discovery", 200),
                 ("media_download", {"index": 0, "maxBytes": 100_000, "filename": "gf-test-audio.wav"}, "audio download", 200),
+                ("POST /v1/profiles/default/file/pull", {}, "downloaded audio file pull", 200),
                 ("activity_note", {"text": "isolated test"}, "Kartoot feed", 200),
                 ("human_type", {"selector": "#editor", "text": TEST_TEXT, "clear": True, "perKeyDelayMs": 60}, "40-character contenteditable type", 200),
                 ("keyboard", {"key": "Enter"}, "Enter key", 200),
@@ -167,7 +168,13 @@ async def run(args):
                 ("clear_intervention", {}, "clean fixture clears challenge", 200),
             ]
             session_id = uuid.uuid4().hex
+            saved_audio_ref = None
             for number, (op, arguments, label, expected_status) in enumerate(steps):
+                if label == "downloaded audio file pull":
+                    if not isinstance(saved_audio_ref, str):
+                        mark(label, False, "download reference was not available; no pull was sent")
+                        break
+                    arguments = {"fileRef": saved_audio_ref, "offset": 0, "length": 100_000}
                 ident = f"user-test-{session_id}-{number}"
                 msg = envelope(key, ident, op, arguments)
                 before = time.perf_counter()
@@ -203,6 +210,16 @@ async def run(args):
                     data = result["result"]
                     ok = (data.get("bytes") == len(AUDIO) and data.get("content_type") == "audio/wav"
                           and isinstance(data.get("file_ref"), str) and audio_requests > previous_audio_requests)
+                    if ok:
+                        saved_audio_ref = data["file_ref"]
+                if ok and label == "downloaded audio file pull":
+                    try:
+                        data = result["result"]
+                        pulled = base64.b64decode(data["chunk_b64"], validate=True)
+                        ok = data.get("bytes") == len(AUDIO) and data.get("eof") is True and pulled == AUDIO
+                        del pulled
+                    except (KeyError, TypeError, ValueError):
+                        ok = False
                 backend = None
                 if ok and label == "Enter key":
                     backend = result["result"].get("input_backend")

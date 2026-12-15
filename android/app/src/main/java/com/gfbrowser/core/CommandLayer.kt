@@ -46,6 +46,7 @@ class CommandLayer(
     private val commandLog = ArrayDeque<String>()
     // A single WebView touch stream cannot safely interleave multiple gestures.
     private val gestureMutex = Mutex()
+    val workTracker = AgentWorkTracker()
 
     fun newRunId(prefix: String): String = prefix + "-" + idCounter.incrementAndGet().toString().padStart(4, '0')
 
@@ -57,10 +58,15 @@ class CommandLayer(
     suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
         val started = System.nanoTime()
         val path = rawPath.trimEnd('/').ifEmpty { "/" }
-        val endpoint = "$method $path"
+        val endpoint = MetricsTracker.endpointLabel("$method $path")
+        var tracking = false
         try {
             requireAuth(path, principal)
             checkMode()
+            if (principal != null) {
+                workTracker.begin()
+                tracking = true
+            }
             enforceSitePolicy(method, path, body, principal)
             val result = route(method, path, query, body, principal)
             finish(endpoint, started)
@@ -69,11 +75,13 @@ class CommandLayer(
             metrics.recordLatency(endpoint, elapsedMs(started))
             activity.publish(
                 kind = if (error.status >= 500) ActivityKinds.ERROR else ActivityKinds.SYSTEM,
-                label = "API $method $path → ${error.status} ${error.error}",
-                detail = error.detail,
+                label = "API $endpoint → ${error.status} ${error.error}",
+                detail = error.reason ?: "",
                 ok = false,
             )
             throw error
+        } finally {
+            if (tracking) workTracker.end()
         }
     }
 
@@ -193,7 +201,7 @@ class CommandLayer(
 
         // --- profile-scoped routes ---
         val prefix = config.endpointProfiles
-        if (!path.startsWith(prefix)) throw ApiError.notFound("Unknown route: $path", "unknown_route")
+        if (!path.startsWith(prefix)) throw ApiError.notFound("Unknown route.", "unknown_route")
         val rest = path.removePrefix(prefix).ifEmpty { "/" }
 
         return when {
@@ -232,7 +240,7 @@ class CommandLayer(
             rest == "/clear-intervention" && method == "POST" -> clearIntervention(principal)
             rest == "/activity/note" && method == "POST" -> activityNote(body, principal)
             rest == "/upload" && method == "POST" -> throw ApiError.badRequest("Upload requires a file chooser; use the in-app picker.")
-            else -> throw ApiError.notFound("Unknown route: $method $path", "unknown_route")
+            else -> throw ApiError.notFound("Unknown route.", "unknown_route")
         }
     }
 
@@ -320,20 +328,20 @@ class CommandLayer(
                 if (!UrlPolicy.isWebUrl(url) && url != "about:blank") throw ApiError.badRequest("Only http/https/about:blank tabs are allowed.")
                 val tab = engine.openTab(url, Json.str(body, "name"))
                 state.tabCount = engine.listTabs().size
-                activity.publish(ActivityKinds.NAVIGATION, "GF opened a new tab: ${url.take(80)}")
+                activity.publish(ActivityKinds.NAVIGATION, "GF opened a new tab", OriginPolicy.originOf(url) ?: "")
                 return mapOf("tab" to tab)
             }
             "close" -> {
                 val id = Json.str(body, "tab_id") ?: throw ApiError.badRequest("tab_id is required")
                 engine.closeTab(id)
                 state.tabCount = engine.listTabs().size
-                activity.publish(ActivityKinds.NAVIGATION, "GF closed tab $id")
+                activity.publish(ActivityKinds.NAVIGATION, "GF closed a tab")
                 return mapOf("closed" to id)
             }
             "focus", "switch" -> {
                 val id = Json.str(body, "tab_id") ?: throw ApiError.badRequest("tab_id is required")
                 val tab = engine.focusTab(id)
-                activity.publish(ActivityKinds.NAVIGATION, "GF switched to tab: ${tab["title"] ?: id}")
+                activity.publish(ActivityKinds.NAVIGATION, "GF switched tabs")
                 return mapOf("tab" to tab)
             }
             else -> throw ApiError.badRequest("action must be open|close|focus")
@@ -355,7 +363,7 @@ class CommandLayer(
         state.url = (result["url"] as? String) ?: candidate
         state.title = (result["title"] as? String) ?: ""
         refreshInterventionFromPage()
-        activity.publish(ActivityKinds.NAVIGATION, "GF opened ${shortUrl(state.url)}", state.title)
+        activity.publish(ActivityKinds.NAVIGATION, "GF opened a page", OriginPolicy.originOf(state.url) ?: "")
         return result
     }
 
@@ -377,7 +385,7 @@ class CommandLayer(
         val y = if (Json.exists(body, "y")) Json.double(body, "y", 0.0) else null
         if (selector == null && (x == null || y == null)) throw ApiError.badRequest("selector or x/y is required")
         engine.click(selector, x, y)
-        activity.publish(ActivityKinds.INPUT, "GF clicked ${selector ?: "at (${x?.toInt()},${y?.toInt()})"}")
+        activity.publish(ActivityKinds.INPUT, "GF clicked ${if (selector != null) "an element" else "a point"}")
         return Responses.ok()
     }
 
@@ -387,7 +395,7 @@ class CommandLayer(
         val text = Json.str(body, "text") ?: ""
         val delayMs = Json.long(body, "perKeyDelayMs", 0L)
         engine.typeText(selector, text, delayMs, Json.bool(body, "clear", true))
-        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars into $selector")
+        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars")
         return Responses.ok()
     }
 
@@ -399,7 +407,7 @@ class CommandLayer(
         val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
         val delay = Json.long(body, "perKeyDelayMs", -1L).let { if (it >= 0) it.toDouble() else humanizer.keyDelayMs() }
         engine.typeText(selector, text, delay.toLong(), Json.bool(body, "clear", true))
-        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars (humanized) into $selector")
+        activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars (humanized)")
         return Responses.ok(linkedMapOf("humanized" to true, "delay_ms" to delay.toLong()))
     }
 
@@ -430,7 +438,7 @@ class CommandLayer(
         } finally {
             if (pointerDown) withContext(NonCancellable) { runCatching { engine.touchCancel(targetX, targetY) } }
         }
-        activity.publish(ActivityKinds.INPUT, "GF clicked (humanized) ${selector ?: "at (${targetX.toInt()},${targetY.toInt()})"}")
+        activity.publish(ActivityKinds.INPUT, "GF clicked (humanized)")
         return Responses.ok(linkedMapOf("humanized" to true, "steps" to steps))
     }
 
@@ -496,7 +504,7 @@ class CommandLayer(
             }
         }
         if (plan.dwellMs > 0) sleeper(plan.dwellMs)
-        activity.publish(ActivityKinds.INPUT, "GF ${if (kind == "reel") "swiped" else "scrolled"} (humanized ${kind})")
+        activity.publish(ActivityKinds.INPUT, if (kind == "reel") "GF swiped (humanized reel)" else "GF scrolled (humanized wheel)")
         return linkedMapOf("humanized" to true, "kind" to kind, "steps" to plan.steps, "total_dy" to plan.totalDy, "dwell_ms" to plan.dwellMs)
     }
 
@@ -504,7 +512,7 @@ class CommandLayer(
         requireClean(principal, "keyboard")
         val key = Json.str(body, "key") ?: throw ApiError.badRequest("key is required")
         val backend = engine.pressKey(key)
-        activity.publish(ActivityKinds.INPUT, "GF pressed key $key")
+        activity.publish(ActivityKinds.INPUT, "GF pressed a key")
         return Responses.ok(mapOf("input_backend" to backend))
     }
 
@@ -516,7 +524,7 @@ class CommandLayer(
         } ?: listOfNotNull(Json.str(body, "value"))
         if (values.isEmpty()) throw ApiError.badRequest("values is required")
         val selected = engine.select(selector, values)
-        activity.publish(ActivityKinds.INPUT, "GF selected $selected in $selector")
+        activity.publish(ActivityKinds.INPUT, "GF selected ${selected.size} option(s)")
         return mapOf("selected" to selected)
     }
 
@@ -524,7 +532,7 @@ class CommandLayer(
         requireClean(principal, "check")
         val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
         engine.check(selector, Json.bool(body, "checked", true))
-        activity.publish(ActivityKinds.INPUT, "GF toggled $selector")
+        activity.publish(ActivityKinds.INPUT, "GF toggled a control")
         return Responses.ok()
     }
 
@@ -570,7 +578,7 @@ class CommandLayer(
         val expression = Json.str(body, "js") ?: Json.str(body, "expression") ?: throw ApiError.badRequest("js is required")
         val result = engine.evaluate(expression)
         val encoded = Json.obj("result" to result).toString()
-        if (encoded.length > config.evalMaxResultBytes) {
+        if (encoded.toByteArray(Charsets.UTF_8).size > config.evalMaxResultBytes) {
             throw ApiError.payloadTooLarge("evaluate result exceeded ${config.evalMaxResultBytes} bytes.")
         }
         return mapOf("result" to result)
@@ -649,6 +657,8 @@ class CommandLayer(
         authorizeAndBudget(principal, "file_push")
         val fileRef = Json.str(body, "fileRef") ?: throw ApiError.badRequest("fileRef is required")
         val chunk = Json.str(body, "chunk") ?: throw ApiError.badRequest("chunk is required")
+        val maxEncodedLength = ((config.fileChunkMaxBytes.toLong() + 2L) / 3L) * 4L
+        if (chunk.length.toLong() > maxEncodedLength) throw ApiError.payloadTooLarge("Chunk exceeds ${config.fileChunkMaxBytes} bytes.")
         val raw = runCatching { Base64.getDecoder().decode(chunk) }.getOrElse { throw ApiError.badRequest("chunk must be base64") }
         if (raw.size > config.fileChunkMaxBytes) throw ApiError.payloadTooLarge("Chunk exceeds ${config.fileChunkMaxBytes} bytes.")
         val offset = Json.long(body, "offset", 0L)
@@ -709,5 +719,4 @@ class CommandLayer(
         )
     }
 
-    private fun shortUrl(url: String): String = if (url.length <= 90) url else url.take(87) + "…"
 }

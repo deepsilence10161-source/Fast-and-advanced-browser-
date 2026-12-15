@@ -44,6 +44,8 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -475,41 +477,36 @@ class WebViewEngine(
 
     override suspend fun evaluate(expression: String): Any? {
         val tab = onMainResult { activeTab() }
-        val raw = withTimeout(config.evalTimeoutMs) {
-            evalRaw(tab.webView, expression)
-        }
-        return decodeJsResult(raw)
+        return decodeJsResult(evalRaw(tab.webView, expression))
     }
 
-    private suspend fun evalRaw(webView: WebView, expression: String): String? {
-        val deferred = CompletableDeferred<String?>()
-        onMain {
-            runCatching {
-                webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
-            }.onFailure { deferred.completeExceptionally(it) }
-        }
-        return try {
-            deferred.await()
-        } catch (error: TimeoutCancellationException) {
-            throw ApiError.upstream("evaluate timed out after ${config.evalTimeoutMs}ms")
-        }
-    }
+    private suspend fun evalRaw(webView: WebView, expression: String): String? = awaitWebViewScript(webView, expression, false)
 
     /** Check pause/GF mode on the WebView thread immediately before each input script. */
-    private suspend fun evalAgentInput(webView: WebView, expression: String): String? {
-        val deferred = CompletableDeferred<String?>()
-        onMain {
-            if (!deferred.isActive) return@onMain
-            when {
-                !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
-                state.paused -> deferred.completeExceptionally(ApiError.paused())
-                tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
-                else -> runCatching {
-                    webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
-                }.onFailure { deferred.completeExceptionally(it) }
+    private suspend fun evalAgentInput(webView: WebView, expression: String): String? = awaitWebViewScript(webView, expression, true)
+
+    private suspend fun awaitWebViewScript(webView: WebView, expression: String, agentInput: Boolean): String? {
+        try {
+            return withTimeout(config.evalTimeoutMs) {
+                val deferred = CompletableDeferred<String?>()
+                onMain {
+                    if (!deferred.isActive) return@onMain
+                    when {
+                        agentInput && !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
+                        agentInput && state.paused -> deferred.completeExceptionally(ApiError.paused())
+                        agentInput && tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
+                        else -> runCatching {
+                            webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
+                        }.onFailure { deferred.completeExceptionally(it) }
+                    }
+                }
+                try { deferred.await() } finally { if (!deferred.isCompleted) deferred.cancel() }
             }
+        } catch (error: TimeoutCancellationException) {
+            // Propagate a parent cancellation; only convert our own elapsed timeout.
+            currentCoroutineContext().ensureActive()
+            throw ApiError(503, "unavailable", "WebView script timed out and may have run; do not retry automatically.", "result_unknown")
         }
-        return try { deferred.await() } finally { if (!deferred.isCompleted) deferred.cancel() }
     }
 
     private fun decodeJsResult(raw: String?): Any? {

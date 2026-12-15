@@ -81,7 +81,7 @@ class HttpApi(
                 } catch (error: ApiError) {
                     HttpResponse(error.status, error.toJsonObject(), "application/json", error.retryAfterSeconds)
                 } catch (error: Exception) {
-                    val apiError = ApiError.upstream("Unhandled error: ${error.javaClass.simpleName}: ${error.message?.take(200)}")
+                    val apiError = ApiError.upstream("Unhandled error: ${error.javaClass.simpleName}")
                     HttpResponse(apiError.status, apiError.toJsonObject(), "application/json")
                 }
                 val bodyBytes = writeResponse(socket.getOutputStream(), request.method == "HEAD", response)

@@ -2,6 +2,8 @@
 
 > **Correction for readers of this historical v1.0 report:** the older text below overstated several unverified features. The current source does not implement an Android file chooser or active WebView-profile restore, and the current experimental, explicitly opted-in CDP keyboard mode can temporarily enable process-wide WebView debugging (see `CDP_INPUT_SECURITY.md`). The APK contains no bundled native libraries, so an “arm64-only” claim cannot be inferred from `abiFilters` alone. Login persistence, session recovery and device performance remain unverified. See `README.md` and `GF_BROWSER_UI_ACCEPTANCE.md` for the current UI build and evidence.
 
+> These are historical results and examples, not instructions to control a real phone. Use ADB only on disposable CI emulators; for a real phone follow `GF_PHONE_RELAY_VERIFICATION_HI.md` without uninstalling or clearing data.
+
 Rule: **no claim without evidence.** Sections are marked **[SANDBOX-VERIFIED]** or **[DEVICE-PENDING]**.
 The sandbox has no Android device/emulator with ColorOS or Instagram login — anything needing the physical OPPO A6x 5G is listed as pending with the exact command to run.
 
@@ -49,16 +51,16 @@ Nothing below has been run on hardware yet. Each item lists the exact steps so y
 
 | # | Test | Status | How to run |
 |---|---|---|---|
-| 1 | Normal browsing: IG/YT/Gmail web + 4 tabs + 15-min scroll — no crash/ANR | ⏳ DEVICE-PENDING | install APK → open 4 tabs → scroll 15 min → `adb logcat -s AndroidRuntime` empty; `adb shell dumpsys activity processes \| grep gfbrowser` |
+| 1 | Normal browsing: IG/YT/Gmail web + 4 tabs + 15-min scroll — no crash/ANR | ⏳ DEVICE-PENDING | On the phone, open 4 harmless tabs and browse 15 min; record visible crashes/ANRs. Deeper diagnostics remain pending without authorized instrumentation. |
 | 2 | IG login persists across app restart | ⏳ DEVICE-PENDING | log into m.instagram.com → force-stop → reopen → still logged in |
-| 3 | GF Mode OFF → port closed + WS disconnected | ⏳ DEVICE-PENDING | GF Mode OFF → `adb shell "cat /proc/net/tcp \| grep 2253"` empty (8787 = 0x2253); then ON → line present |
+| 3 | GF Mode OFF → port closed + WS disconnected | ⏳ DEVICE-PENDING | Use the separate relay and the user-run phone checklist; a phone-side listener scan remains pending unless a safe user-operated method is available. |
 | 4 | Agent chain over relay: health → human/scroll → screenshot → media → media/download | ⏳ DEVICE-PENDING | point Settings → Relay at your WSS relay, send the 5 ops |
 | 5 | 40-char humanized typing lands exactly (verified via `/snapshot`) | ⏳ DEVICE-PENDING | `POST /human/type {"selector":"input","text":"<40 chars>"}` → `GET /snapshot` text matches |
 | 6 | Checkpoint fixture → 429s, clear-intervention false until clean | ✅ logic verified (unit) · ⏳ UI-device re-run pending | load a captcha-like fixture page |
 | 7 | Burst 300 → 429 + Retry-After | ✅ logic verified (unit) · ⏳ over HTTP pending | `for i in $(seq 300); do curl -s -o /dev/null -w "%{http_code}\n" -X POST .../click; done` |
 | 8 | Kartoot Panel shows each test-4 command with correct label; PAUSE halts mid-burst | ⏳ DEVICE-PENDING | watch GF Activity tab during burst → tap PAUSE GF → 423 responses |
-| 9 | Battery: screen off, GF idle, 30-min soak → service + WS heartbeat, RAM stable | ⏳ DEVICE-PENDING | `adb shell dumpsys meminfo com.gfbrowser` at 0/15/30 min; relay heartbeat timestamps |
-| 10 | Backup → wipe app → restore → IG still logged in | ⏳ DEVICE-PENDING | Do not clear app data or uninstall. Active WebView-profile restore is not implemented; test only disposable fixture data until a real restore exists. |
+| 9 | Battery: screen off, GF idle, 30-min soak → service + WS heartbeat, RAM stable | ⏳ DEVICE-PENDING | Use user-operated Android battery/memory screens where available and isolated-relay heartbeat timestamps; do not infer a pass from the emulator. |
+| 10 | Backup/restore IG login (do not wipe app data) | ⏳ DEVICE-PENDING | Do not clear app data or uninstall. Active WebView-profile restore is not implemented; test only disposable fixture data until a real restore exists. |
 
 > Honest status: **Part A is real, automated, reproducible evidence** (17/17 pass on CI, commit 500fcb1). **Part B requires the physical device** — it is not faked, not simulated, and not claimed.
 

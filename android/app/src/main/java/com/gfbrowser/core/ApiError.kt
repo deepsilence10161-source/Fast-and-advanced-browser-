@@ -27,7 +27,7 @@ class ApiError(
         fun payloadTooLarge(detail: String) = ApiError(413, "payload_too_large", detail)
         fun tooManyRequests(detail: String, reason: String, retryAfter: Int) =
             ApiError(429, "rate_limited", detail, reason, retryAfter)
-        fun intervention(detail: String = "Manual intervention required. Solve the challenge in the browser, then POST /v1/profiles/default/tabs/main/clear-intervention.") =
+        fun intervention(detail: String = "Manual intervention required. Solve the challenge in the browser, then POST /v1/profiles/default/clear-intervention.") =
             ApiError(429, "rate_limited", detail, "manual_intervention", 5)
         fun paused() = ApiError(423, "paused", "GF is paused by the user. Resume from the GF Activity panel.", "paused_by_user")
         fun upstream(detail: String) = ApiError(502, "upstream_error", detail)

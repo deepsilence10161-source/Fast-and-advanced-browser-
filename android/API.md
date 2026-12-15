@@ -11,8 +11,7 @@ Two transports, one command layer (`com.gfbrowser.core.CommandLayer`):
 | **Primary** — outbound WebSocket relay | device → Supabase Edge Function relay | `wss://<relay>/device` |
 | **Secondary** — local REST | loopback only | `http://127.0.0.1:8787` |
 
-Both channels are **dead unless GF Mode is ON** (in-app switch). When OFF the TCP listener is
-`close()`d and no WebSocket is open — that is the privacy pass (`GF Mode OFF → port closed`).
+GF Mode OFF closes the loopback listener and requests relay disconnection; a previously started operation may already have had an effect. When auto relay bootstrap is configured, a startup HTTPS configuration lookup may occur even while GF is OFF; it does not open a WebSocket. Physical-phone behavior remains to be tested.
 
 ---
 
@@ -84,7 +83,8 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 
 - Media downloads stream to private files with a **1–52,428,800 byte** `maxBytes` limit; the app attempts to delete oversized and partial files when the transfer fails. Blob/DRM media is unsupported. Up to five redirects are followed manually; cookies are reselected only on the original scheme/host/port, never forwarded to another origin, and HTTPS-to-HTTP redirects are blocked. Some sites/CDNs require cross-origin cookies or Referer and may consequently fail. Previously saved files are not deleted; old download references were not guaranteed pullable.
 - GF OFF or PAUSE requests best-effort cancellation of agent media calls and interrupts multi-step typing/gestures. An already dispatched input, in-flight network request, WebView script, or frame cannot be retracted. This is not an instantaneous, all-operations cancellation guarantee; never automatically retry an ambiguous operation.
-- Egress metrics count UTF-8 **HTTP response-body bytes after flush** and WebSocket payload bytes accepted into OkHttp's send queue. They exclude headers, framing, TLS/network overhead, failed/partial writes and proof of delivery; the current metrics response itself appears only in a later snapshot. Counts reset with the process. Latencies are in-process dispatch timings, not end-to-end phone or relay timings.
+- Egress metrics count UTF-8 **HTTP response-body bytes after flush** and WebSocket payload bytes accepted into OkHttp's send queue. They exclude headers, framing, TLS/network overhead, failed/partial writes and proof of delivery; the current metrics response itself appears only in a later snapshot. Unknown paths collapse into `OTHER` rather than being retained as metric keys. Counts reset with the process. Latencies are in-process dispatch timings, not end-to-end phone or relay timings.
+- With GF Mode ON, authenticated commands notify the foreground service of active work; a partial wake lock is requested only while at least one tracked command runs, with a ten-minute safety timeout. This is not proof of background survival or a battery result. A startup bootstrap fetch can occur with GF OFF as described below.
 
 ### Example — humanized click + screenshot
 
@@ -136,7 +136,7 @@ The reply is not the old documentation's `{ok:...}` envelope. It is:
 
 `op` supports existing shorthands including `health`, `tabs`, `snapshot`, `media`, `screenshot`, `goto`, `click`, `type`, `scroll`, `human_click`, `human_type`, `human_scroll`, `evaluate` and `screencast`. The additive names `keyboard`, `media_download`, `clear_intervention` and `activity_note` are mapped explicitly. A complete `METHOD /v1/profiles/default/path` is also accepted. The timestamp must be within ±5 minutes; a bad signature or timestamp receives 401. A signed `pong` is accepted; signed `heartbeat` is emitted every 30 seconds.
 
-**Queue safety:** commands on one connection are bounded and serialized. The nominal queue/execution budget is 30 s (evaluate at most 10 s). Stop preempts queued work. `queue_full_not_started`, `queue_cancelled_not_started`, `queue_expired_not_started`, `queue_stopping_not_started` and `replay_guard_full_not_started` assert that the command did **not** start. `result_unknown` and `duplicate_command` mean it may have run; duplicate IDs are remembered only for a bounded time within a single client instance; never retry automatically. Do not retry 429, 423 or 403. A disconnected or partially executed command can still have changed a page; no exactly-once guarantee is made.
+**Queue safety:** commands on one connection are bounded and serialized. The nominal queue/execution budget is 30 s (evaluate at most 10 s). Stop preempts queued work. `queue_full_not_started`, `queue_cancelled_not_started`, `queue_expired_not_started`, `queue_stopping_not_started` and `replay_guard_full_not_started` assert that the command did **not** start. `result_unknown` and `duplicate_command` mean it may have run; a WebView script timeout also reports `result_unknown`; duplicate IDs are remembered only for a bounded time within a single client instance; never retry automatically. Do not retry 429, 423 or 403. A disconnected or partially executed command can still have changed a page; no exactly-once guarantee is made.
 
 ---
 
@@ -144,7 +144,7 @@ The reply is not the old documentation's `{ok:...}` envelope. It is:
 
 | Panel element | Source |
 |---|---|
-| Activity feed row | `ActivityLog.publish(kind, label, detail)` — implemented actions generate timestamped rows; this is not a guarantee that every route produces one |
+| Activity feed row | Implemented actions generate timestamped rows; this is not a guarantee that every route produces one. New routine entries omit URL paths/queries, selectors, typed text and key values; navigation origin can still be sensitive. Old saved rows are not automatically erased. `/activity/note` intentionally stores agent-supplied text and can be shown in notifications, so never send secrets in notes. |
 | `GF paused by you` | `POST` any route → `423 paused_by_user`; feed row on PAUSE |
 | Daily recap | `ActivityLog.todayRecap()` — actions, navigation, screenshots, media, sites visited |
 | Live view strip | up to 3 thumbnails; attempted on the activity panel every 2 seconds; visible-window PixelCopy may be unavailable while the browser view is hidden |

@@ -160,6 +160,23 @@ def scroll_settings_to(name: str) -> ET.Element:
     raise AssertionError("Settings item was not found: " + name)
 
 
+def agent_wake_lock_held() -> bool:
+    # Disposable CI emulator only. Never run this on the user's phone.
+    dump = adb("shell", "dumpsys", "power", timeout=20)
+    if "mWakeLocks:" not in dump and "Wake Locks:" not in dump:
+        raise AssertionError("Wake-lock state is unavailable; battery check is inconclusive")
+    return "gf:agent-session" in dump
+
+
+def wait_agent_wake_lock(expected: bool, seconds: int = 6) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if agent_wake_lock_held() is expected:
+            return
+        time.sleep(0.25)
+    raise AssertionError("Agent wake lock did not reach expected active/idle state")
+
+
 def assert_no_devtools_socket(socket_table: str, pid: str) -> None:
     lines = socket_table.splitlines()
     if not lines or "Num" not in lines[0] or "Path" not in lines[0]:
@@ -565,6 +582,22 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         if status != 200:
             raise AssertionError("Could not reset the scroll fixture")
         passed("स्थानीय लंबे पृष्ठ पर humanized touch swipe से वास्तविक WebView scroll हुआ")
+        wait_agent_wake_lock(False)
+        active_result: list[tuple[int, dict]] = []
+        def active_typing() -> None:
+            active_result.append(post_profile(token, "human/type", {"selector": "#plain", "text": "inert-fixture-work-1234567890", "clear": True, "perKeyDelayMs": 180}))
+        worker = threading.Thread(target=active_typing, daemon=True)
+        worker.start()
+        try:
+            wait_agent_wake_lock(True)
+            if not worker.is_alive():
+                raise AssertionError("Wake lock was not observed while the command was in flight")
+        finally:
+            worker.join(timeout=20)
+        if worker.is_alive() or not active_result or active_result[0][0] != 200:
+            raise AssertionError("Active-work wake-lock fixture did not complete")
+        wait_agent_wake_lock(False)
+        passed("केवल emulator पर agent कमांड चलते समय wake lock मिला; idle पर छोड़ा गया, battery soak नहीं")
         status, result = post_profile(token, "type", {"selector": "#plain", "text": "sampletext", "clear": True})
         if status != 200:
             raise AssertionError(f"Ordinary input was rejected: HTTP {status}")

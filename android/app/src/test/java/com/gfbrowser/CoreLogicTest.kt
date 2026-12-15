@@ -17,6 +17,7 @@ import com.gfbrowser.core.UrlPolicy
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.AgentState
 import com.gfbrowser.core.AgentSitePolicy
+import com.gfbrowser.core.ActivitySink
 import com.gfbrowser.core.Json
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -339,6 +340,26 @@ class CoreLogicTest {
     }
 
     @Test
+    fun activityDoesNotRecordUrlPathSelectorOrTypedValues() = runBlocking {
+        val rows = mutableListOf<String>()
+        val sink = object : ActivitySink {
+            override fun publish(kind: String, label: String, detail: String, ok: Boolean) { rows += "$label $detail" }
+        }
+        val engine = FakeEngine()
+        val layer = CommandLayer(GfConfig(), engine, AgentState(gfMode = true), activity = sink, sleeper = {})
+        val marker = "private-fixture-marker"
+        layer.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), JSONObject().put("url", "https://example.org/$marker?token=$marker"), master)
+        layer.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "[data-private='$marker']"), master)
+        layer.dispatch("POST", "/v1/profiles/default/type", emptyMap(), JSONObject().put("selector", "#$marker").put("text", marker), master)
+        layer.dispatch("POST", "/v1/profiles/default/keyboard", emptyMap(), JSONObject().put("key", marker), master)
+        layer.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(), JSONObject().put("kind", marker), master)
+        runCatching { layer.dispatch("GET", "/unknown/$marker", emptyMap(), null, master) }
+        assertTrue(rows.any { it.contains("https://example.org") })
+        assertFalse(rows.toString().contains(marker))
+        assertFalse(layer.recentCommands().toString().contains(marker))
+    }
+
+    @Test
     fun gfOffCancelsAnInProgressHumanGesture() = runBlocking {
         val engine = FakeEngine()
         val state = AgentState(gfMode = true)
@@ -375,6 +396,11 @@ class CoreLogicTest {
         }.exceptionOrNull() as ApiError
         assertEquals(413, tooBig.status)
         assertEquals("payload_too_large", tooBig.error)
+        engine.evalResult = "🌟".repeat(100_000) // <256k UTF-16 units, >256k UTF-8 bytes
+        val unicodeTooBig = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/evaluate", emptyMap(), JSONObject().put("js", "bigUnicode()"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(413, unicodeTooBig.status)
         val pushed = l.dispatch("POST", "/v1/profiles/default/file/push", emptyMap(), JSONObject().put("fileRef", "a.bin").put("chunk", "AAAA").put("offset", 0), master)
         assertNotNull(pushed["written"])
         val pulled = l.dispatch("POST", "/v1/profiles/default/file/pull", emptyMap(), JSONObject().put("fileRef", "a.bin"), master)

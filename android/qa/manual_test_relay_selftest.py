@@ -74,6 +74,9 @@ async def fake_phone(base: str, port: int, key: str) -> None:
                 media, kind = await asyncio.to_thread(read_http, base + "/sample-audio.wav")
                 assert media == AUDIO and kind == "audio/wav"
                 payload["result"] = {"file_ref": "synthetic-test", "content_type": kind, "bytes": len(media)}
+            elif op == "POST /v1/profiles/default/file/pull":
+                assert args.get("fileRef") == "synthetic-test" and args.get("offset") == 0
+                payload["result"] = {"bytes": len(AUDIO), "eof": True, "chunk_b64": base64.b64encode(AUDIO).decode("ascii")}
             elif op == "keyboard":
                 payload["result"] = {"ok": True, "input_backend": "android-keyevent"}
             elif op == "evaluate":
@@ -89,7 +92,7 @@ async def fake_phone(base: str, port: int, key: str) -> None:
             elif op == "clear_intervention":
                 payload["result"] = {"cleared": not challenge}
             await peer.send(json.dumps(payload))
-    assert operations == ["health", "screenshot", "human_scroll", "media", "media_download", "activity_note",
+    assert operations == ["health", "screenshot", "human_scroll", "media", "media_download", "POST /v1/profiles/default/file/pull", "activity_note",
                           "human_type", "keyboard", "evaluate", "type", "human_type", "goto", "type",
                           "clear_intervention", "goto", "clear_intervention"]
 
@@ -126,7 +129,7 @@ def main() -> None:
             asyncio.run(fake_phone(base, port, key))
             result = json.loads((root / "results.json").read_text())
             assert result["complete"] is True
-            assert len(result["steps"]) == 17 and all(item["result"] == "PASS" for item in result["steps"])
+            assert len(result["steps"]) == 18 and all(item["result"] == "PASS" for item in result["steps"])
             assert (root / "results.json").stat().st_mode & 0o077 == 0
             assert key not in json.dumps(result) and relay_url not in json.dumps(result)
         finally:

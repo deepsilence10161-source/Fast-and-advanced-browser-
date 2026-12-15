@@ -31,6 +31,20 @@ class TransportMetricsTest {
         assertEquals(8_000L, metrics.actionCount)
     }
 
+    @Test fun arbitraryPathsCannotGrowMetricsOrExposeTheirContents() {
+        val metrics = MetricsTracker()
+        repeat(1_000) {
+            val path = "GET /unknown/private-fixture-$it"
+            metrics.recordLatency(path, 1.0)
+            metrics.recordEgress(path, 3)
+        }
+        val snapshot = metrics.snapshot()
+        assertEquals(3_000L, snapshot["total_egress_bytes"])
+        assertEquals(setOf("OTHER"), (snapshot["calls"] as Map<*, *>).keys)
+        assertEquals(setOf("OTHER"), (snapshot["latency"] as Map<*, *>).keys)
+        assertFalse(snapshot.toString().contains("private-fixture"))
+    }
+
     @Test fun successfulHttpResponseCountsItsUtf8BodyExactlyOnce() {
         val layer = CommandLayer(GfConfig(), CoreLogicTest.FakeEngine(), AgentState(gfMode = true))
         val http = HttpApi(layer) { "unused" }
