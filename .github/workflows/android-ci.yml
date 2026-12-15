@@ -40,10 +40,7 @@ jobs:
           SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
           "$SDKM" "build-tools;36.0.0" "platform-tools" > /dev/null
-          if [ ! -f "$SDK/platforms/android-37/android.jar" ]; then
-            "$SDKM" "platforms;android-37" > /dev/null
-          fi
-          test -f "$SDK/platforms/android-37/android.jar"
+          # AGP resolves API 37 on the runner; Gradle must fail if resolution fails.
 
       - name: Stage legacy debug signer outside the checkout
         id: stage_debug
