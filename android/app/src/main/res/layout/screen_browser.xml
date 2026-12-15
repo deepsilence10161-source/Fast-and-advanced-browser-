@@ -196,13 +196,8 @@
                     <FrameLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:background="@drawable/gf_hero"
                         android:minHeight="172dp">
-                        <ImageView
-                            android:layout_width="match_parent"
-                            android:layout_height="match_parent"
-                            android:importantForAccessibility="no"
-                            android:scaleType="centerCrop"
-                            android:src="@drawable/gf_hero" />
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

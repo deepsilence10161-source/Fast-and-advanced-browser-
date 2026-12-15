@@ -561,7 +561,7 @@ class MainActivity : AppCompatActivity() {
                 clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
             }
             clipboard.setPrimaryClip(clip)
-            tokenOutput.text = "मुख्य टोकन कॉपी हुआ। इसे किसी अनजान व्यक्ति से साझा न करें।\n${mask(app.masterToken())}"
+            tokenOutput.text = "मुख्य टोकन कॉपी हुआ। इसे किसी अनजान व्यक्ति से साझा न करें।"
             toast("मुख्य टोकन कॉपी हुआ।")
         }
         findViewById<Button>(R.id.btnIssueToken).setOnClickListener {
@@ -573,7 +573,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnViewTokens).setOnClickListener {
             val rows = app.layer.access.list()
             tokenOutput.text = if (rows.isEmpty()) "अभी कोई टोकन नहीं बना है।"
-            else rows.joinToString("\n") { "• ${it["label"]} · ${it["scope"]} · ${it["prefix"]} · समाप्त=${it["expired"]}" }
+            else rows.joinToString("\n") { "• ${it["label"]} · ${it["scope"]} · समाप्त=${it["expired"]}" }
         }
         findViewById<Button>(R.id.btnSaveRelay).setOnClickListener {
             val url = relayUrlInput.text.toString().trim()
@@ -639,7 +639,7 @@ class MainActivity : AppCompatActivity() {
             "connected" -> "जुड़ा हुआ"
             else -> "जुड़ने का प्रयास"
         }
-        connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay\nमुख्य टोकन: ${mask(app.masterToken())}"
+        connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay\nमुख्य टोकन: डिवाइस पर उपलब्ध"
         relayUrlInput.setText(app.prefs.getString(GfApp.KEY_RELAY_URL, "") ?: "")
         relayKeyInput.setText(app.prefs.getString(GfApp.KEY_RELAY_HMAC, "") ?: "")
         val backups = backupDir().listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
@@ -695,7 +695,6 @@ class MainActivity : AppCompatActivity() {
     private fun backupDir(): File = File(getExternalFilesDir(null) ?: filesDir, "GF_SHARE/backups").apply { mkdirs() }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-    private fun mask(token: String): String = if (token.length <= 8) "—" else token.take(4) + "…" + token.takeLast(4)
     private fun batteryPercent(): Int = runCatching {
         (getSystemService(Context.BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
     }.getOrDefault(-1)

@@ -1,5 +1,7 @@
 # GF Browser — Acceptance Report (v1.0-mvp)
 
+> **Correction for readers of this historical v1.0 report:** the older text below overstated several unverified features. The current source does not implement an Android file chooser or active WebView-profile restore, and it does not enable WebView debugging via `setWebContentsDebuggingEnabled`. The APK contains no bundled native libraries, so an “arm64-only” claim cannot be inferred from `abiFilters` alone. Login persistence, session recovery and device performance remain unverified. See `README.md` and `GF_BROWSER_UI_ACCEPTANCE.md` for the current UI build and evidence.
+
 Rule: **no claim without evidence.** Sections are marked **[SANDBOX-VERIFIED]** or **[DEVICE-PENDING]**.
 The sandbox has no Android device/emulator with ColorOS or Instagram login — anything needing the physical OPPO A6x 5G is listed as pending with the exact command to run.
 

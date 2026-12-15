@@ -1,107 +1,52 @@
-# GF Browser (Android) — v1.0-mvp
+# GF Browser — Android 1.1-ui
 
-Two-in-one browser for Android 15 (arm64): a **normal daily-driver browser** + a hidden **GF Layer** that lets an AI agent drive it.
+GF Browser का यह **डिबग निर्माण** Android WebView पर आधारित है। 1.1-ui में फ़ोन के लिए नया हिन्दी इंटरफ़ेस, मुखपृष्ठ, बड़े नियंत्रण, टैब सूची, गतिविधि और सेटिंग्स का नया रूप शामिल है। यह बदलाव पहले से घोषित सभी सुविधाओं या उत्पादन-स्तर की विश्वसनीयता का प्रमाण नहीं है।
 
-- **GF Mode OFF (default):** no TCP listener, no relay, no notification — zero agent surface. Normal browsing only.
-- **GF Mode ON:** loopback REST `http://127.0.0.1:8787` + optional outbound WSS relay + foreground notification + the **Kartoot Panel** (GF Activity tab) where you watch every action and can hit **PAUSE GF** instantly.
+## स्थापना और अद्यतन
 
-No analytics, no telemetry, no ads, no stealth/fingerprint spoofing, no CAPTCHA bypass. Humanization is *pacing only*.
+- पैकेज: `com.gfbrowser` · न्यूनतम Android 8 (`minSdk 26`) · लक्ष्य Android 15 (`targetSdk 35`)।
+- `gf-browser-1.1-ui-debug.apk` डाउनलोड करके खोलें। Android द्वारा पूछे जाने पर उस स्रोत से ऐप स्थापना की अनुमति दें।
+- पिछले GF Browser निर्माण के ऊपर अद्यतन के लिए **पुराना ऐप हटाएँ नहीं**। दोनों APK का पैकेज और हस्ताक्षर मेल खाना आवश्यक है; डिबग निर्माण उसी परियोजना की स्थिर डिबग कुंजी से हस्ताक्षरित है। ऐप हटाने या डेटा साफ़ करने पर स्थानीय डेटा मिट सकता है।
+- यह कुंजी सार्वजनिक डिबग कुंजी है; इसे Play Store या वास्तविक रिलीज़ हस्ताक्षर के लिए इस्तेमाल न करें।
 
----
+## उपयोग
 
-## 1. Install (OPPO A6x 5G / ColorOS 15)
+- ऊपर पते में वेब पता या खोज लिखें। उसी पट्टी से पृष्ठ दोबारा खोलें या लोड होना रोकें; पास वाला बटन खुले टैब दिखाता है।
+- नीचे **पीछे**, **आगे**, **ब्राउज़र**, **गतिविधि** और **सेटिंग्स** हैं। ब्राउज़र में कोई पृष्ठ खुला हो तो ब्राउज़र बटन दबाने पर मुखपृष्ठ आता है; दूसरी स्क्रीन से उसे दबाने पर ब्राउज़र में वापसी होती है।
+- मुखपृष्ठ के Instagram, YouTube, Google और Gmail बटन संबंधित साइट **दबाने पर** खोलते हैं। इन साइटों की अपनी सेवाएँ और गोपनीयता नीतियाँ लागू होती हैं।
+- टैब सूची से नया टैब, दूसरे टैब पर जाना और टैब बंद करना संभव है। खुले टैब प्रक्रिया बंद होने के बाद अपने-आप बहाल होना अभी लागू नहीं है। WebView के कुकी/साइट डेटा के आधार पर लॉगिन बना रह सकता है, लेकिन Instagram लॉगिन की निरंतरता भौतिक फ़ोन पर जाँची नहीं गई है।
+- कीबोर्ड खुलने पर नीचे की पट्टी हट जाती है। ऐप अपनी सामग्री को प्रणाली-पट्टियों और कैमरा कटआउट से दूर रखने के लिए इनसेट का उपयोग करता है।
 
-1. Download `gf-browser-1.0-mvp-debug.apk` (Artifacts from the latest CI run `android-build-and-test`, or `deliverables/gf-browser/`).
-2. Allow "Install unknown apps" → open APK → Install. (~7 MB, arm64 only, minSdk 26.)
-3. Open **GF Browser** → first launch shows the **Setup checklist** (4 steps) → do them once:
+## GF मोड और गतिविधि
 
-| Step | What | Why (ColorOS 15) |
-|---|---|---|
-| 1 | Battery → **Unrestricted** | ColorOS kills backgrounded apps fast |
-| 2 | **Autostart ON** | service must be allowed to restart itself |
-| 3 | **Don't optimize** (app info → battery) | prevents doze kill |
-| 4 | **Lock in recents** (swipe up → lock icon) | prevents task-swipe kill |
+सेटिंग्स में **GF मोड** चालू या बंद करें। बंद रहने पर ऐप का लोकल एजेंट HTTP लिस्नर और रिले बंद किए जाते हैं। चालू रहने पर लिस्नर `127.0.0.1:8787` पर उपलब्ध होता है और यदि वैध `wss://` रिले तथा कुंजी दी गई हों तो ऐप रिले से जुड़ने की कोशिश करता है। पहली बार सूचना की अनुमति माँगी जा सकती है।
 
-The checklist buttons deep-link to the closest system/ColorOS pages and fall back to App Info if an OEM page doesn't exist on your build.
+गतिविधि स्क्रीन पर वर्तमान स्थिति, आज का सार, ताज़ा झलक, सूची, **GF रोकें/फिर चलाएँ** और **GF बंद करें** हैं। झलक का अनुरोध गतिविधि स्क्रीन खुली और GF सक्रिय होने पर लगभग हर दो सेकंड किया जाता है; यह वीडियो स्ट्रीम नहीं है।
 
-## 2. Daily use
+टोकन और रिले कुंजी गोपनीय रखें। मुख्य टोकन केवल अपने विश्वसनीय नियंत्रण साधन में दें। ऐप जारी किए गए सीमित टोकन का फ़िंगरप्रिंट रखता है। उपलब्ध मार्ग और त्रुटियाँ [`API.md`](API.md) में हैं; वहाँ वर्णित प्रत्येक सुविधा का वास्तविक डिवाइस पर परीक्षण अभी पूरा नहीं हुआ है।
 
-- Bottom bar: **back · forward · address bar · refresh · tabs**; smart input (`example.com` → `https://example.com`, non-URL text → Google search).
-- Tabs strip (up to 8), session tabs restored on relaunch.
-- Bottom nav: **Browse / GF Activity / Settings**.
-- Cookies/localStorage/IndexedDB are persistent (app-private WebView profile) — Instagram login survives app restart.
+## एन्क्रिप्टेड संग्रह: प्रयोगात्मक
 
-## 3. GF Mode (agent control)
+सेटिंग्स की संग्रह सुविधा को **पुनर्प्राप्ति योग्य ब्राउज़र बैकअप न समझें**। संग्रह निर्माण और जाँच के लिए कोड है, पर वर्तमान जाँच संग्रह को एक अलग ऐप-निजी फ़ोल्डर में खोलती है; यह सक्रिय WebView प्रोफ़ाइल, कुकी या लॉगिन वापस नहीं लगाती। संग्रह कुंजी ऐप के निजी डेटा में है और ऐप हटाने या डेटा मिटाने पर खो सकती है। महत्वपूर्ण डेटा के लिए इस सुविधा पर निर्भर न रहें।
 
-Settings → **GF Mode** switch ON. Then from a terminal on the device or via the relay:
-
-```bash
-# health (no auth)
-curl http://127.0.0.1:8787/health
-
-# authenticated
-TOKEN=$(... Settings → Copy master token ...)
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/profiles/default/tabs
-
-# humanized click, then screenshot
-curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"selector":"button[type=submit]","seed":42}' \
-  http://127.0.0.1:8787/v1/profiles/default/human/click
-```
-
-- **Scoped tokens** (Settings → Issue scoped token) — `abp_…`, shown once, stored only as SHA-256 fingerprint.
-- **Relay** (Settings → Relay): paste `wss://…` URL + HMAC shared secret → device dials out with backoff and 30 s heartbeat. Envelope: `HMAC(key,"id|ts|op|argsJson")` → see `API.md`.
-- **PAUSE GF** (GF Activity tab): every agent route instantly returns `423 paused_by_user`; page keeps your manual browsing unaffected.
-- **GF OFF**: closes listener + WS, stops foreground service — privacy pass.
-
-Full contract with example JSON: [`API.md`](API.md).
-
-## 4. Kartoot Panel (GF Activity tab)
-
-- **Activity feed** — one row per agent command, timestamped, filter All/Navigation/Media/Errors.
-- **Live view strip** — last 3 screenshots as thumbnails (tap → fullscreen), refreshed at 1 fps while GF Mode ON.
-- **Current state card** — title/URL, GF Mode, relay/API status, battery, RAM, tab count.
-- **Panic controls** — **PAUSE GF**, **GF OFF**, **Clear log**.
-- **Today's recap** — actions, sites, screenshots, media.
-
-## 5. Backup (`.abb`)
-
-Settings → **Export encrypted backup** → `GF_SHARE/backups/gf-backup-<ts>.abb` (AES-256-GCM + SHA-256 manifest, byte-compatible with the Python `agent_browser/backup.py` format). **Restore latest backup** verifies every hash, then swaps the profile dir atomically.
-
-## 6. Build from source
+## निर्माण और जाँच
 
 ```bash
 cd android
-# needs JDK 17+, Android SDK platform 35 + build-tools 35.0.0
+# JDK 17, Android SDK platform 35 और build-tools 35.0.0 आवश्यक हैं।
 echo "sdk.dir=/path/to/android-sdk" > local.properties
-gradle wrapper --gradle-version 8.9   # once
+gradle wrapper --gradle-version 8.9
 ./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-- CI: `.github/workflows/android-ci.yml` — runs 17 JVM unit tests (pure-Kotlin command layer, no Android deps) + builds the APK (`releaseLike` signing config from the in-repo keystore `app/keystore/gf-debug.jks` so logins survive rebuilds).
-- Unit tests cover: rate limiter, HMAC envelope, scoped tokens, URL policy, intervention detection, seeded Bezier/humanizer determinism, `.abb` round-trip + tamper rejection, metrics percentiles, and the full CommandLayer contract (health/auth/mode gate/pause, read-only scope, checkpoint guard, budget 429, humanized input, audio-first media, evaluate cap, file chunking).
+`.github/workflows/android-ci.yml` JVM परीक्षण, डिबग APK और Android 15 एमुलेटर पर UI परीक्षण चलाता है। एमुलेटर परीक्षण में स्थानीय परीक्षण पृष्ठ, टैब, GF नियंत्रण, छोटे पर्दे और बड़े अक्षरों की जाँच शामिल है। परिणाम और वास्तविक सीमाएँ [`GF_BROWSER_UI_ACCEPTANCE.md`](GF_BROWSER_UI_ACCEPTANCE.md) में दर्ज करें। एमुलेटर OPPO A6x 5G या ColorOS का विकल्प नहीं है।
 
-## 7. Architecture
+## ज्ञात सीमाएँ
 
-```
-ui/        MainActivity (browser + Kartoot + settings), SetupActivity (ColorOS checklist)
-service/   GfModeService (foreground dataSync notification, refcounted 10-min wakelock), PauseReceiver
-web/       WebViewEngine implements EngineBridge — tabs, JS bridge, touch injection, screenshots, media, downloads
-net/       HttpApi (loopback HTTP/1.1, loopback-only + Host check + Bearer auth), RelayClient (OkHttp WSS)
-core/      Pure Kotlin: CommandLayer (single dispatcher), RateLimiter, AccessStore, Intervention,
-           Humanize (Bezier + seeded RNG), Hmac, Backup (AES-256-GCM .abb), Metrics, ActivityLog, StateStore
-```
+- वास्तविक OPPO A6x 5G / ColorOS 15 पर स्थापना, स्पर्श, कटआउट, बैटरी और लंबे उपयोग की जाँच अभी आवश्यक है। प्रदर्शन या 24 घंटे सेवा चलने की गारंटी नहीं दी गई है।
+- यह WebView आधारित MVP है, अलग Chromium निर्माण या वास्तविक CDP ब्रिज नहीं। ब्राउज़र की बुकमार्क/इतिहास सूची, फ़ाइल चुनने वाला संवाद, पूर्ण-स्क्रीन वीडियो और सभी मूल विनिर्देश सुविधाएँ अभी पूरी नहीं हैं।
+- ऐप डिवाइस पर पहले से उपलब्ध WebView का उपयोग करता है; वेबसाइटों का व्यवहार और सेवाओं की उपलब्धता अलग-अलग हो सकती है।
+- Instagram लॉगिन/अपलोड, बाहरी WSS रिले, पुनर्स्थापना और 30 मिनट के बैटरी परीक्षण का दावा वास्तविक साक्ष्य के बिना नहीं किया गया है।
+- कोई अलग ऐप-स्तरीय विश्लेषण SDK या विज्ञापन SDK जानबूझकर नहीं जोड़ा गया है। वेबसाइटें तथा Android WebView अपनी नेटवर्क प्रक्रियाएँ चला सकती हैं।
 
-**Engine swap plan (Phase 2):** everything agent-facing talks to `EngineBridge` (evaluate, goto, click/type, touch/wheel, elementBox, screenshot, mediaList, tab ops, file push/pull). Swapping WebView for a lean custom Chromium over CDP = one new `EngineBridge` implementation; `CommandLayer`, `HttpApi`, `RelayClient`, and the whole UI stay untouched.
-
-## 8. Known limitations (honest)
-
-- **Device-only acceptance tests not run yet** — see `GF_BROWSER_ACCEPTANCE.md`: IG login-persist, ColorOS 30-min battery soak, real relay over Supabase, port-scan privacy pass, and the m.instagram.com login/feed/reel/story flow need the physical OPPO device.
-- WebView is Chromium-based; `setWebContentsDebuggingEnabled(true)` is on, and the engine talks to the page via the in-app JS bridge (`SnapshotScripts`, `GFBridge`), not raw CDP sockets (WebView doesn't expose a local CDP port to apps).
-- Story upload on IG requires a real file chooser interaction (`<input type=file>`); handled via in-app picker + `file/push`. Verify on device.
-- Screencast is JPEG-frame polling (`fps ≤ 2`), not a video stream.
-- Downloading media relies on cookie-aware `fetch` inside the page context — DRM/blob-only streams are outside MVP scope.
-
-## 9. Version
-
-`1.0-mvp` · engine `webview-cdp` · package `com.gfbrowser` · tag `v1.0-mvp`.
+इंटरफ़ेस अनुसंधान: [Android पर 48 dp स्पर्श क्षेत्र और सुलभता](https://developer.android.com/guide/topics/ui/accessibility/views/apps-views) तथा [Android 15 में एज-टू-एज और सिस्टम इनसेट](https://developer.android.com/about/versions/15/behavior-changes-15)।
