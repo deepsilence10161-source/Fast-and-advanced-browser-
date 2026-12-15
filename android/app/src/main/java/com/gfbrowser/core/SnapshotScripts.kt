@@ -153,8 +153,6 @@ object SnapshotScripts {
         })
     """.trimIndent()
 
-    fun jsonString(value: String): String {
-        val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
-        return "\"$escaped\""
-    }
+    fun jsonString(value: String): String = org.json.JSONObject.quote(value)
+        .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 }

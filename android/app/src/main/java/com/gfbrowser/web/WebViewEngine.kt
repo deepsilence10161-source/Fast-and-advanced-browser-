@@ -628,8 +628,18 @@ class WebViewEngine(
               el.scrollIntoView({ block: 'center' });
               el.focus();
               if (${clear}) {
-                try { if ('value' in el) { el.value = ''; } else { el.textContent = ''; } } catch (e) {}
-                try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+                // Do not overwrite textContent: rich editors such as ProseMirror
+                // own their DOM and must observe the browser's editing command.
+                try {
+                  if (el.isContentEditable) {
+                    var selection = window.getSelection(), range = document.createRange();
+                    range.selectNodeContents(el); selection.removeAllRanges(); selection.addRange(range);
+                    if (el.textContent && !document.execCommand('delete', false)) return 'clear-failed';
+                  } else if (typeof el.select === 'function' && 'value' in el) {
+                    el.select();
+                    if (el.value && !document.execCommand('delete', false)) return 'clear-failed';
+                  } else { return 'unsupported-target'; }
+                } catch (e) { return 'clear-failed'; }
               }
               return 'ok';
             })()
@@ -638,14 +648,17 @@ class WebViewEngine(
             "missing" -> throw ApiError.notFound("Element not found: $selector")
             "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
             "ok" -> Unit
+            "unsupported-target" -> throw ApiError.badRequest("The target is not an editable field.")
+            "clear-failed" -> throw ApiError.upstream("The browser could not clear the target through its editing command.")
             else -> throw ApiError.upstream("Could not verify the target input field.")
         }
+        if (clear) kotlinx.coroutines.delay(20) // allow editor mutation observers to reconcile
         if (perKeyDelayMs <= 0) {
             insertTextChecked(tab.webView, text)
             return
         }
-        for (character in text) {
-            insertTextChecked(tab.webView, character.toString())
+        for (codePoint in text.codePoints().toArray()) {
+            insertTextChecked(tab.webView, String(Character.toChars(codePoint)))
             kotlinx.coroutines.delay(perKeyDelayMs)
         }
     }
@@ -668,9 +681,10 @@ class WebViewEngine(
           try {
             if (document.activeElement === el) { inserted = document.execCommand('insertText', false, ch); }
           } catch (e) { inserted = false; }
+          if (!inserted && el.isContentEditable) return 'insert-failed';
           if (!inserted) {
-            if ('value' in el) { el.value = (el.value || '') + ch; }
-            else { el.textContent = (el.textContent || '') + ch; }
+            if (!('value' in el)) return 'no-target';
+            el.value = (el.value || '') + ch;
             el.dispatchEvent(new Event('input', { bubbles: true }));
           }
           return 'ok';

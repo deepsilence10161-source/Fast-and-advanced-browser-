@@ -77,6 +77,14 @@ class CoreLogicTest {
     }
 
     @Test
+    fun javascriptStringEncodingPreservesControlCharactersAndUnicode() {
+        val text = "tabs\t\nquotes\" slash\\ emoji 🌟 line\u2028sep"
+        val quoted = com.gfbrowser.core.SnapshotScripts.jsonString(text)
+        assertEquals(text, org.json.JSONArray("[$quoted]").getString(0))
+        assertFalse(quoted.contains('\u2028'))
+    }
+
+    @Test
     fun interventionDetectsCheckpointMarkers() {
         assertFalse(Intervention.detect("https://example.com", "Example", "Welcome home").required)
         val verdict = Intervention.detect("https://instagram.com/challenge", "Challenge", "Verify you are human — CAPTCHA")

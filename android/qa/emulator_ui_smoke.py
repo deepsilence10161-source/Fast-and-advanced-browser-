@@ -278,6 +278,14 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         Fixture.hits.append(self.path)
         Fixture.agents.append((self.path, self.headers.get("User-Agent", "")))
+        if self.path == "/prosemirror-bundle.js":
+            body = Path("android/qa/fixtures/prosemirror-bundle.js").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/test-media":
             body = b"Local test media for GF Browser"
             self.send_response(200)
@@ -300,6 +308,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 <button id='clickOnce' onclick='window.gfClicks=(window.gfClicks||0)+1'>Count click</button>
 <div id='editor' contenteditable='true' role='textbox' style='border:1px solid black;min-height:50px'></div>
 <script>window.keyEvidence=[];document.querySelector('#editor').addEventListener('keydown',function(e){{window.keyEvidence.push({{key:e.key,trusted:e.isTrusted}})}});</script>
+<div id='pm' style='border:1px solid #777;min-height:60px'></div><script src='/prosemirror-bundle.js'></script>
 </body></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -452,6 +461,18 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         if not any(item.get("key") == "Enter" and item.get("trusted") is True for item in key_evidence):
             raise AssertionError("WebView did not observe a trusted Enter event")
         passed("contenteditable में लिखाई और देशी Enter पर isTrusted=true; यह CDP परीक्षण नहीं है")
+        status, result = post_profile(token, "evaluate", {"js": "window.gfPmReady === true"})
+        if status != 200 or result.get("result") is not True:
+            raise AssertionError("Actual ProseMirror fixture did not initialize")
+        pm_text = "Rich editor: quotes \" and emoji 🌟"
+        status, _ = post_profile(token, "type", {"selector": ".ProseMirror", "text": pm_text, "clear": True})
+        if status != 200:
+            raise AssertionError("Typing into ProseMirror was rejected")
+        time.sleep(0.3)
+        status, result = post_profile(token, "evaluate", {"js": "window.gfPm.state.doc.textContent"})
+        if status != 200 or result.get("result") != pm_text:
+            raise AssertionError("ProseMirror model did not contain the requested replacement text")
+        passed("स्थानीय वास्तविक ProseMirror मॉडल में execCommand से बदला गया Unicode पाठ सुरक्षित पहुँचा; CDP नहीं")
         status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#password').focus(); 'ok'"})
         if status != 200:
             raise AssertionError("Could not focus the local test password field")
