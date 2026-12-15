@@ -245,20 +245,9 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: |
-            # Collect both independent results, even if the first fails. A
-            # failure of either must still fail the CI job; do not hide it.
-            set +e
-            python3 android/qa/emulator_ui_smoke.py --release-like --apk android/qa/apk/gf-release-like-ci.apk --previous-apk android/qa/previous/app-debug.apk --debug-apk android/qa/debug/app-debug.apk
-            ui_status=$?
-            # Disposable emulator only: prevent the first test's app from
-            # sharing resources or a listener with the separate benchmark app.
-            adb shell am force-stop com.gfbrowser
-            stop_status=$?
-            python3 android/qa/emulator_relay_batch.py --apk "$(find android/qa/bench-apk -name '*.apk' -print -quit)" --cert "$RUNNER_TEMP/gf-ci-loopback/cert.pem" --key "$RUNNER_TEMP/gf-ci-loopback/key.pem"
-            relay_status=$?
-            echo "CI test exits: ui=$ui_status isolate=$stop_status relay=$relay_status"
-            if [ "$ui_status" -ne 0 ] || [ "$stop_status" -ne 0 ] || [ "$relay_status" -ne 0 ]; then exit 1; fi
+          # The runner action executes each script line separately; use a single
+          # script file so both checks run and preserve their independent status.
+          script: bash android/qa/run_emulator_checks.sh
       - name: Upload emulator evidence
         if: always()
         uses: actions/upload-artifact@v4
