@@ -243,9 +243,19 @@ def assert_contrast() -> None:
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     hits: list[str] = []
+    agents: list[tuple[str, str]] = []
 
     def do_GET(self) -> None:
         Fixture.hits.append(self.path)
+        Fixture.agents.append((self.path, self.headers.get("User-Agent", "")))
+        if self.path == "/test-media":
+            body = b"Local test media for GF Browser"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         second = self.path.startswith("/two")
         title = "Fixture Two" if second else "Fixture One"
         body = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
@@ -343,6 +353,18 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         wait_status(token, 200)
         tap_id("navBrowse")
         wait_url("/two")
+        status, result = post_profile(token, "evaluate", {"js": "navigator.userAgent"})
+        actual_agent = result.get("result") if status == 200 else None
+        if not isinstance(actual_agent, str) or not re.search(r"\bwv\b", actual_agent):
+            raise AssertionError("WebView did not report its native user agent")
+        page_agents = [agent for path, agent in Fixture.agents if path.startswith("/two")]
+        if actual_agent not in page_agents or "OPPO A6x 5G" in actual_agent:
+            raise AssertionError("WebView request does not use the real emulator user agent")
+        status, _ = post_profile(token, "media/download", {"url": "http://127.0.0.1:18765/test-media", "filename": "gf-test.bin", "maxBytes": 512})
+        media_agents = [agent for path, agent in Fixture.agents if path == "/test-media"]
+        if status != 200 or not media_agents or media_agents[-1] != actual_agent:
+            raise AssertionError("Media request did not use the actual WebView user agent")
+        passed("ब्राउज़र और स्थानीय मीडिया डाउनलोड में असली WebView पहचान; फ़ोन की नकली पहचान नहीं")
         status, result = post_profile(token, "type", {"selector": "#plain", "text": "sampletext", "clear": True})
         if status != 200:
             raise AssertionError(f"Ordinary input was rejected: HTTP {status}")

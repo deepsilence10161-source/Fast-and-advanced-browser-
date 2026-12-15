@@ -118,6 +118,8 @@ class WebViewEngine(
         .followRedirects(true)
         .build()
     private var lastBackupAtMs = 0L
+    // Captured from the real WebView on the main thread for media requests.
+    @Volatile private var webViewUserAgent: String? = null
 
     val config: GfConfig = GfConfig()
 
@@ -222,9 +224,10 @@ class WebViewEngine(
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = MOBILE_CHROME_UA
+            // Leave the system WebView user agent untouched; no device impersonation.
             textZoom = 100
         }
+        webViewUserAgent = webView.settings.userAgentString
         webView.setBackgroundColor(Color.WHITE)
         webView.setDownloadListener(DownloadListener { url, _, contentDisposition, mimetype, _ ->
             runCatching {
@@ -905,7 +908,8 @@ class WebViewEngine(
 
     private fun downloadMediaSync(url: String, maxBytes: Long, filename: String?): Map<String, Any?> {
         val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        val requestBuilder = Request.Builder().url(url).header("User-Agent", MOBILE_CHROME_UA)
+        val requestBuilder = Request.Builder().url(url)
+        webViewUserAgent?.let { requestBuilder.header("User-Agent", it) }
         if (!cookies.isNullOrBlank()) requestBuilder.header("Cookie", cookies)
         val tab = tabs[activeTabId]
         if (tab != null) runCatching { requestBuilder.header("Referer", tab.url) }
@@ -1070,10 +1074,6 @@ class WebViewEngine(
         }
     }
 
-    companion object {
-        const val MOBILE_CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 15; OPPO A6x 5G) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-    }
 }
 
 object SystemClockCompat {
