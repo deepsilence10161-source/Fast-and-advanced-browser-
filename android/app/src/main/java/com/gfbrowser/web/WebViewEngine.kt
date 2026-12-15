@@ -181,6 +181,9 @@ class WebViewEngine(
             tab.webView.visibility = View.VISIBLE
             tab.webView.bringToFront()
         }
+        // Refresh focus after tab switches; the insertion guard also checks synchronously.
+        state.passwordFieldFocused = false
+        runCatching { installCredentialFocusWatcher(tab.webView) }
         notifyBrowserUiChanged()
     }
 
@@ -245,6 +248,7 @@ class WebViewEngine(
                 tab.progress = 0
                 if (tabId == activeTabId) {
                     state.url = url
+                    state.passwordFieldFocused = false
                     notifyBrowserUiChanged()
                 }
             }
@@ -265,11 +269,7 @@ class WebViewEngine(
                         notifyBrowserUiChanged()
                     }
                 }
-                view.evaluateJavascript(
-                    "(function(){var f=document.activeElement;var t=f&&f.type?String(f.type).toLowerCase():'';return (t==='password'||/otp|one-time|verification code/i.test(((f&&f.name)||'')+' '+((f&&f.id)||'')))?'1':'0';})()"
-                ) { value ->
-                    if (tabId == activeTabId) state.passwordFieldFocused = value?.contains("1") == true
-                }
+                installCredentialFocusWatcher(view)
                 pendingPageLoads.remove(url)?.complete(true)
             }
 
@@ -354,6 +354,41 @@ class WebViewEngine(
         return createTabInternal("main", "about:blank", "main", true)
     }
 
+    // Rechecked immediately before every agent insertion, not only at page load.
+    // This is a typing guard, not a guarantee that screenshots or arbitrary scripts
+    // cannot reveal information already displayed on a page.
+    private val credentialDetectorJs = """
+        function gfIsCredential(el) {
+          if (!el || !el.tagName) return false;
+          var tag = String(el.tagName).toLowerCase();
+          if (tag !== 'input' && tag !== 'textarea') return false;
+          var type = String(el.type || '').toLowerCase();
+          var meta = [el.name, el.id, el.autocomplete, el.getAttribute('aria-label'),
+                      el.getAttribute('placeholder')].join(' ').toLowerCase();
+          return type === 'password' || /otp|one[-_ ]*time|verification[-_ ]*code|authentication[-_ ]*code|current[-_ ]*password|new[-_ ]*password/.test(meta);
+        }
+    """.trimIndent()
+
+    private fun installCredentialFocusWatcher(view: WebView) {
+        view.evaluateJavascript(
+            """
+            (function() {
+              ${credentialDetectorJs}
+              function report() {
+                try { GFBridge.postMessage(JSON.stringify({type:'password', focused:gfIsCredential(document.activeElement)})); } catch (ignored) {}
+              }
+              if (!window.__gfCredentialWatcherInstalled) {
+                window.__gfCredentialWatcherInstalled = true;
+                document.addEventListener('focusin', report, true);
+                document.addEventListener('focusout', function(){ setTimeout(report, 0); }, true);
+              }
+              report();
+            })()
+            """.trimIndent(),
+            null,
+        )
+    }
+
     // ---------------- JS bridge ----------------
 
     inner class JsBridge(private val webView: WebView) {
@@ -368,8 +403,9 @@ class WebViewEngine(
                         trim(errorLog, 300)
                     }
                     "password" -> {
-                        if (webView === tabs[activeTabId]?.webView) {
-                            state.passwordFieldFocused = json.optBoolean("focused", false)
+                        val focused = json.optBoolean("focused", false)
+                        onMain {
+                            if (webView === tabs[activeTabId]?.webView) state.passwordFieldFocused = focused
                         }
                     }
                     else -> consoleLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "level" to "log", "text" to payload.take(500)))
@@ -540,8 +576,10 @@ class WebViewEngine(
         val tab = onMainResult { activeTab() }
         val focusScript = """
             (function () {
+              ${credentialDetectorJs}
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return 'missing';
+              if (gfIsCredential(document.activeElement) || gfIsCredential(el)) return 'credential';
               el.scrollIntoView({ block: 'center' });
               el.focus();
               if (${clear}) {
@@ -551,22 +589,36 @@ class WebViewEngine(
               return 'ok';
             })()
         """.trimIndent()
-        val focused = evalRaw(tab.webView, focusScript)
-        if (focused?.contains("missing") == true) throw ApiError.notFound("Element not found: $selector")
+        when (decodeJsResult(evalRaw(tab.webView, focusScript))) {
+            "missing" -> throw ApiError.notFound("Element not found: $selector")
+            "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
+            "ok" -> Unit
+            else -> throw ApiError.upstream("Could not verify the target input field.")
+        }
         if (perKeyDelayMs <= 0) {
-            evalRaw(tab.webView, insertScript(text))
+            insertTextChecked(tab.webView, text)
             return
         }
         for (character in text) {
-            evalRaw(tab.webView, insertScript(character.toString()))
+            insertTextChecked(tab.webView, character.toString())
             kotlinx.coroutines.delay(perKeyDelayMs)
+        }
+    }
+
+    private suspend fun insertTextChecked(webView: WebView, value: String) {
+        when (decodeJsResult(evalRaw(webView, insertScript(value)))) {
+            "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
+            "ok" -> Unit
+            else -> throw ApiError.upstream("The target input was no longer available.")
         }
     }
 
     private fun insertScript(value: String): String = """
         (function (ch) {
+          ${credentialDetectorJs}
           var el = document.activeElement || document.querySelector('input, textarea');
           if (!el) return 'no-target';
+          if (gfIsCredential(el)) return 'credential';
           var inserted = false;
           try {
             if (document.activeElement === el) { inserted = document.execCommand('insertText', false, ch); }

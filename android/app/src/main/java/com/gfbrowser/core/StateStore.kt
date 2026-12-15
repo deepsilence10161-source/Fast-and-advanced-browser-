@@ -19,7 +19,7 @@ data class AgentState(
     var consoleLog: List<Map<String, Any?>> = emptyList(),
     var errors: List<Map<String, Any?>> = emptyList(),
     var dialogs: List<Map<String, Any?>> = emptyList(),
-    var passwordFieldFocused: Boolean = false,
+    @Volatile var passwordFieldFocused: Boolean = false,
     var downloads: List<Map<String, Any?>> = emptyList(),
     var relayConnected: Boolean = false,
     var lastHeartbeatMs: Long = 0L,

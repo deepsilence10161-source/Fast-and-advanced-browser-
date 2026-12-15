@@ -1,10 +1,12 @@
-# GF Browser — Agent API Contract (v1.0-mvp)
+# GF Browser — Agent API Contract (MVP)
+
+> **Safety and implementation note:** this document describes the MVP contract, not a security certification. Password/OTP typing checks are best-effort; screenshots, page text and arbitrary JavaScript evaluation can still expose sensitive information. Connect only a trusted agent and do not rely on this browser to keep credentials hidden from an authorized agent. File-chooser uploads and WebView-profile restore are not implemented. Physical-device and relay tests remain pending.
 
 Two transports, one command layer (`com.gfbrowser.core.CommandLayer`):
 
 | Channel | Direction | Endpoint |
 |---|---|---|
-| **Primary** — outbound WebSocket relay | device → Supabase Edge Function relay | `wss://<relay>/device?token=<scoped_token>` |
+| **Primary** — outbound WebSocket relay | device → Supabase Edge Function relay | `wss://<relay>/device` |
 | **Secondary** — local REST | loopback only | `http://127.0.0.1:8787` |
 
 Both channels are **dead unless GF Mode is ON** (in-app switch). When OFF the TCP listener is
@@ -18,10 +20,10 @@ Both channels are **dead unless GF Mode is ON** (in-app switch). When OFF the TC
 - `GET /health` is the only unauthenticated route (minimal payload).
 - **Master token** (`gf_…`): generated once on first launch, shown only in-app (Settings → Copy). Never stored in logs, never sent to a relay.
 - **Scoped tokens** (`abp_…`): issued via `POST /v1/access {label, scope, ttlHours}`. Only the SHA-256 fingerprint is stored; the raw token is shown **once**. `scope: "read"` allows only screenshots / snapshot / tabs GET / console / errors / dialogs / media / downloads / metrics / access list.
-- **Password/OTP field focused** → `/type` and `/human/*` return `403 {reason:"credential_field_focused"}`. The agent never receives typed secrets.
+- **Password/OTP typing guard** → `/type` and `/human/type` check for a focused or targeted credential field and return `403 {reason:"credential_field_focused"}` when detected. Detection is best-effort; screenshots and `/evaluate` can still expose page data.
 - **Checkpoint guard** — CAPTCHA / login-wall / 2FA markers detected on the page → `state.intervention=true`; click/type/human-\* return `429 {error:"rate_limited", reason:"manual_intervention"}`, navigation stays allowed; `POST /clear-intervention` returns `true` **only if the page is clean**.
 - **Action budget** — 240 actions / 60 s sliding window → `429` + `Retry-After` header.
-- **PAUSE GF** → all routes return `423 {error:"paused", reason:"paused_by_user"}` until resumed.
+- **PAUSE GF** → protected profile command routes return `423 {error:"paused", reason:"paused_by_user"}` until resumed.
 
 ---
 
@@ -45,7 +47,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 |---|---|---|---|
 | GET | `/health` | — | profile health: `{profile, app_version, engine, gf_mode, paused, url, title, tabs, battery_percent, ram_used_mb}` |
 | GET | `/tabs` | — | `{tabs:[{id,title,url,active}], active}` |
-| POST | `/tabs` | `{action:"open"\|"close"\|"focus", url?, name?, tab_id?}` | open ≤ 8 tabs |
+| POST | `/tabs` | `{action:"open"\|"close"\|"focus", url?, name?, tab_id?}` | opens a tab |
 | POST | `/goto` | `{url, wait:"load"\|"networkidle"\|"commit", timeoutMs?}` | http/https/about:blank only; `javascript:`/`file://`/`user:pass@` rejected |
 | POST | `/back` `/forward` `/reload` `/stop` | — | `{url,status,title}` |
 | POST | `/click` | `{selector?\|x?,y?}` | CSS px coordinates |
@@ -73,7 +75,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | GET | `/intervention` | — | `{required, markers}` |
 | POST | `/clear-intervention` | — | `{cleared:true\|false, markers}` |
 | POST | `/activity/note` | `{text}` | agent narrates into the Kartoot feed |
-| POST | `/upload` | — | desktop file-chooser upload is 400; use `media/download` + `file/push` or the in-app picker |
+| POST | `/upload` | — | desktop file-chooser upload is not implemented; `file/push` stores a file but does not attach it to a web form |
 
 ### Example — humanized click + screenshot
 

@@ -148,6 +148,20 @@ def protected_status(token: str) -> int:
         return error.code
 
 
+def post_profile(token: str, route: str, payload: dict) -> tuple[int, dict]:
+    request = urllib.request.Request(
+        "http://127.0.0.1:18787/v1/profiles/default/" + route,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, json.load(error)
+
+
 def wait_status(token: str, expected: int, seconds: int = 20) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -221,6 +235,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 <title>{title}</title></head><body style='font:22px sans-serif;padding:24px;background:#fff;color:#222'>
 <h1>{title}</h1><p>Local browser test page.</p>
 <a style='display:block;padding:24px;background:#eee' href='/two'>Open second page</a>
+<p><label>Plain <input id='plain' type='text'></label></p>
+<p><label>Password <input id='password' type='password'></label></p>
+<p><label>Code <input id='otp' type='text' autocomplete='one-time-code'></label></p>
 </body></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -307,6 +324,29 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         health_available(True)
         token = master_token_in_memory()
         wait_status(token, 200)
+        tap_id("navBrowse")
+        wait_url("/two")
+        status, result = post_profile(token, "type", {"selector": "#plain", "text": "sampletext", "clear": True})
+        if status != 200:
+            raise AssertionError(f"Ordinary input was rejected: HTTP {status}")
+        status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value"})
+        if status != 200 or result.get("result") != "sampletext":
+            raise AssertionError("Ordinary input did not reach the WebView")
+        status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#password').focus(); 'ok'"})
+        if status != 200:
+            raise AssertionError("Could not focus the local test password field")
+        status, result = post_profile(token, "type", {"selector": "#plain", "text": "x"})
+        if status != 403 or result.get("reason") != "credential_field_focused":
+            raise AssertionError("Typing with a credential field focused was not blocked")
+        post_profile(token, "evaluate", {"js": "document.querySelector('#password').blur(); 'ok'"})
+        time.sleep(1)
+        for route, selector in [("type", "#password"), ("human/type", "#otp")]:
+            status, result = post_profile(token, route, {"selector": selector, "text": "x"})
+            if status != 403 or result.get("reason") != "credential_field_focused":
+                raise AssertionError("A targeted credential field was not blocked")
+        passed("वास्तविक WebView में सामान्य लिखाई सफल; पासवर्ड/OTP लक्ष्य और फ़ोकस पर लिखाई रोकी गई")
+        if node_by_id(hierarchy(), "navActivity") is None:
+            adb("shell", "input", "keyevent", "4")
         tap_id("navActivity")
         wait_id("btnPauseGf")
         screenshot("04-activity")
