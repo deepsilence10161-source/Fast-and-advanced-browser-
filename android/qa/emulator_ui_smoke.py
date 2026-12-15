@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""End-to-end Android 15 UI smoke tests against a real emulator and local web fixture.
+
+The only credentials created in this throwaway emulator stay in memory: they are never
+printed, added to artifacts, or sent anywhere except the emulator's loopback server.
+"""
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PACKAGE = "com.gfbrowser"
+RESULTS = Path("android/qa/results")
+REPORT: list[str] = []
+
+
+def command(*args: str, timeout: int = 30, check: bool = True) -> str:
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+    if check and proc.returncode:
+        raise AssertionError(f"Command failed: {args[0]} {args[1] if len(args) > 1 else ''} (exit {proc.returncode})")
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def adb(*args: str, timeout: int = 30, check: bool = True) -> str:
+    return command("adb", *args, timeout=timeout, check=check)
+
+
+def passed(text: str) -> None:
+    print("PASS:", text, flush=True)
+    REPORT.append("PASS: " + text)
+
+
+def screenshot(name: str) -> None:
+    proc = subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if proc.returncode or not proc.stdout.startswith(b"\x89PNG"):
+        raise AssertionError("Emulator screenshot failed")
+    (RESULTS / (name + ".png")).write_bytes(proc.stdout)
+
+
+def hierarchy() -> ET.Element:
+    adb("shell", "uiautomator", "dump", "--compressed", "/sdcard/gf-ui.xml", timeout=45)
+    data = adb("exec-out", "cat", "/sdcard/gf-ui.xml", timeout=20)
+    return ET.fromstring(data[data.find("<?xml"):])
+
+
+def node_by_id(tree: ET.Element, suffix: str) -> ET.Element | None:
+    rid = f"{PACKAGE}:id/{suffix}"
+    for node in tree.iter("node"):
+        if node.get("resource-id") == rid and visible(node):
+            return node
+    return None
+
+
+def node_containing(tree: ET.Element, text: str) -> ET.Element | None:
+    for node in tree.iter("node"):
+        if visible(node) and (text in (node.get("text") or "") or text in (node.get("content-desc") or "")):
+            return node
+    return None
+
+
+def bounds(node: ET.Element) -> tuple[int, int, int, int]:
+    match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+    if not match:
+        raise AssertionError("UI element has no usable bounds")
+    return tuple(map(int, match.groups()))  # type: ignore[return-value]
+
+
+def visible(node: ET.Element) -> bool:
+    try:
+        x1, y1, x2, y2 = bounds(node)
+        return x2 > x1 and y2 > y1
+    except AssertionError:
+        return False
+
+
+def wait_for(predicate, description: str, seconds: int = 35) -> ET.Element:
+    deadline = time.monotonic() + seconds
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            node = predicate(hierarchy())
+            if node is not None and node is not False:
+                return node
+        except (ET.ParseError, AssertionError, subprocess.TimeoutExpired) as error:
+            last_error = type(error).__name__
+        time.sleep(0.6)
+    raise AssertionError(f"Timed out waiting for {description}" + (f" ({last_error})" if last_error else ""))
+
+
+def wait_id(name: str, seconds: int = 35) -> ET.Element:
+    return wait_for(lambda tree: node_by_id(tree, name), name, seconds)
+
+
+def tap(node: ET.Element) -> None:
+    x1, y1, x2, y2 = bounds(node)
+    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+
+
+def tap_id(name: str) -> None:
+    tap(wait_id(name))
+
+
+def wait_url(part: str) -> ET.Element:
+    return wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and part in (n.get("text") or "") else None), "address " + part, 50)
+
+
+def enter_address(url: str) -> None:
+    tap_id("urlInput")
+    adb("shell", "input", "text", url)
+    adb("shell", "input", "keyevent", "66")
+
+
+def health_available(expected: bool, seconds: int = 20) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:18787/health", timeout=2) as response:
+                obj = json.load(response)
+            available = obj.get("gf_mode") is True
+        except (OSError, urllib.error.URLError, ValueError):
+            available = False
+        if available == expected:
+            return
+        time.sleep(0.5)
+    raise AssertionError("GF loopback listener did not reach expected state")
+
+
+def protected_status(token: str) -> int:
+    req = urllib.request.Request(
+        "http://127.0.0.1:18787/v1/profiles/default/tabs",
+        headers={"Authorization": "Bearer " + token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+def wait_status(token: str, expected: int, seconds: int = 20) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            if protected_status(token) == expected:
+                return
+        except (OSError, urllib.error.URLError):
+            pass
+        time.sleep(0.5)
+    raise AssertionError(f"Protected API did not return HTTP {expected}")
+
+
+def master_token_in_memory() -> str:
+    # This never prints or writes the preferences XML or token.
+    xml = adb("exec-out", "run-as", PACKAGE, "cat", "shared_prefs/gf_browser.xml")
+    root = ET.fromstring(xml)
+    for child in root:
+        if child.get("name") == "master_token" and child.text:
+            return child.text
+    raise AssertionError("Ephemeral emulator credential was not available")
+
+
+def assert_touch_targets(names: list[str]) -> None:
+    density_text = adb("shell", "wm", "density")
+    densities = re.findall(r"density:\s*(\d+)", density_text)
+    if not densities:
+        raise AssertionError("Could not determine emulator density")
+    density = int(densities[-1])
+    tree = hierarchy()
+    for name in names:
+        node = node_by_id(tree, name)
+        if node is None:
+            raise AssertionError(f"Touch target not visible: {name}")
+        x1, y1, x2, y2 = bounds(node)
+        width, height = (x2 - x1) * 160 / density, (y2 - y1) * 160 / density
+        if width < 47.5 or height < 47.5:
+            raise AssertionError(f"Touch target {name} is too small: {width:.1f} x {height:.1f} dp")
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    hits: list[str] = []
+
+    def do_GET(self) -> None:
+        Fixture.hits.append(self.path)
+        second = self.path.startswith("/two")
+        title = "Fixture Two" if second else "Fixture One"
+        body = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>{title}</title></head><body style='font:22px sans-serif;padding:24px;background:#fff;color:#222'>
+<h1>{title}</h1><p>Local browser test page.</p>
+<a style='display:block;padding:24px;background:#eee' href='/two'>Open second page</a>
+</body></html>""".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args) -> None:
+        pass
+
+
+def run(apk: Path) -> None:
+    if "device" not in adb("get-state"):
+        raise AssertionError("No Android emulator is connected")
+    adb("install", "-r", str(apk), timeout=120)
+    adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
+    adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1", check=False)
+    adb("logcat", "-c")
+    adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+    wait_id("homePage", 60)
+    wait_id("homeSearch")
+    assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
+    screenshot("01-home")
+    passed("हिन्दी मुखपृष्ठ खुला; मुख्य नियंत्रणों के स्पर्श क्षेत्र कम से कम 48 dp हैं")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        adb("reverse", "tcp:18765", f"tcp:{server.server_port}")
+        enter_address("http://127.0.0.1:18765/one")
+        wait_url("/one")
+        wait_for(lambda tree: node_containing(tree, "Fixture One"), "first page content", 50)
+        assert any(path.startswith("/one") for path in Fixture.hits), "Fixture server did not receive the page request"
+        tap(wait_for(lambda tree: node_containing(tree, "Open second page"), "page link"))
+        wait_url("/two")
+        wait_for(lambda tree: node_containing(tree, "Fixture Two"), "second page content")
+        tap_id("btnBack")
+        wait_url("/one")
+        tap_id("btnForward")
+        wait_url("/two")
+        passed("वास्तविक WebView में स्थानीय पृष्ठ, लिंक, पीछे और आगे का नेविगेशन")
+
+        tap_id("btnTabs")
+        wait_id("btnNewTab")
+        screenshot("02-tabs")
+        tap_id("btnNewTab")
+        wait_id("homePage")
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "btnTabs")) is not None and (n.get("content-desc") or "").startswith("2 ") else None), "two tabs")
+        enter_address("http://127.0.0.1:18765/one")
+        wait_url("/one")
+        tap_id("btnTabs")
+        tap(wait_for(lambda tree: node_containing(tree, "Fixture Two, http"), "first tab"))
+        wait_url("/two")
+        wait_for(lambda tree: node_containing(tree, "Fixture Two"), "visible first tab")
+        tap_id("btnTabs")
+        tap(wait_for(lambda tree: node_containing(tree, "Fixture One बंद करें"), "close second tab"))
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "tabsSheetTitle")) is not None and "1" in (n.get("text") or "") else None), "one tab")
+        adb("shell", "input", "keyevent", "4")
+        passed("टैब बनाना, अलग पृष्ठों के बीच बदलना और टैब बंद करना")
+
+        tap_id("navSettings")
+        wait_id("switchGfMode")
+        screenshot("03-settings")
+        adb("forward", "tcp:18787", "tcp:8787")
+        health_available(False)
+        tap_id("switchGfMode")
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "switchGfMode")) is not None and n.get("checked") == "true" else None), "GF mode enabled")
+        health_available(True)
+        token = master_token_in_memory()
+        wait_status(token, 200)
+        tap_id("navActivity")
+        wait_id("btnPauseGf")
+        screenshot("04-activity")
+        tap_id("btnPauseGf")
+        wait_status(token, 423)
+        tap_id("btnPauseGf")
+        wait_status(token, 200)
+        tap_id("btnGfOff")
+        health_available(False)
+        del token
+        passed("GF मोड बंद/चालू, असली लोकल API, विराम पर HTTP 423, फिर से शुरू और बंद")
+
+        # A narrow 320dp screen and 130% system font scale; the emulator is still Android 15.
+        adb("shell", "wm", "size", "960x2000")
+        adb("shell", "wm", "density", "480")
+        adb("shell", "settings", "put", "system", "font_scale", "1.3")
+        adb("shell", "am", "force-stop", PACKAGE)
+        adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+        wait_id("homePage", 60)
+        assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
+        screenshot("05-narrow-large-text")
+        tap_id("urlInput")
+        wait_for(lambda tree: (ET.Element("ok") if node_by_id(tree, "navBrowse") is None else None), "keyboard-aware navigation", 25)
+        screenshot("06-keyboard")
+        adb("shell", "input", "keyevent", "4")
+        wait_id("navBrowse")
+        passed("320 dp चौड़ाई, 130% अक्षर आकार और कीबोर्ड के साथ नियंत्रण")
+
+        logs = adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=45, check=False)
+        blocks = logs.split("FATAL EXCEPTION")
+        if any("Process: com.gfbrowser" in block for block in blocks[1:]):
+            raise AssertionError("App process crashed during UI smoke test")
+        passed("पूरे परीक्षण में ऐप की कोई दर्ज घातक दुर्घटना नहीं मिली")
+    finally:
+        server.shutdown()
+        adb("reverse", "--remove", "tcp:18765", check=False)
+        adb("forward", "--remove", "tcp:18787", check=False)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apk", required=True, type=Path)
+    args = parser.parse_args()
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    try:
+        run(args.apk)
+    except Exception as error:
+        REPORT.append(f"FAIL: {type(error).__name__}: {error}")
+        print(REPORT[-1], file=sys.stderr, flush=True)
+        try:
+            screenshot("failure")
+            # The tested screens never reveal a token. The transient credential is not in the hierarchy.
+            (RESULTS / "failure-hierarchy.xml").write_text(ET.tostring(hierarchy(), encoding="unicode"), encoding="utf-8")
+        except Exception:
+            pass
+        raise SystemExit(1)
+    finally:
+        (RESULTS / "report.txt").write_text("\n".join(REPORT) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

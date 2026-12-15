@@ -18,7 +18,7 @@
         android:paddingEnd="20dp"
         android:paddingBottom="28dp">
 
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:letterSpacing="0.10" android:text="GF ACTIVITY" android:textColor="@color/gf_pink" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:letterSpacing="0.10" android:text="आपकी गतिविधि" android:textColor="@color/gf_pink" android:textSize="11sp" android:textStyle="bold" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:text="GF गतिविधि" android:textColor="@color/gf_text" android:textSize="28sp" android:textStyle="bold" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_marginBottom="22dp" android:text="हर कदम आपकी नज़र और आपके नियंत्रण में।" android:textColor="@color/gf_text_muted" android:textSize="14sp" />
 
