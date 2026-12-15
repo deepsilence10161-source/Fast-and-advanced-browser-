@@ -187,6 +187,29 @@ def assert_touch_targets(names: list[str]) -> None:
             raise AssertionError(f"Touch target {name} is too small: {width:.1f} x {height:.1f} dp")
 
 
+def assert_contrast() -> None:
+    """Check the actual opaque palette against Android's 4.5:1 text guidance."""
+    root = ET.parse("android/app/src/main/res/values/colors.xml").getroot()
+    colors = {node.get("name"): (node.text or "").strip() for node in root.findall("color")}
+
+    def luminance(value: str) -> float:
+        channels = [int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    for foreground, background in [
+        ("gf_text", "gf_surface"),
+        ("gf_text_muted", "gf_surface_alt"),
+        ("gf_pink", "gf_surface"),
+        ("gf_ink", "gf_pink"),
+    ]:
+        lo, hi = sorted((luminance(colors[foreground]), luminance(colors[background])))
+        ratio = (hi + 0.05) / (lo + 0.05)
+        if ratio < 4.5:
+            raise AssertionError(f"Text contrast below 4.5:1: {foreground} on {background}")
+    passed("मुख्य पाठ और सतह रंगों का अनुपात कम से कम 4.5:1")
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     hits: list[str] = []
 
@@ -212,6 +235,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 def run(apk: Path, previous_apk: Path | None) -> None:
     if "device" not in adb("get-state"):
         raise AssertionError("No Android emulator is connected")
+    assert_contrast()
     previous_fingerprint = None
     if previous_apk is not None and previous_apk.is_file():
         adb("install", "-r", str(previous_apk), timeout=120)
@@ -310,6 +334,17 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         adb("shell", "input", "keyevent", "4")
         wait_id("navBrowse")
         passed("320 dp चौड़ाई, 130% अक्षर आकार और कीबोर्ड के साथ नियंत्रण")
+
+        # Match the OPPO A6x 5G's reported pixel dimensions, without claiming OEM equivalence.
+        adb("shell", "wm", "size", "720x1570")
+        adb("shell", "wm", "density", "320")
+        adb("shell", "settings", "put", "system", "font_scale", "1.0")
+        adb("shell", "am", "force-stop", PACKAGE)
+        adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+        wait_id("homePage", 60)
+        assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings", "shortcutInstagram", "shortcutYoutube", "shortcutGoogle", "shortcutMail"])
+        screenshot("07-oppo-sized-emulator")
+        passed("720 × 1570 आकार के एमुलेटर पर मुखपृष्ठ और त्वरित नियंत्रण")
 
         logs = adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=45, check=False)
         blocks = logs.split("FATAL EXCEPTION")
