@@ -43,7 +43,7 @@ gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 # रिलीज़ के लिए अपने निजी, पुराने हस्ताक्षर से संगत signer का अलग सत्यापन अनिवार्य है।
 ```
 
-`.github/workflows/android-ci.yml` JVM परीक्षण, डिबग APK और Android 15 एमुलेटर पर UI परीक्षण चलाता है। एमुलेटर परीक्षण में स्थानीय परीक्षण पृष्ठ, टैब, GF नियंत्रण, छोटे पर्दे और बड़े अक्षरों की जाँच शामिल है। परिणाम और वास्तविक सीमाएँ [`GF_BROWSER_UI_ACCEPTANCE.md`](GF_BROWSER_UI_ACCEPTANCE.md) में दर्ज करें। एमुलेटर OPPO A6x 5G या ColorOS का विकल्प नहीं है।
+`.github/workflows/android-ci.yml` JVM परीक्षण, डिबग/अहस्ताक्षरित निर्माण और Android API 35 तथा 36 पर UI परीक्षण चलाता है। एमुलेटर जाँच में सार्वजनिक परीक्षण-कुंजी से साइन गैर-debuggable प्रति का उपयोग होता है, उत्पादन signer का नहीं; secret न होने पर एमुलेटर jobs skip हो सकते हैं और skip पास नहीं है। नवीनतम दर्ज परिणाम और वास्तविक सीमाएँ [`GF_BROWSER_V1.2_ACCEPTANCE.md`](GF_BROWSER_V1.2_ACCEPTANCE.md) में देखें। एमुलेटर OPPO A6x 5G या ColorOS का विकल्प नहीं है।
 
 ## ज्ञात सीमाएँ
 
