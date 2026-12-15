@@ -20,6 +20,7 @@ import ssl
 import statistics
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import emulator_ui_smoke as ui
@@ -86,6 +87,31 @@ def verify_heartbeat(connection, key: str) -> None:
         raise AssertionError("Isolated relay heartbeat signature mismatch")
 
 
+def enter_settings_text(field_id: str, text: str) -> None:
+    """Enter only an ephemeral fixture value; hide the IME before scrolling again."""
+    ui.tap(ui.scroll_settings_to(field_id))
+    ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, field_id)) is not None and n.get("focused") == "true" else None),
+                "test settings field focus", 25)
+    ui.adb("shell", "input", "text", text)
+    # Do not send Back unless the keyboard is known to be open: otherwise it
+    # could navigate away from Settings. A tiny resized viewport was hiding the
+    # settings scroll root between URL and key entry on the CI emulator.
+    ui.wait_for(lambda tree: (ET.Element("ok") if ui.node_by_id(tree, "navSettings") is None else None),
+                "test settings keyboard", 25)
+    ui.adb("shell", "input", "keyevent", "4")
+    ui.wait_id("navSettings", 25)
+
+
+def sanitized_hierarchy(tree: ET.Element) -> ET.Element:
+    """Keep only structural attributes, never text, URLs or ephemeral test keys."""
+    allowed = {"resource-id", "class", "package", "focused", "focusable", "bounds", "enabled", "selected", "checked", "clickable"}
+    for node in tree.iter():
+        node.attrib = {key: value for key, value in node.attrib.items() if key in allowed}
+        node.text = None
+        node.tail = None
+    return tree
+
+
 def bootstrap_startup_test(accepted, tls, key: str) -> None:
     """HTTPS signed config + two local WSS paths, never a production relay."""
     state = {"url": "wss://localhost:18999/auto-a", "invalid": False}
@@ -135,11 +161,8 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
 
     def enter_pair(url_id: str, key_id: str, save_id: str, address: str):
         ui.tap_id("navSettings")
-        ui.tap(ui.scroll_settings_to(url_id))
-        ui.adb("shell", "input", "text", address)
-        ui.tap(ui.scroll_settings_to(key_id))
-        ui.adb("shell", "input", "text", key)
-        ui.adb("shell", "input", "keyevent", "4")
+        enter_settings_text(url_id, address)
+        enter_settings_text(key_id, key)
         ui.tap(ui.scroll_settings_to(save_id))
 
     try:
@@ -228,11 +251,8 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         ui.tap_id("navSettings")
         ui.tap(ui.wait_id("switchGfMode"))
         ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, "switchGfMode")) is not None and n.get("checked") == "true" else None), "benchmark GF mode")
-        ui.tap(ui.scroll_settings_to("relayUrlInput"))
-        ui.adb("shell", "input", "text", "wss://localhost:18999/device")
-        ui.tap(ui.scroll_settings_to("relayKeyInput"))
-        ui.adb("shell", "input", "text", ephemeral_hmac)
-        ui.adb("shell", "input", "keyevent", "4")  # Hide IME, not an app back navigation.
+        enter_settings_text("relayUrlInput", "wss://localhost:18999/device")
+        enter_settings_text("relayKeyInput", ephemeral_hmac)
         ui.tap(ui.scroll_settings_to("btnSaveRelay"))
         try:
             connection = accepted.get(timeout=45)
@@ -296,6 +316,15 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
               report["target_all_dispatch_below_60_ms"], "(emulator loopback only)", flush=True)
         print("MEASURE: batch total %.3f ms; per-op dispatch statistics in relay-batch.json" % total, flush=True)
         bootstrap_startup_test(accepted, tls, ephemeral_hmac)
+    except Exception as error:
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        (RESULTS / "relay-failure.txt").write_text("Relay check failed: " + type(error).__name__ + "\n", encoding="utf-8")
+        try:
+            tree = sanitized_hierarchy(ui.hierarchy())
+            (RESULTS / "relay-failure-hierarchy.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
+        except Exception:
+            pass
+        raise
     finally:
         finished.set()
         socket_server.shutdown()

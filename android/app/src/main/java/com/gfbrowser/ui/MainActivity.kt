@@ -27,6 +27,7 @@ import android.view.WindowManager
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -268,6 +269,12 @@ class MainActivity : AppCompatActivity() {
         val state = app.engine.browserUiState()
         val isHome = state.url.isBlank() || state.url == "about:blank"
         homePage.visibility = if (isHome) View.VISIBLE else View.GONE
+        // The home page covers the blank WebView. A covered WebView must not
+        // steal keyboard or accessibility focus from an address being edited.
+        // Restore normal focus for real pages so typing and navigation still work.
+        webContainer.descendantFocusability = if (isHome) ViewGroup.FOCUS_BLOCK_DESCENDANTS else ViewGroup.FOCUS_AFTER_DESCENDANTS
+        webContainer.importantForAccessibility = if (isHome) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (isHome && webContainer.hasFocus()) webContainer.clearFocus()
         if (!urlInput.hasFocus()) {
             val text = if (isHome) "" else state.url
             if (urlInput.text.toString() != text) urlInput.setText(text)

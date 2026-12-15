@@ -142,6 +142,15 @@ def wait_url(part: str) -> ET.Element:
     return wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and part in (n.get("text") or "") else None), "address " + part, 50)
 
 
+def assert_home_has_no_focused_hidden_webview() -> None:
+    tree = hierarchy()
+    if node_by_id(tree, "homePage") is None:
+        raise AssertionError("Blank home page is not visible for the focus control")
+    if any(n.get("package") == PACKAGE and n.get("class") == "android.webkit.WebView" and n.get("focused") == "true"
+           for n in tree.iter("node")):
+        raise AssertionError("A hidden home WebView stole focus")
+
+
 def enter_address(url: str) -> None:
     tap_id("urlInput")
     wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and n.get("focused") == "true" else None), "address-bar focus", 25)
@@ -737,6 +746,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_
         assert_secrets_migrated(master_token_in_memory())
         passed("पुराने APK पर इन-प्लेस अद्यतन; पुराने गुप्त मान साधारण सेटिंग से हटे और एन्क्रिप्टेड भंडारण मौजूद है")
     wait_id("homeSearch")
+    assert_home_has_no_focused_hidden_webview()
     assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
     screenshot("01-home")
     passed("हिन्दी मुखपृष्ठ खुला; मुख्य नियंत्रणों के स्पर्श क्षेत्र कम से कम 48 dp हैं")
@@ -765,6 +775,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_
         tap_id("btnNewTab")
         wait_id("homePage")
         wait_for(lambda tree: (n if (n := node_by_id(tree, "btnTabs")) is not None and (n.get("content-desc") or "").startswith("2 ") else None), "two tabs")
+        assert_home_has_no_focused_hidden_webview()
         enter_address("http://127.0.0.1:18765/one")
         wait_url("/one")
         tap_id("btnTabs")
