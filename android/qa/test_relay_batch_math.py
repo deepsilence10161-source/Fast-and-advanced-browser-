@@ -20,6 +20,101 @@ class RelayBatchMathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             batch.stats([])
 
+    def test_five_warmups_are_fixed_and_separate_from_the_burst(self):
+        self.assertEqual(batch.WARMUPS, ["health", "tabs", "evaluate", "screenshot", "health"])
+        seen = []
+        with patch.object(batch, "send_one", side_effect=lambda conn, key, ident, op: seen.append((ident, op)) or {"op": op}):
+            samples = batch.warmup(None, "synthetic", "idle")
+        self.assertEqual(len(samples), 5)
+        self.assertEqual([op for _, op in seen], batch.WARMUPS)
+        self.assertTrue(all(ident.startswith("idle-warm-") for ident, _ in seen))
+
+    @staticmethod
+    def timing_wire(a=1.0, b=2.0, queue=3.0, after=4.0):
+        return {"clock": "monotonic_on_device", "received_to_processing_start_ms": a,
+                "processing_start_to_accepted_ms": b, "received_to_accepted_ms": a + b,
+                "accepted_to_dequeued_ms": queue, "dequeued_to_operation_start_ms": after,
+                "accepted_to_operation_start_ms": queue + after,
+                "received_to_operation_start_ms": a + b + queue + after, "operation_execution_ms": 6.0,
+                "receive_callback_on_main_thread": False, "acceptance_worker_on_main_thread": False}
+
+    def test_split_timing_must_be_additive_off_main_and_all_fields_valid(self):
+        timing = self.timing_wire()
+        values = batch.check_response({"status": 200, "timing": timing})
+        self.assertEqual(values["receive_to_accepted_ms"], 3.0)
+        self.assertEqual(values["accepted_to_start_ms"], 7.0)
+        self.assertEqual(values["dispatch_ms"], 10.0)
+        for key, value in (("accepted_to_operation_start_ms", 999),
+                           ("receive_callback_on_main_thread", True),
+                           ("acceptance_worker_on_main_thread", None),
+                           ("processing_start_to_accepted_ms", float("nan")),
+                           ("accepted_to_dequeued_ms", -1),
+                           ("dequeued_to_operation_start_ms", True)):
+            invalid = self.timing_wire()
+            invalid[key] = value
+            with self.assertRaises(AssertionError):
+                batch.check_response({"status": 200, "timing": invalid})
+
+    def test_all_boundary_targets_and_spike_segments_are_truthful_and_unrounded(self):
+        base = batch.check_response({"status": 200, "timing": self.timing_wire(a=.5, b=.5, queue=2., after=1.)})
+        samples = [{"index": i, "op": op, **base} for i, op in enumerate(batch.OPS)]
+        result = batch.burst_summary(samples, 12.0)
+        self.assertTrue(result["target_receive_to_accepted_all_below_10_ms"])
+        self.assertTrue(result["target_all_dispatch_below_60_ms"])
+        self.assertTrue(result["target_dispatch_p95_below_40_ms"])
+        self.assertEqual(result["per_op"]["screenshot"]["dispatch_ms"]["n"], 7)
+        samples[-1] = {"index": 29, "op": batch.OPS[29], **batch.check_response(
+            {"status": 200, "timing": self.timing_wire(a=5., b=5., queue=46., after=4.)})}
+        result = batch.burst_summary(samples, 12.0)
+        self.assertFalse(result["target_receive_to_accepted_all_below_10_ms"])
+        self.assertFalse(result["target_all_dispatch_below_60_ms"])
+        self.assertEqual(result["dispatch_at_or_above_60_count"], 1)
+        self.assertEqual(result["spikes_at_40_dispatch_or_10_acceptance"][0]["largest_observed_segment"], "accepted_to_dequeue_ms")
+        # 29th sorted sample is p95 for n=30; a rounded 40.000 must not make
+        # an actual 39.9996 look like a missed threshold (or vice versa).
+        for i in (27, 28, 29):
+            samples[i] = {"index": i, "op": batch.OPS[i], **batch.check_response(
+                {"status": 200, "timing": self.timing_wire(a=1., b=1., queue=36.9996, after=1.)})}
+        result = batch.burst_summary(samples, 12.0)
+        self.assertEqual(result["overall"]["dispatch_ms"]["p95_ms"], 40.0)
+        self.assertTrue(result["target_dispatch_p95_below_40_ms"])
+        samples[0]["index"] = 5
+        with self.assertRaises(AssertionError):
+            batch.burst_summary(samples, 12.0)
+
+    def test_stdout_hierarchy_parsing_never_uses_device_disk(self):
+        xml = "<?xml version='1.0'?><hierarchy><node resource-id='test:id/x' text='ephemeral'/></hierarchy>UI hierchary dumped to: /dev/stdout"
+        with patch.object(batch.ui, "adb", return_value=xml) as adb, patch.object(batch.ui, "hierarchy", side_effect=AssertionError("disk helper must not run")):
+            tree = batch.memory_hierarchy()
+        self.assertEqual(tree.tag, "hierarchy")
+        self.assertEqual(adb.call_args.args[-1], "/dev/stdout")
+        with patch.object(batch.ui, "adb", return_value="ERROR"):
+            with self.assertRaises(AssertionError):
+                batch.memory_hierarchy()
+
+    def test_visible_token_flag_fails_safe_without_printing_or_disk_dump(self):
+        node = ET.Element("node")
+        batch.SENSITIVE_VISIBLE = False
+        try:
+            with patch.object(batch.ui, "scroll_settings_to", return_value=node), patch.object(batch.ui, "tap"), \
+                 patch.object(batch, "memory_scroll_to", side_effect=AssertionError("unavailable")), \
+                 patch.object(batch.ui, "hierarchy", side_effect=AssertionError("must not run")):
+                with self.assertRaises(AssertionError):
+                    batch.issue_read_token_in_memory()
+            self.assertTrue(batch.SENSITIVE_VISIBLE)
+        finally:
+            batch.SENSITIVE_VISIBLE = False
+
+    def test_screenshot_load_requires_real_successful_host_interval_overlap(self):
+        load = batch.ScreenshotLoad("synthetic-not-a-token")
+        load.intervals = [(100, 130), (150, 170)]
+        with patch.object(load.thread, "join"), patch.object(load.thread, "is_alive", return_value=False):
+            report = load.finish(120, 140)
+        self.assertEqual(report["successful_requests_overlapping_burst"], 1)
+        with patch.object(load.thread, "join"), patch.object(load.thread, "is_alive", return_value=False):
+            with self.assertRaises(AssertionError):
+                load.finish(131, 149)
+
     def test_hmac_is_over_exact_string_args_and_not_a_secret_echo(self):
         dummy = "nonsecret-test-fixture"
         msg = json.loads(batch.envelope(dummy, "fixture-id", "evaluate", {"js": "1+1"}))

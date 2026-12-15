@@ -14,6 +14,8 @@ import org.json.JSONObject
  * the exact decoded signed string: it is verified before it is parsed and is
  * never serialized again. Legacy object args retain the old org.json
  * pre-verification canonicalization for compatibility, which is not portable.
+ * Rare legacy org.json extensions and primitive coercions use the previous
+ * non-reflective org.json parser; they never alter the signed args string.
  */
 internal object RelayEnvelopeParser {
     private const val MAX_DEPTH = 128
@@ -27,30 +29,64 @@ internal object RelayEnvelopeParser {
         val signature: String,
     )
 
-    fun parseEnvelope(raw: String): Envelope? = runCatching {
-        require(withinDepth(raw))
+    fun parseEnvelope(raw: String): Envelope? {
+        if (!withinDepth(raw)) return null
+        // Kotlinx is the ordinary strict-JSON path. The previous Android parser
+        // accepted additional legacy JSON syntax; preserve it with a fallback.
+        return runCatching { parseStandardEnvelope(raw) }.getOrNull() ?: legacyEnvelope(raw)
+    }
+
+    private fun parseStandardEnvelope(raw: String): Envelope? {
         val outer = json.parseToJsonElement(raw) as? JsonObject ?: return null
+        // Historical optString/optLong also coerced unusual non-string id/op/sig
+        // and non-integer timestamp values. Delegate those cases to the former
+        // parser rather than silently changing what is authenticated.
+        for (name in listOf("id", "op", "sig")) {
+            val value = outer[name]
+            if (value != null && value !is JsonNull && (value !is JsonPrimitive || !value.isString)) {
+                return legacyEnvelope(raw)
+            }
+        }
+        val timestamp = outer["ts"]
+        if (timestamp != null && timestamp !is JsonNull &&
+            (timestamp !is JsonPrimitive || timestamp.isString || timestamp.content.toLongOrNull() == null)) {
+            return legacyEnvelope(raw)
+        }
         val value = outer["args"]
         val args = when (value) {
             null, JsonNull -> "{}"
             is JsonPrimitive -> if (value.isString) value.content else null
-            // The legacy mode signed Android org.json's normalized object, not
-            // the original JSON bytes. Keep that historical representation.
+            // Legacy mode signed Android org.json's normalized object, not the
+            // original JSON bytes. Keep that historical representation.
             is JsonObject -> (JSONObject(raw).opt("args") as? JSONObject)?.toString()
             else -> null
         }
-        val timestampText = primitive(outer["ts"])
-        val timestamp = timestampText.toLongOrNull()
-            ?: timestampText.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
-            ?: 0L
-        Envelope(primitive(outer["id"]), timestamp, primitive(outer["op"]), args, primitive(outer["sig"]))
+        return Envelope(primitive(outer["id"]), primitive(timestamp).toLongOrNull() ?: 0L,
+            primitive(outer["op"]), args, primitive(outer["sig"]))
+    }
+
+    private fun legacyEnvelope(raw: String): Envelope? = runCatching {
+        val outer = JSONObject(raw)
+        val value = outer.opt("args")
+        val args = when (value) {
+            is String -> value
+            is JSONObject -> value.toString() // legacy object representation before HMAC
+            null, JSONObject.NULL -> "{}"
+            else -> null
+        }
+        Envelope(outer.optString("id"), outer.optLong("ts"), outer.optString("op"), args, outer.optString("sig"))
     }.getOrNull()
 
-    fun parseVerifiedArgs(argsJson: String): JSONObject? = runCatching {
-        require(withinDepth(argsJson))
-        val parsed = json.parseToJsonElement(argsJson) as? JsonObject ?: return null
-        toOrg(parsed) as JSONObject
-    }.getOrNull()
+    fun parseVerifiedArgs(argsJson: String): JSONObject? {
+        if (!withinDepth(argsJson)) return null
+        val standard = runCatching {
+            val parsed = json.parseToJsonElement(argsJson) as? JsonObject ?: return@runCatching null
+            toOrg(parsed) as JSONObject
+        }.getOrNull()
+        // Fallback retains legacy Android org.json grammar after HMAC succeeds;
+        // the exact signed argsJson is never serialized or modified.
+        return standard ?: runCatching { JSONObject(argsJson) }.getOrNull()
+    }
 
     private fun primitive(value: JsonElement?): String =
         if (value is JsonPrimitive && value !is JsonNull) value.content else ""

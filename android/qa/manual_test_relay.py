@@ -29,6 +29,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from fake_device_relay_e2e import envelope, sign
+from emulator_relay_batch import OPS, WARMUPS, args_for, burst_summary, check_response
 
 FIXTURE = """<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GF isolated fixture</title><body><h1>Isolated test page</h1><p>No account or private information.</p>
@@ -228,34 +229,40 @@ async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
     if check.get("status") != 200 or check.get("result", {}).get("result") is not True:
         raise RuntimeError("fixture location was not confirmed")
 
-    ops = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+    def timing_for(response: dict) -> dict:
+        try:
+            return check_response(response)
+        except AssertionError:
+            raise RuntimeError("operation or split device timing unavailable") from None
+
+    async def measure_one(label: str, op: str) -> dict:
+        ident = f"latency-{nonce}-{label}"
+        await send_command(ident, op, args_for(op))
+        reply = await response_for({ident})
+        return {"op": op, **timing_for(reply)}
+
+    # The functional sequence already ran: this first sample is NOT process-cold.
+    first_sample = await measure_one("first-after-fixture", "health")
+    warmups = [await measure_one(f"warm-{i}", op) for i, op in enumerate(WARMUPS)]
     pending = {}
     first = time.perf_counter_ns()
-    for i, op in enumerate(ops):
+    for i, op in enumerate(OPS):
         ident = f"latency-{nonce}-{i}"
-        arguments = ({"js": "1+1"} if op == "evaluate" else
-                     {"quality": 45, "maxWidth": 320, "fullPage": False} if op == "screenshot" else {})
-        pending[ident] = (op, time.perf_counter_ns())
-        await send_command(ident, op, arguments)
+        pending[ident] = (i, op, time.perf_counter_ns())
+        await send_command(ident, op, args_for(op))
     samples = []
     while pending:
         response = await response_for(set(pending))
-        op, sent_at = pending.pop(response["id"])
+        index, op, sent_at = pending.pop(response["id"])
         elapsed = (time.perf_counter_ns() - sent_at) / 1_000_000
-        timing = response.get("timing")
-        if response.get("status") != 200 or not isinstance(timing, dict) or timing.get("clock") != "monotonic_on_device":
-            raise RuntimeError("operation or device timing missing")
-        dispatch, execution = timing.get("received_to_operation_start_ms"), timing.get("operation_execution_ms")
-        if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or not all(math.isfinite(x) and x >= 0 for x in (dispatch, execution)):
-            raise RuntimeError("invalid device timing")
-        samples.append({"op": op, "dispatch_ms": float(dispatch), "execution_ms": float(execution), "e2e_ms": elapsed})
+        samples.append({"index": index, "op": op, **timing_for(response), "e2e_ms": elapsed})
     batch_total = (time.perf_counter_ns() - first) / 1_000_000
-    per_op = {}
+    try:
+        burst = burst_summary(samples, batch_total)
+    except AssertionError:
+        raise RuntimeError("batch count or FIFO ordering invalid") from None
     for op in ("health", "tabs", "evaluate", "screenshot"):
-        subset = [s for s in samples if s["op"] == op]
-        per_op[op] = {"dispatch": latency_stats([s["dispatch_ms"] for s in subset]),
-                      "execution": latency_stats([s["execution_ms"] for s in subset]),
-                      "e2e": latency_stats([s["e2e_ms"] for s in subset])}
+        burst["per_op"][op]["e2e_ms"] = latency_stats([s["e2e_ms"] for s in samples if s["op"] == op])
 
     # The separate screenshot E2E series avoids judging a per-screenshot target
     # from only one sample or conflating it with burst queue wait.
@@ -272,11 +279,14 @@ async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
         screenshots.append(elapsed)
     e2e = latency_stats(screenshots)
     return {"status": "MEASURED", "scope": "user-run isolated relay and real network; not production relay",
-            "dispatch_definition": "device onMessage entry to operation start, excluding network",
+            "dispatch_definition": "device complete-message onMessage entry to operation start; accepted-to-start includes serial queue wait, excluding network",
+            "first_sample_definition": "first command after fixture checks; not process-cold",
             "e2e_definition": "test relay send to complete response, including network and execution",
+            "first_after_fixture": first_sample, "five_warmups_excluded": warmups,
             "batch_count": len(samples), "batch_total_ms": round(batch_total, 3),
-            "all_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
-            "per_op": per_op, "sequential_screenshot_e2e": e2e,
+            "all_dispatch_below_60_ms": burst["target_all_dispatch_below_60_ms"],
+            "burst": burst, "independent_screenshot_load": "NOT MEASURED",
+            "sequential_screenshot_e2e": e2e,
             "screenshot_e2e_p50_below_500_ms": statistics.median(screenshots) < 500}
 
 
@@ -510,7 +520,7 @@ def main():
     parser.add_argument("--relay-url-file", type=Path)
     parser.add_argument("--port", type=int, default=9881)
     parser.add_argument("--monitor-only", action="store_true", help="observe origin heartbeats and disconnect; send no test commands")
-    parser.add_argument("--latency-benchmark", action="store_true", help="after the fixture sequence, run a 30-command burst and ten sequential screenshots")
+    parser.add_argument("--latency-benchmark", action="store_true", help="after fixture checks, run five excluded warm-ups, a 30-command burst and ten sequential screenshots")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))

@@ -190,8 +190,12 @@ async def synthetic_latency_check() -> None:
                 result = {"image_b64": "/9j/2Q=="}
             answer = {"type": "response", "id": request["id"], "status": 200, "result": result}
             if not self.missing_timing:
-                answer["timing"] = {"clock": "monotonic_on_device", "received_to_operation_start_ms": 2.0,
-                                    "operation_execution_ms": 4.0}
+                answer["timing"] = {"clock": "monotonic_on_device",
+                                    "received_to_processing_start_ms": .2, "processing_start_to_accepted_ms": .3,
+                                    "received_to_accepted_ms": .5, "accepted_to_dequeued_ms": 1.,
+                                    "dequeued_to_operation_start_ms": .5, "accepted_to_operation_start_ms": 1.5,
+                                    "received_to_operation_start_ms": 2., "operation_execution_ms": 4.,
+                                    "receive_callback_on_main_thread": False, "acceptance_worker_on_main_thread": False}
             await self.replies.put(json.dumps(answer))
 
         async def recv(self):
@@ -202,9 +206,13 @@ async def synthetic_latency_check() -> None:
     result = await measure_relay_latency(peer, "synthetic-only-key", url)
     assert result["status"] == "MEASURED" and result["batch_count"] == 30
     assert result["all_dispatch_below_60_ms"] is True
-    assert result["per_op"]["screenshot"]["dispatch"]["n"] == 7
+    assert result["burst"]["per_op"]["screenshot"]["dispatch_ms"]["n"] == 7
+    assert len(result["five_warmups_excluded"]) == 5
+    assert result["burst"]["target_receive_to_accepted_all_below_10_ms"] is True
+    assert result["burst"]["target_dispatch_p95_below_40_ms"] is True
+    assert result["independent_screenshot_load"] == "NOT MEASURED"
     assert result["sequential_screenshot_e2e"]["n"] == 10
-    assert len(peer.sent) == 41 and "synthetic-only-key" not in json.dumps(result) and url not in json.dumps(result)
+    assert len(peer.sent) == 47 and "synthetic-only-key" not in json.dumps(result) and url not in json.dumps(result)
     bad = FakeSocket(wrong_fixture=True)
     try:
         await measure_relay_latency(bad, "synthetic-only-key", url)
@@ -216,7 +224,7 @@ async def synthetic_latency_check() -> None:
         await measure_relay_latency(no_timing, "synthetic-only-key", url)
         raise AssertionError("missing timing accepted")
     except RuntimeError:
-        assert len(no_timing.sent) == 31  # no automatic retries
+        assert len(no_timing.sent) == 2  # fixture control and first timed command; no retry
 
 
 def main() -> None:

@@ -204,7 +204,9 @@ class RelayClientTest {
         Fixture(CoreLogicTest.FakeEngine(), inboundObserver = { workerNames.offer(it) }).use { f ->
             f.send("thread-check", "health")
             val timing = f.response("thread-check").getJSONObject("timing")
-            assertEquals("GF-Relay-Receive", workerNames.poll(10, TimeUnit.SECONDS))
+            val workerName = workerNames.poll(10, TimeUnit.SECONDS)
+            assertTrue("Acceptance must use the dedicated worker", workerName != null &&
+                (workerName == "GF-Relay-Receive" || workerName.startsWith("GF-Relay-Receive @coroutine#")))
             assertFalse(timing.getBoolean("receive_callback_on_main_thread"))
             assertFalse(timing.getBoolean("acceptance_worker_on_main_thread"))
             assertEquals(timing.getDouble("received_to_accepted_ms") + timing.getDouble("accepted_to_operation_start_ms"),

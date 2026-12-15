@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""30-command signed WSS batch against the real Android RelayClient on a CI emulator.
+"""Cold + two 30-command signed WSS bursts on a CI Android emulator.
 
 CI-only APK has a separate application ID and trusts a one-run CA only for
 localhost. Both web fixture and WSS server bind to the runner's loopback, and
@@ -29,7 +29,19 @@ import emulator_ui_smoke as ui
 PACKAGE = "com.gfbrowser.cibench"
 RESULTS = Path("android/qa/results")
 OPS = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+WARMUPS = ["health", "tabs", "evaluate", "screenshot", "health"]
 STAGES: list[dict] = []  # Fixed stage names and booleans only; never credentials.
+SENSITIVE_VISIBLE = False  # On failure never dump a visible one-time token to disk.
+SEGMENT_FIELDS = {
+    "receive_to_processing_ms": "received_to_processing_start_ms",
+    "processing_to_accepted_ms": "processing_start_to_accepted_ms",
+    "receive_to_accepted_ms": "received_to_accepted_ms",
+    "accepted_to_dequeue_ms": "accepted_to_dequeued_ms",
+    "dequeue_to_start_ms": "dequeued_to_operation_start_ms",
+    "accepted_to_start_ms": "accepted_to_operation_start_ms",
+    "dispatch_ms": "received_to_operation_start_ms",
+    "execution_ms": "operation_execution_ms",
+}
 
 
 def args_for(op: str) -> dict:
@@ -67,17 +79,87 @@ def recv_response(connection, pending: set[str], timeout: float = 30) -> dict:
     raise AssertionError("A batch response was not received")
 
 
-def check_response(response: dict) -> tuple[float, float]:
+def check_response(response: dict) -> dict[str, float]:
     if response.get("status") != 200:
         raise AssertionError("A loopback relay operation was rejected (HTTP %s)" % response.get("status"))
     timing = response.get("timing")
     if not isinstance(timing, dict) or timing.get("clock") != "monotonic_on_device":
         raise AssertionError("On-device timing fields were not returned")
-    dispatch = timing.get("received_to_operation_start_ms")
-    execution = timing.get("operation_execution_ms")
-    if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or not all(math.isfinite(x) and x >= 0 for x in (dispatch, execution)):
-        raise AssertionError("Invalid on-device timing")
-    return float(dispatch), float(execution)
+    if timing.get("receive_callback_on_main_thread") is not False or timing.get("acceptance_worker_on_main_thread") is not False:
+        raise AssertionError("Background-thread controls are missing or reported main-thread work")
+    values = {}
+    for key, wire_name in SEGMENT_FIELDS.items():
+        value = timing.get(wire_name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise AssertionError("Invalid on-device timing segment")
+        values[key] = float(value)
+    for total, left, right in (
+        ("receive_to_accepted_ms", "receive_to_processing_ms", "processing_to_accepted_ms"),
+        ("accepted_to_start_ms", "accepted_to_dequeue_ms", "dequeue_to_start_ms"),
+        ("dispatch_ms", "receive_to_accepted_ms", "accepted_to_start_ms"),
+    ):
+        if not math.isclose(values[total], values[left] + values[right], rel_tol=1e-8, abs_tol=1e-6):
+            raise AssertionError("Timing segments do not add to their declared boundary")
+    return values
+
+
+def burst_summary(samples: list[dict], elapsed_ms: float) -> dict:
+    if len(samples) != 30 or [s["index"] for s in samples] != list(range(30)):
+        raise AssertionError("Exactly 30 FIFO burst samples are required")
+    if [s["op"] for s in samples] != OPS:
+        raise AssertionError("Burst operation order differs from the fixed workload")
+    metrics = {field: stats([sample[field] for sample in samples]) for field in SEGMENT_FIELDS}
+    per_op = {}
+    for op in ("health", "tabs", "evaluate", "screenshot"):
+        subset = [sample for sample in samples if sample["op"] == op]
+        per_op[op] = {field: stats([sample[field] for sample in subset]) for field in SEGMENT_FIELDS}
+    dispatch = sorted(sample["dispatch_ms"] for sample in samples)
+    p95 = dispatch[math.ceil(len(dispatch) * .95) - 1]
+    segments = ("receive_to_processing_ms", "processing_to_accepted_ms", "accepted_to_dequeue_ms", "dequeue_to_start_ms")
+    spikes = []
+    for sample in samples:
+        # Every sample at/over a threshold, not merely top-N or rounded values.
+        if sample["dispatch_ms"] >= 40 or sample["receive_to_accepted_ms"] >= 10:
+            largest = max(segments, key=lambda key: sample[key])
+            spikes.append({"index": sample["index"], "op": sample["op"],
+                           "dispatch_ms": sample["dispatch_ms"],
+                           "receive_to_accepted_ms": sample["receive_to_accepted_ms"],
+                           "largest_observed_segment": largest,
+                           "largest_observed_segment_ms": sample[largest]})
+    return {"sample_count": 30, "batch_total_ms": round(elapsed_ms, 3),
+            "target_receive_to_accepted_all_below_10_ms": all(s["receive_to_accepted_ms"] < 10 for s in samples),
+            "receive_to_accepted_at_or_above_10_count": sum(s["receive_to_accepted_ms"] >= 10 for s in samples),
+            "target_all_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
+            "dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in samples),
+            "target_dispatch_p95_below_40_ms": p95 < 40,
+            "overall": metrics, "per_op": per_op, "spikes_at_40_dispatch_or_10_acceptance": spikes,
+            "samples": samples}
+
+
+def send_one(connection, key: str, identifier: str, op: str) -> dict:
+    connection.send(envelope(key, identifier, op, args_for(op)))
+    return {"op": op, **check_response(recv_response(connection, {identifier}))}
+
+
+def warmup(connection, key: str, label: str) -> list[dict]:
+    # Exactly five are stored separately and excluded from burst statistics.
+    return [send_one(connection, key, f"{label}-warm-{i}", op) for i, op in enumerate(WARMUPS)]
+
+
+def run_burst(connection, key: str, label: str) -> tuple[dict, int, int]:
+    outstanding = {}
+    started = time.perf_counter_ns()
+    for index, op in enumerate(OPS):
+        ident = f"{label}-batch-{index}"
+        outstanding[ident] = (index, op)
+        connection.send(envelope(key, ident, op, args_for(op)))
+    samples = []
+    while outstanding:
+        response = recv_response(connection, set(outstanding))
+        index, op = outstanding.pop(response["id"])
+        samples.append({"index": index, "op": op, **check_response(response)})
+    finished = time.perf_counter_ns()
+    return burst_summary(samples, (finished - started) / 1_000_000), started, finished
 
 
 def verify_heartbeat(connection, key: str) -> None:
@@ -173,6 +255,107 @@ def sanitized_hierarchy(tree: ET.Element) -> ET.Element:
         node.text = None
         node.tail = None
     return tree
+
+
+def memory_hierarchy() -> ET.Element:
+    """stdout only; NEVER save a hierarchy while the one-time token is visible."""
+    raw = ui.adb("exec-out", "uiautomator", "dump", "--compressed", "/dev/stdout", timeout=45)
+    first, last = raw.find("<?xml"), raw.rfind("</hierarchy>")
+    if first < 0 or last < 0:
+        raise AssertionError("In-memory accessibility hierarchy unavailable")
+    try:
+        return ET.fromstring(raw[first:last + len("</hierarchy>")])
+    except ET.ParseError:
+        raise AssertionError("In-memory accessibility hierarchy invalid") from None
+
+
+def memory_scroll_to(name: str, direction: str) -> ET.Element:
+    if direction not in ("up", "down"):
+        raise ValueError("Invalid scroll direction")
+    for _ in range(9):
+        tree = memory_hierarchy()
+        node = ui.node_by_id(tree, name)
+        if node is not None:
+            return node
+        root = ui.node_by_id(tree, "settingsRoot")
+        if root is None:
+            raise AssertionError("Settings root unavailable during one-time token handling")
+        x1, y1, x2, y2 = ui.bounds(root)
+        x = (x1 + x2) // 2
+        top, bottom = y1 + (y2-y1)//4, y1 + (y2-y1)*4//5
+        start, end = (bottom, top) if direction == "down" else (top, bottom)
+        ui.adb("shell", "input", "swipe", str(x), str(start), str(x), str(end), "400")
+    raise AssertionError("Token control not visible in memory-only hierarchy")
+
+
+def issue_read_token_in_memory() -> str:
+    """CI-only scoped token: no token, image or hierarchy written to disk/logs."""
+    global SENSITIVE_VISIBLE
+    button = ui.scroll_settings_to("btnIssueToken")
+    SENSITIVE_VISIBLE = True  # Before the click: even partial UI failures fail safe.
+    ui.tap(button)
+    try:
+        output = memory_scroll_to("tokenOutput", "down")
+        values = re.findall(r"\babp_[A-Za-z0-9_-]{43}\b", output.get("text") or "")
+        if len(values) != 1:
+            raise AssertionError("One-time scoped token is unavailable or ambiguous")
+        token = values[0]
+        # This button overwrites the token with a redacted list of token labels.
+        ui.tap(memory_scroll_to("btnViewTokens", "up"))
+        cleared = memory_scroll_to("tokenOutput", "down")
+        if token in (cleared.get("text") or "") or re.search(r"\babp_[A-Za-z0-9_-]{43}\b", cleared.get("text") or ""):
+            raise AssertionError("One-time token remained visible")
+        SENSITIVE_VISIBLE = False
+        return token
+    except Exception:
+        # Callers must not switch to the filesystem-based hierarchy on failure.
+        raise
+
+
+class ScreenshotLoad:
+    """Independent local read-only HTTP screenshots; only durations are retained."""
+    def __init__(self, token: str):
+        self.token = token
+        self.stop = threading.Event()
+        self.ready = threading.Event()
+        self.intervals: list[tuple[int, int]] = []
+        self.error: str | None = None
+        self.thread = threading.Thread(target=self.run, name="gf-screenshot-load", daemon=True)
+
+    def run(self) -> None:
+        try:
+            while not self.stop.is_set():
+                started = time.perf_counter_ns()
+                status, body = ui.post_profile(self.token, "screenshot", args_for("screenshot"))
+                finished = time.perf_counter_ns()
+                image = body.get("image_b64")
+                if status != 200 or not isinstance(image, str) or not image.startswith("/9j/"):
+                    raise AssertionError("Independent screenshot load failed")
+                self.intervals.append((started, finished))
+                self.ready.set()
+                # Never retain the image beyond this request.
+                del image, body
+        except Exception as error:
+            self.error = type(error).__name__
+            self.ready.set()
+
+    def start(self) -> None:
+        self.thread.start()
+        if not self.ready.wait(30) or self.error or not self.intervals:
+            raise AssertionError("Independent screenshot load did not start")
+
+    def finish(self, burst_start: int, burst_end: int) -> dict:
+        self.stop.set()
+        self.thread.join(30)
+        if self.thread.is_alive() or self.error:
+            raise AssertionError("Independent screenshot load did not finish cleanly")
+        overlap = [(a, b) for a, b in self.intervals if a < burst_end and b > burst_start]
+        if not overlap:
+            raise AssertionError("No screenshot HTTP request overlapped the burst")
+        return {"source": "independent local loopback HTTP read-only token; screenshot JPEG responses discarded",
+                "completed_requests": len(self.intervals), "successful_requests_overlapping_burst": len(overlap),
+                "request_duration_ms": stats([(b-a)/1_000_000 for a, b in self.intervals]),
+                "overlap_scope": "host request intervals overlap the burst; not proof of exact main-thread execution overlap"}
 
 
 def bootstrap_startup_test(accepted, tls, key: str) -> None:
@@ -281,7 +464,9 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
 
 def run(apk: Path, cert: Path, key_file: Path) -> None:
     from websockets.sync.server import serve
+    global SENSITIVE_VISIBLE
     STAGES.clear()
+    SENSITIVE_VISIBLE = False
     if not apk.is_file() or not cert.is_file() or not key_file.is_file():
         raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
     if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
@@ -295,7 +480,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
 
     def handler(connection):
         accepted.put(connection)
-        finished.wait(240)
+        finished.wait(900)
 
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ui.Fixture)
     threading.Thread(target=web.serve_forever, daemon=True).start()
@@ -315,6 +500,14 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         ui.tap_id("navSettings")
         ui.tap(ui.wait_id("switchGfMode"))
         ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, "switchGfMode")) is not None and n.get("checked") == "true" else None), "benchmark GF mode")
+        read_token = issue_read_token_in_memory()
+        ui.adb("forward", "tcp:18787", "tcp:8787")
+        ui.health_available(True)
+        if ui.protected_status(read_token) != 200:
+            raise AssertionError("Scoped screenshot-load token was not accepted")
+        status, _ = ui.post_profile(read_token, "evaluate", {"js": "1+1"})
+        if status != 403:
+            raise AssertionError("Read-only token unexpectedly had evaluate authority")
         enter_settings_text("relayUrlInput", "wss://localhost:18999/device")
         enter_settings_text("relayKeyInput", ephemeral_hmac)
         ui.tap(ui.scroll_settings_to("btnSaveRelay"))
@@ -329,56 +522,56 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         ui.tap_id("navBrowse")
         ui.wait_url("/one")
         time.sleep(1)
-        for i, op in enumerate(("health", "tabs", "evaluate", "screenshot")):
-            ident = "warm-" + str(i)
-            connection.send(envelope(ephemeral_hmac, ident, op, args_for(op)))
-            check_response(recv_response(connection, {ident}))
+        # Cold means first WSS command after connection/heartbeat, NOT a fresh
+        # Android process. The first sample is separate from the five warm-ups.
+        cold = send_one(connection, ephemeral_hmac, "cold-first-command", "health")
+        idle_warmup = warmup(connection, ephemeral_hmac, "idle")
+        idle, _, _ = run_burst(connection, ephemeral_hmac, "idle")
 
-        # Burst all 30 on ONE persistent WSS connection, before awaiting replies.
-        outstanding: dict[str, str] = {}
-        start = time.perf_counter_ns()
-        for i, op in enumerate(OPS):
-            ident = "batch-" + str(i)
-            outstanding[ident] = op
-            connection.send(envelope(ephemeral_hmac, ident, op, args_for(op)))
-        samples: list[dict] = []
-        while outstanding:
-            response = recv_response(connection, set(outstanding))
-            ident = response["id"]
-            dispatch, execution = check_response(response)
-            samples.append({"op": outstanding.pop(ident), "dispatch_ms": dispatch, "execution_ms": execution})
-        total = (time.perf_counter_ns() - start) / 1_000_000.0
-        per_op = {}
-        for op in ("health", "tabs", "evaluate", "screenshot"):
-            filtered = [sample for sample in samples if sample["op"] == op]
-            per_op[op] = {"dispatch": stats([x["dispatch_ms"] for x in filtered]),
-                          "execution": stats([x["execution_ms"] for x in filtered])}
+        load = ScreenshotLoad(read_token)
+        try:
+            load.start()
+            loaded_warmup = warmup(connection, ephemeral_hmac, "loaded")
+            loaded, burst_start, burst_end = run_burst(connection, ephemeral_hmac, "loaded")
+            load_measurement = load.finish(burst_start, burst_end)
+        finally:
+            load.stop.set()
+            load.thread.join(30)
+        del read_token
 
-        # Also measure one-at-a-time screenshot round trips on the isolated local
-        # connection; this is NOT the real-relay E2E screenshot target.
+        # Sequential WSS screenshot round trips are a separate local control,
+        # not the real-relay screenshot E2E target.
         screenshot_e2e = []
         for i in range(10):
-            ident = "shot-" + str(i)
             before = time.perf_counter_ns()
-            connection.send(envelope(ephemeral_hmac, ident, "screenshot", args_for("screenshot")))
-            check_response(recv_response(connection, {ident}))
+            send_one(connection, ephemeral_hmac, "shot-" + str(i), "screenshot")
             screenshot_e2e.append((time.perf_counter_ns() - before) / 1_000_000.0)
         report = {
-            "scope": "isolated Android user emulator; signed non-debug CI-only localhost-CA APK, one loopback WSS connection",
+            "scope": "isolated Android user emulator; signed non-debug CI-only localhost-CA APK, persistent loopback WSS connection",
             "not_measured": ["production relay", "real network", "physical phone", "real-relay screenshot E2E"],
-            "dispatch_definition": "OkHttp onMessage callback entry (complete text message) to intended operation/engine invocation; includes signature, parsing, routing and serial queue wait; excludes network",
-            "execution_definition": "operation/engine invocation to its return, on the device monotonic clock",
-            "batch_definition": "host first send to final response for 30 messages sent without awaiting replies; includes local transfer and execution",
-            "sample_count": len(samples), "batch_total_ms": round(total, 3),
-            "target_all_dispatch_below_60_ms": all(x["dispatch_ms"] < 60 for x in samples),
-            "per_op": per_op, "local_screenshot_e2e": stats(screenshot_e2e), "samples": samples,
+            "cold_definition": "first WSS command after connection/heartbeat; app process and WebView already started; not a process-cold test",
+            "acceptance_definition": "complete-message onMessage entry to immediately before successful authenticated command queue insertion",
+            "dispatch_definition": "receive-to-accepted plus accepted-to-intended-operation/engine invocation; includes signature, parsing, routing and serial queue wait; excludes network",
+            "segments": {"receive_to_processing_ms": "callback entry to dedicated inbound worker start, includes inbox/scheduling wait",
+                         "processing_to_accepted_ms": "worker start through authentication/parsing/routing to successful acceptance",
+                         "accepted_to_dequeue_ms": "serial queue residence until command worker takes it",
+                         "dequeue_to_start_ms": "dequeue through authorization/routing to intended operation invocation; includes any scheduling",
+                         "execution_ms": "operation/engine invocation through return; excludes response serialization"},
+            "spike_definition": "every measured dispatch >=40 ms or receive-to-accepted >=10 ms; largest measured segment, not proven root cause",
+            "batch_definition": "host first send to final response; 30 frames sent without awaiting replies; includes local transfer/execution",
+            "cold_first_command": cold,
+            "idle_warmups_excluded": idle_warmup, "idle_burst": idle,
+            "screenshot_load_warmups_excluded": loaded_warmup, "screenshot_load_burst": loaded,
+            "screenshot_load": load_measurement, "local_screenshot_e2e": stats(screenshot_e2e),
             "real_relay": "PENDING (user-run)",
         }
         RESULTS.mkdir(parents=True, exist_ok=True)
         (RESULTS / "relay-batch.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print("PASS: authenticated 30-command real-Android WSS batch timing collected; 60 ms target all samples:",
-              report["target_all_dispatch_below_60_ms"], "(emulator loopback only)", flush=True)
-        print("MEASURE: batch total %.3f ms; per-op dispatch statistics in relay-batch.json" % total, flush=True)
+        print("PASS: cold, 5+30 idle and 5+30 screenshot-load signed WSS samples collected; emulator only", flush=True)
+        for label, sample in (("idle", idle), ("screenshot-load", loaded)):
+            print("MEASURE:", label, "accept<10 all=", sample["target_receive_to_accepted_all_below_10_ms"],
+                  "dispatch<60 all=", sample["target_all_dispatch_below_60_ms"],
+                  "dispatch p95<40=", sample["target_dispatch_p95_below_40_ms"], flush=True)
         bootstrap_startup_test(accepted, tls, ephemeral_hmac)
     except Exception as error:
         RESULTS.mkdir(parents=True, exist_ok=True)
@@ -392,11 +585,12 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             (RESULTS / "relay-failure-control.json").write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
         except Exception:
             pass
-        try:
-            tree = sanitized_hierarchy(ui.hierarchy())
-            (RESULTS / "relay-failure-hierarchy.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
-        except Exception:
-            pass
+        if not SENSITIVE_VISIBLE:
+            try:
+                tree = sanitized_hierarchy(ui.hierarchy())
+                (RESULTS / "relay-failure-hierarchy.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
+            except Exception:
+                pass
         raise
     finally:
         finished.set()
@@ -404,6 +598,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         web.shutdown()
         ui.adb("reverse", "--remove", "tcp:18765", check=False)
         ui.adb("reverse", "--remove", "tcp:18999", check=False)
+        ui.adb("forward", "--remove", "tcp:18787", check=False)
 
 
 def main() -> None:

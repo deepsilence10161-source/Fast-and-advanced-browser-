@@ -36,6 +36,18 @@ class RelayEnvelopeParserTest {
         assertNull(RelayEnvelopeParser.parseEnvelope("""{"args":[]}""")!!.argsJson)
     }
 
+    @Test fun legacyLenientSyntaxAndOptCoercionsUseOldParserWithoutChangingSignedArgs() {
+        val args = "{ 'js' : '1 + 1' }"
+        val raw = """{'id':7,'ts':'123','op':'evaluate','args':""" + JSONObject.quote(args) + """,'sig':'legacy'}"""
+        val before = JSONObject(raw)
+        val parsed = RelayEnvelopeParser.parseEnvelope(raw)!!
+        assertEquals(before.optString("id"), parsed.id)
+        assertEquals(before.optLong("ts"), parsed.timestamp)
+        assertEquals(args, parsed.argsJson)
+        assertEquals("1 + 1", RelayEnvelopeParser.parseVerifiedArgs(parsed.argsJson!!)!!.getString("js"))
+        assertEquals(args, parsed.argsJson)
+    }
+
     @Test fun malformedWrongShapeAndExcessiveNestingFailClosed() {
         assertNull(RelayEnvelopeParser.parseEnvelope("not JSON"))
         assertNull(RelayEnvelopeParser.parseEnvelope("[]"))
