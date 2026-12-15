@@ -5,6 +5,7 @@ import com.gfbrowser.core.AuthPrincipal
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.HmacEnvelope
 import com.gfbrowser.core.Json
+import com.gfbrowser.core.RelayUrlPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +54,7 @@ class RelayClient(
     val isConnected: Boolean get() = connected.get()
 
     fun start() {
+        require(RelayUrlPolicy.isAllowed(url)) { "Relay requires WSS without URL credentials." }
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
             var backoffMs = 1_000L
@@ -80,6 +82,7 @@ class RelayClient(
     }
 
     private fun dial(): Boolean {
+        if (!RelayUrlPolicy.isAllowed(url)) return false
         val request = Request.Builder().url(url).build()
         val latch = java.util.concurrent.CountDownLatch(1)
         val opened = AtomicBoolean(false)
@@ -187,7 +190,7 @@ class RelayClient(
     }
 
     private fun reply(webSocket: WebSocket, id: String, error: ApiError) {
-        val payload = Json.obj("type" to "response", "id" to id, "status" to error.status, "error" to error.error, "detail" to error.detail, "reason" to error.reason).toString()
+        val payload = Json.obj("type" to "response", "id" to id, "status" to error.status, "error" to error.error, "detail" to error.detail, "reason" to error.reason, "retry_after" to error.retryAfterSeconds).toString()
         runCatching { webSocket.send(payload) }
     }
 

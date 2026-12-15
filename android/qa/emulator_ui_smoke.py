@@ -11,6 +11,7 @@ import hashlib
 import http.server
 import json
 import re
+import statistics
 import subprocess
 import sys
 import threading
@@ -23,6 +24,7 @@ from pathlib import Path
 PACKAGE = "com.gfbrowser"
 RESULTS = Path("android/qa/results")
 REPORT: list[str] = []
+TEST_MASTER: str | None = None
 
 
 def command(*args: str, timeout: int = 30, check: bool = True) -> str:
@@ -191,14 +193,32 @@ def wait_status(token: str, expected: int, seconds: int = 20) -> None:
     raise AssertionError(f"Protected API did not return HTTP {expected}")
 
 
-def master_token_in_memory() -> str:
-    # This never prints or writes the preferences XML or token.
+def legacy_master_token_in_memory() -> str:
+    # The old installation's ephemeral emulator token is never printed or archived.
     xml = adb("exec-out", "run-as", PACKAGE, "cat", "shared_prefs/gf_browser.xml")
     root = ET.fromstring(xml)
     for child in root:
         if child.get("name") == "master_token" and child.text:
             return child.text
     raise AssertionError("Ephemeral emulator credential was not available")
+
+
+def master_token_in_memory() -> str:
+    if TEST_MASTER is None:
+        raise AssertionError("The upgrade credential fixture was not available")
+    return TEST_MASTER
+
+
+def assert_secrets_migrated(old_token: str) -> None:
+    # Compare only in memory; never emit preference XML, values, or their digests.
+    plain = adb("exec-out", "run-as", PACKAGE, "cat", "shared_prefs/gf_browser.xml")
+    root = ET.fromstring(plain)
+    legacy_keys = {child.get("name") for child in root}
+    if {"master_token", "backup_key", "relay_url", "relay_hmac"} & legacy_keys:
+        raise AssertionError("Legacy sensitive preference was not removed")
+    encrypted = adb("exec-out", "run-as", PACKAGE, "cat", "shared_prefs/gf_secure_secrets.xml")
+    if old_token in encrypted or old_token in plain:
+        raise AssertionError("A secret appeared in preference plaintext")
 
 
 def assert_touch_targets(names: list[str]) -> None:
@@ -265,6 +285,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 <p><label>Plain <input id='plain' type='text'></label></p>
 <p><label>Password <input id='password' type='password'></label></p>
 <p><label>Code <input id='otp' type='text' autocomplete='one-time-code'></label></p>
+<button id='clickOnce' onclick='window.gfClicks=(window.gfClicks||0)+1'>Count click</button>
 </body></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -277,30 +298,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 def run(apk: Path, previous_apk: Path | None) -> None:
+    global TEST_MASTER
     if "device" not in adb("get-state"):
         raise AssertionError("No Android emulator is connected")
     assert_contrast()
-    previous_fingerprint = None
-    if previous_apk is not None and previous_apk.is_file():
+    if previous_apk is None or not previous_apk.is_file():
+        raise AssertionError("Previous signed APK is required for the upgrade and encrypted-migration fixture")
+    if previous_apk.is_file():
         adb("install", "-r", str(previous_apk), timeout=120)
         adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
         adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
         wait_id("btnTabs", 60)
         # Compare only in memory; neither the token nor its digest is logged or stored.
-        previous_fingerprint = hashlib.sha256(master_token_in_memory().encode()).digest()
+        TEST_MASTER = legacy_master_token_in_memory()
     adb("install", "-r", str(apk), timeout=120)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1", check=False)
     adb("logcat", "-c")
     adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
     wait_id("homePage", 60)
-    if previous_fingerprint is not None:
-        after = hashlib.sha256(master_token_in_memory().encode()).digest()
-        if after != previous_fingerprint:
-            raise AssertionError("App-private preferences changed during in-place upgrade")
-        passed("पुराने APK के ऊपर हस्ताक्षर-संगत अद्यतन और ऐप की निजी सेटिंग सुरक्षित")
-    else:
-        REPORT.append("SKIP: पुराने APK का अद्यतन परीक्षण — पिछला निर्माण उपलब्ध नहीं था")
+    assert_secrets_migrated(master_token_in_memory())
+    passed("पुराने APK पर इन-प्लेस अद्यतन; पुराने गुप्त मान साधारण सेटिंग से हटे और एन्क्रिप्टेड भंडारण मौजूद है")
     wait_id("homeSearch")
     assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
     screenshot("01-home")
@@ -351,6 +369,7 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         health_available(True)
         token = master_token_in_memory()
         wait_status(token, 200)
+        passed("अद्यतन के बाद पुराने मुख्य टोकन से लोकल API प्रमाणीकरण सफल")
         tap_id("navBrowse")
         wait_url("/two")
         status, result = post_profile(token, "evaluate", {"js": "navigator.userAgent"})
@@ -371,6 +390,20 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value"})
         if status != 200 or result.get("result") != "sampletext":
             raise AssertionError("Ordinary input did not reach the WebView")
+        status, result = post_profile(token, "evaluate", {"js": "typeof window.GFBridge"})
+        if status != 200 or result.get("result") != "undefined":
+            raise AssertionError("Default-empty GFBridge was unexpectedly exposed")
+        status, _ = post_profile(token, "click", {"selector": "#clickOnce"})
+        if status != 200:
+            raise AssertionError("A real selector click failed")
+        status, result = post_profile(token, "evaluate", {"js": "window.gfClicks"})
+        if status != 200 or result.get("result") != 1:
+            raise AssertionError("Selector click was not executed exactly once")
+        for bad_ref in ["", ".", ".."]:
+            status, _ = post_profile(token, "file/push", {"fileRef": bad_ref, "chunk": "eA=="})
+            if status != 400:
+                raise AssertionError("Unsafe file reference was not rejected")
+        passed("डिफ़ॉल्ट GFBridge अनुपस्थित; चयनकर्ता क्लिक एक बार हुआ और असुरक्षित फ़ाइल संदर्भ रोके गए")
         paced_text = "0123456789abcdefghijABCDEFGHIJklmnopqrst"  # 40 harmless fixture characters
         status, _ = post_profile(token, "human/type", {"selector": "#plain", "text": paced_text, "clear": True})
         if status != 200:
@@ -392,6 +425,30 @@ def run(apk: Path, previous_apk: Path | None) -> None:
             if status != 403 or result.get("reason") != "credential_field_focused":
                 raise AssertionError("A targeted credential field was not blocked")
         passed("वास्तविक WebView में पासवर्ड/OTP लक्ष्य और फ़ोकस पर एजेंट लिखाई रोकी गई")
+        # Warm, end-to-end local measurements; not a real-phone performance claim.
+        for _ in range(2):
+            status, _ = post_profile(token, "screenshot", {"quality": 60, "maxWidth": 720})
+            if status != 200:
+                raise AssertionError("Screenshot warm-up failed")
+        screenshot_ms = []
+        for _ in range(10):
+            started = time.perf_counter()
+            status, _ = post_profile(token, "screenshot", {"quality": 60, "maxWidth": 720})
+            screenshot_ms.append(round((time.perf_counter() - started) * 1000, 3))
+            if status != 200:
+                raise AssertionError("Screenshot timing request failed")
+        health_ms = []
+        for _ in range(30):
+            started = time.perf_counter()
+            with urllib.request.urlopen("http://127.0.0.1:18787/health", timeout=5) as response:
+                json.load(response)
+            health_ms.append(round((time.perf_counter() - started) * 1000, 3))
+        benchmarks = {"environment": "isolated Android emulator, loopback end-to-end; not real device",
+                      "screenshot_ms": screenshot_ms, "screenshot_p50_ms": statistics.median(screenshot_ms),
+                      "health_http_ms": health_ms, "health_http_p50_ms": statistics.median(health_ms),
+                      "snapshot_cache_hit_ms": None}
+        (RESULTS / "benchmarks.json").write_text(json.dumps(benchmarks, indent=2) + "\n", encoding="utf-8")
+        REPORT.append("MEASURE: warm screenshot p50 {:.3f} ms; local health HTTP p50 {:.3f} ms (emulator only)".format(benchmarks["screenshot_p50_ms"], benchmarks["health_http_p50_ms"]))
         if node_by_id(hierarchy(), "navActivity") is None:
             adb("shell", "input", "keyevent", "4")
         tap_id("navActivity")

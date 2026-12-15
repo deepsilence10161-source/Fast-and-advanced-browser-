@@ -42,6 +42,9 @@ interface EngineBridge {
     suspend fun currentTitle(): String
     suspend fun pageText(): String
 
+    /** Synchronous focus check before agent input; implementations should fail closed. */
+    suspend fun credentialFieldFocused(): Boolean = false
+
     suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray
     suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray?
 

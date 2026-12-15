@@ -3,23 +3,33 @@ package com.gfbrowser
 import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.gfbrowser.core.AccessStore
 import com.gfbrowser.core.ActivityLog
 import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.AgentSitePolicy
+import com.gfbrowser.core.OriginPolicy
+import com.gfbrowser.core.RelayUrlPolicy
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.GfConfig
 import com.gfbrowser.core.KeyValueStore
 import com.gfbrowser.core.MetricsTracker
 import com.gfbrowser.core.RateLimiter
+import com.gfbrowser.core.SecretMigration
+import com.gfbrowser.core.SecretStore
 import com.gfbrowser.net.HttpApi
 import com.gfbrowser.net.RelayClient
 import com.gfbrowser.web.WebViewEngine
 import java.security.SecureRandom
+import org.json.JSONArray
 
 /** Process-wide singleton. Keeps the agent engine alive while any activity or service runs. */
+@Suppress("DEPRECATION")
 class GfApp : Application() {
     lateinit var prefs: SharedPreferences
+    private lateinit var secrets: SharedPreferences
     lateinit var activityLog: ActivityLog
     lateinit var state: AgentState
     lateinit var engine: WebViewEngine
@@ -29,8 +39,8 @@ class GfApp : Application() {
         private set
 
     val config: GfConfig get() = GfConfig(
-        relayUrl = prefs.getString(KEY_RELAY_URL, null)?.takeIf { it.isNotBlank() },
-        relayHmacKey = prefs.getString(KEY_RELAY_HMAC, null)?.takeIf { it.isNotBlank() },
+        relayUrl = relayUrl(),
+        relayHmacKey = relayHmacKey(),
     )
 
     private val store = object : KeyValueStore {
@@ -49,6 +59,19 @@ class GfApp : Application() {
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences("gf_browser", Context.MODE_PRIVATE)
+        val masterKey = MasterKey.Builder(this).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+        secrets = EncryptedSharedPreferences.create(
+            this,
+            "gf_secure_secrets",
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+        SecretMigration.migrate(
+            PreferencesSecretStore(prefs),
+            PreferencesSecretStore(secrets),
+            setOf(KEY_MASTER_TOKEN, KEY_BACKUP_KEY, KEY_RELAY_URL, KEY_RELAY_HMAC),
+        )
         ensureSecrets()
         activityLog = ActivityLog(this)
         state = AgentState(
@@ -67,21 +90,44 @@ class GfApp : Application() {
             metrics = MetricsTracker(),
             access = access,
             activity = activityLog,
+            sitePolicy = { agentSitePolicy() },
+            accessChanged = { updated ->
+                if (!prefs.edit().putString(KEY_ACCESS_TOKENS, updated.serialize()).commit()) {
+                    throw com.gfbrowser.core.ApiError.unavailable("Could not persist access-token fingerprints.")
+                }
+            },
         )
-        httpApi = HttpApi(layer) { prefs.getString(KEY_MASTER_TOKEN, "") ?: "" }
+        httpApi = HttpApi(layer) { masterToken() }
         initialised = true
         applyRuntimePreferences()
     }
 
     private fun ensureSecrets() {
-        if (prefs.getString(KEY_MASTER_TOKEN, null).isNullOrBlank()) {
+        if (secrets.getString(KEY_MASTER_TOKEN, null).isNullOrBlank()) {
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val token = "gf_" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-            prefs.edit().putString(KEY_MASTER_TOKEN, token).apply()
+            bytes.fill(0)
+            if (!secrets.edit().putString(KEY_MASTER_TOKEN, token).commit()) {
+                throw IllegalStateException("Secure secret storage is unavailable.")
+            }
         }
-        if (prefs.getString(KEY_BACKUP_KEY, null).isNullOrBlank()) {
+        if (secrets.getString(KEY_BACKUP_KEY, null).isNullOrBlank()) {
             val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            prefs.edit().putString(KEY_BACKUP_KEY, bytes.joinToString("") { b -> "%02x".format(b) }).apply()
+            val encoded = bytes.joinToString("") { b -> "%02x".format(b) }
+            bytes.fill(0)
+            if (!secrets.edit().putString(KEY_BACKUP_KEY, encoded).commit()) {
+                throw IllegalStateException("Secure secret storage is unavailable.")
+            }
+        }
+    }
+
+    private class PreferencesSecretStore(private val prefs: SharedPreferences) : SecretStore {
+        override fun read(key: String): String? = prefs.getString(key, null)
+        override fun write(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
+        override fun removeAll(keys: Set<String>): Boolean {
+            val editor = prefs.edit()
+            keys.forEach { editor.remove(it) }
+            return editor.commit()
         }
     }
 
@@ -90,9 +136,45 @@ class GfApp : Application() {
         prefs.edit().putString(KEY_ACCESS_TOKENS, layer.access.serialize()).apply()
     }
 
-    fun masterToken(): String = prefs.getString(KEY_MASTER_TOKEN, "") ?: ""
+    fun masterToken(): String = secrets.getString(KEY_MASTER_TOKEN, "") ?: ""
 
-    fun backupKeyHex(): String = prefs.getString(KEY_BACKUP_KEY, "") ?: ""
+    fun backupKeyHex(): String = secrets.getString(KEY_BACKUP_KEY, "") ?: ""
+
+    fun relayUrl(): String? = secrets.getString(KEY_RELAY_URL, null)?.takeIf { it.isNotBlank() }
+
+    fun relayHmacKey(): String? = secrets.getString(KEY_RELAY_HMAC, null)?.takeIf { it.isNotBlank() }
+
+    fun saveRelayCredentials(url: String?, key: String?) {
+        require((url == null && key == null) || (RelayUrlPolicy.isAllowed(url) && !key.isNullOrBlank())) {
+            "Relay configuration requires WSS without URL credentials."
+        }
+        if (!secrets.edit().putString(KEY_RELAY_URL, url).putString(KEY_RELAY_HMAC, key).commit()) {
+            throw IllegalStateException("Secure relay settings could not be saved.")
+        }
+    }
+
+    private fun readOrigins(key: String): Set<String> = runCatching {
+        val array = JSONArray(prefs.getString(key, "[]"))
+        (0 until array.length()).mapNotNull { OriginPolicy.configuredOrigin(array.optString(it)) }.toSet()
+    }.getOrDefault(emptySet())
+
+    fun agentSitePolicy(): AgentSitePolicy = AgentSitePolicy(
+        mode = prefs.getString(KEY_SITE_POLICY, "off") ?: "off",
+        allowedOrigins = readOrigins(KEY_SITE_ORIGINS),
+    )
+
+    fun bridgeOrigins(): Set<String> = readOrigins(KEY_BRIDGE_ORIGINS)
+
+    fun saveSecurityPolicies(mode: String, siteOrigins: Set<String>, bridgeOrigins: Set<String>) {
+        require(mode == "off" || mode == "allowlist")
+        require((siteOrigins + bridgeOrigins).all { OriginPolicy.configuredOrigin(it) == it })
+        if (!prefs.edit().putString(KEY_SITE_POLICY, mode)
+                .putString(KEY_SITE_ORIGINS, JSONArray(siteOrigins.sorted()).toString())
+                .putString(KEY_BRIDGE_ORIGINS, JSONArray(bridgeOrigins.sorted()).toString()).commit()) {
+            throw IllegalStateException("Security settings could not be saved.")
+        }
+        engine.refreshBridgeConfiguration()
+    }
 
     fun setGfModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_GF_MODE, enabled).apply()
@@ -106,10 +188,10 @@ class GfApp : Application() {
             if (!httpApi.isRunning) {
                 runCatching { httpApi.start("127.0.0.1", 8787) }
             }
-            val relayUrl = prefs.getString(KEY_RELAY_URL, null)
-            val relayKey = prefs.getString(KEY_RELAY_HMAC, null)
-            if (!relayUrl.isNullOrBlank() && !relayKey.isNullOrBlank() && relay == null) {
-                relay = RelayClient(layer, relayUrl, relayKey).also { it.start() }
+            val relayUrl = relayUrl()
+            val relayKey = relayHmacKey()
+            if (RelayUrlPolicy.isAllowed(relayUrl) && !relayKey.isNullOrBlank() && relay == null) {
+                relay = RelayClient(layer, requireNotNull(relayUrl), relayKey).also { it.start() }
             }
         } else {
             httpApi.stop()
@@ -133,6 +215,7 @@ class GfApp : Application() {
 
     fun relayStatus(): String = when {
         !state.gfMode -> "OFF"
+        relay == null && relayUrl() != null && !RelayUrlPolicy.isAllowed(relayUrl()) -> "invalid secure URL"
         relay == null -> "not configured"
         relay?.isConnected == true -> "connected"
         else -> "reconnecting"
@@ -145,6 +228,9 @@ class GfApp : Application() {
         const val KEY_GF_MODE = "gf_mode"
         const val KEY_RELAY_URL = "relay_url"
         const val KEY_RELAY_HMAC = "relay_hmac"
+        const val KEY_SITE_POLICY = "site_policy"
+        const val KEY_SITE_ORIGINS = "site_origins"
+        const val KEY_BRIDGE_ORIGINS = "bridge_origins"
     }
 }
 

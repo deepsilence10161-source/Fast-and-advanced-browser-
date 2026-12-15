@@ -11,6 +11,7 @@ class ApiError(
     fun toJsonObject(): String {
         val out = Json.obj("error" to error, "detail" to detail)
         if (reason != null) out.put("reason", reason)
+        if (retryAfterSeconds != null) out.put("retry_after", retryAfterSeconds)
         return out.toString()
     }
 

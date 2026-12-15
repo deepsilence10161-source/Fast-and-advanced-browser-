@@ -34,6 +34,8 @@ class CommandLayer(
     private val activity: ActivitySink = NullActivitySink,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val sleeper: suspend (Double) -> Unit = { delay(it.toLong()) },
+    private val sitePolicy: () -> AgentSitePolicy = { AgentSitePolicy() },
+    private val accessChanged: (AccessStore) -> Unit = {},
 ) {
     private val idCounter = AtomicLong(0L)
     private var humanizer = Humanizer(config)
@@ -53,6 +55,7 @@ class CommandLayer(
         try {
             requireAuth(path, principal)
             checkMode()
+            enforceSitePolicy(method, path, body, principal)
             val result = route(method, path, query, body, principal)
             finish(endpoint, started)
             return result
@@ -87,6 +90,30 @@ class CommandLayer(
     private fun checkMode() {
         if (!state.gfMode) throw ApiError.unavailable("GF Mode is OFF. Agent channels are disabled.")
         if (state.paused) throw ApiError.paused()
+    }
+
+    private suspend fun enforceSitePolicy(method: String, path: String, body: JSONObject?, principal: AuthPrincipal?) {
+        if (method != "POST" || principal?.scope == "read") return
+        val prefix = config.endpointProfiles
+        if (!path.startsWith("$prefix/")) return
+        val action = path.removePrefix(prefix)
+        val pageMutations = setOf("/goto", "/back", "/forward", "/reload", "/click", "/type", "/scroll", "/keyboard", "/select", "/check", "/hover", "/human/click", "/human/type", "/human/scroll", "/evaluate")
+        val target = when {
+            action == "/tabs" && Json.str(body, "action") == "open" -> Json.str(body, "url") ?: "about:blank"
+            action == "/goto" -> {
+                val url = Json.str(body, "url") ?: return
+                if (UrlPolicy.isWebUrl(url)) url else UrlPolicy.normalizeInput(url) ?: url
+            }
+            action in pageMutations -> engine.currentUrl()
+            else -> return // STOP, reads, and non-page operations stay available.
+        }
+        if (!sitePolicy().allows(target)) {
+            throw ApiError.forbidden("This origin is not in the agent site allowlist.", "site_not_allowed")
+        }
+    }
+
+    private fun requireMaster(principal: AuthPrincipal?) {
+        if (principal?.kind != "master") throw ApiError.forbidden("Only the master token may manage access tokens.", "master_required")
     }
 
     private fun authorize(principal: AuthPrincipal?, endpoint: String): String {
@@ -128,17 +155,22 @@ class CommandLayer(
 
         // --- master-only control ---
         if (path == "/v1/access" && method == "GET") {
+            requireMaster(principal)
             authorize(principal, "access_list")
             return mapOf("tokens" to access.list(clock()))
         }
         if (path == "/v1/access" && method == "POST") {
+            requireMaster(principal)
             authorize(principal, "access_issue")
             return issueAccess(body)
         }
         if (path == "/v1/access/revoke" && method == "POST") {
+            requireMaster(principal)
             authorize(principal, "access_revoke")
             val token = Json.str(body, "token") ?: throw ApiError.badRequest("token is required")
-            return mapOf("revoked" to access.revoke(token))
+            val revoked = access.revoke(token)
+            if (revoked) accessChanged(access)
+            return mapOf("revoked" to revoked)
         }
         if (path == "/v1/metrics" && method == "GET") {
             authorize(principal, "metrics")
@@ -233,7 +265,7 @@ class CommandLayer(
         if (state.intervention) {
             throw ApiError.intervention()
         }
-        if (state.passwordFieldFocused) {
+        if (state.passwordFieldFocused || engine.credentialFieldFocused()) {
             throw ApiError.forbidden(
                 "A password/OTP field is focused; this action is blocked.",
                 "credential_field_focused",
@@ -342,14 +374,7 @@ class CommandLayer(
     }
 
     private suspend fun type(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
-        authorizeAndBudget(principal, "type")
-        if (state.intervention) throw ApiError.intervention()
-        if (state.passwordFieldFocused) {
-            throw ApiError.forbidden(
-                "A password/OTP field is focused; this action is blocked.",
-                "credential_field_focused",
-            )
-        }
+        requireClean(principal, "type")
         val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
         val text = Json.str(body, "text") ?: ""
         val delayMs = Json.long(body, "perKeyDelayMs", 0L)
@@ -597,6 +622,7 @@ class CommandLayer(
         val raw = runCatching { Base64.getDecoder().decode(chunk) }.getOrElse { throw ApiError.badRequest("chunk must be base64") }
         if (raw.size > config.fileChunkMaxBytes) throw ApiError.payloadTooLarge("Chunk exceeds ${config.fileChunkMaxBytes} bytes.")
         val offset = Json.long(body, "offset", 0L)
+        if (offset < 0) throw ApiError.badRequest("offset must be non-negative")
         return engine.pushFile(fileRef, chunk, offset)
     }
 
@@ -604,6 +630,7 @@ class CommandLayer(
         authorize(principal, "file_pull")
         val fileRef = Json.str(body, "fileRef") ?: throw ApiError.badRequest("fileRef is required")
         val offset = Json.long(body, "offset", 0L)
+        if (offset < 0) throw ApiError.badRequest("offset must be non-negative")
         val length = Json.int(body, "length", config.fileChunkMaxBytes).coerceIn(1, config.fileChunkMaxBytes)
         return engine.pullFile(fileRef, offset, length)
     }
@@ -641,6 +668,7 @@ class CommandLayer(
         if (scope != "full" && scope != "read") throw ApiError.badRequest("scope must be 'full' or 'read'")
         if (ttlHours <= 0 || ttlHours > 720) throw ApiError.badRequest("ttlHours must be in (0, 720]")
         val issued = access.issue(label, scope, ttlHours, clock())
+        accessChanged(access)
         return linkedMapOf(
             "token" to issued.token,
             "label" to issued.label,

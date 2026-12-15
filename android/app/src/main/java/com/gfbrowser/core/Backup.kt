@@ -1,13 +1,14 @@
 package com.gfbrowser.core
 
 import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -103,47 +104,46 @@ object AbbBackup {
 
     fun verify(backup: File, key: ByteArray): VerifyResult {
         val plain = decrypt(backup, key)
-        return verifyZip(plain)
+        return try { verifyZip(plain) } finally { plain.fill(0) }
     }
 
-    /** Verifies every file hash, then writes into `profileDir` atomically via a sibling temp dir. */
+    /** Verifies before writing; decrypted ZIP bytes are never stored in a temporary ZIP. */
     fun restore(backup: File, key: ByteArray, profileDir: File): VerifyResult {
         val plain = decrypt(backup, key)
-        val result = verifyZip(plain)
-        val staging = File(profileDir.parentFile, ".${profileDir.name}.restore-${System.currentTimeMillis()}")
-        staging.deleteRecursively()
-        staging.mkdirs()
-        ZipFile(backupToTempZip(plain)).use { zip ->
-            for (entry in zip.entries()) {
-                if (entry.name == MANIFEST_NAME || entry.isDirectory) continue
-                val safe = safeMember(entry.name) ?: throw BackupError("The backup contains an unsafe path: ${entry.name}")
-                val target = File(staging, safe)
-                target.parentFile?.mkdirs()
-                zip.getInputStream(entry).use { input -> target.outputStream().use { output -> input.copyTo(output) } }
-            }
-        }
-        val rollback = File(profileDir.parentFile, ".${profileDir.name}.rollback-${System.currentTimeMillis()}")
-        rollback.deleteRecursively()
+        var staging: File? = null
         try {
-            if (profileDir.exists()) profileDir.renameTo(rollback)
-            if (!staging.renameTo(profileDir)) {
-                // Fall back to copy when rename fails across providers.
-                staging.copyRecursively(profileDir, overwrite = true)
-                staging.deleteRecursively()
+            val result = verifyZip(plain)
+            val stage = File(profileDir.parentFile, ".${profileDir.name}.restore-${System.currentTimeMillis()}")
+            staging = stage
+            stage.deleteRecursively()
+            if (!stage.mkdirs()) throw BackupError("Could not create restore staging directory.")
+            ZipInputStream(ByteArrayInputStream(plain)).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (entry.name != MANIFEST_NAME && !entry.isDirectory) {
+                        val safe = safeMember(entry.name) ?: throw BackupError("The backup contains an unsafe path.")
+                        val target = File(stage, safe)
+                        target.parentFile?.mkdirs()
+                        target.outputStream().use { output -> zip.copyTo(output) }
+                    }
+                    zip.closeEntry()
+                }
             }
+            val rollback = File(profileDir.parentFile, ".${profileDir.name}.rollback-${System.currentTimeMillis()}")
             rollback.deleteRecursively()
-        } catch (error: Exception) {
-            if (!profileDir.exists() && rollback.exists()) rollback.renameTo(profileDir)
-            throw BackupError("Restore failed: ${error.message}")
+            try {
+                if (profileDir.exists() && !profileDir.renameTo(rollback)) throw BackupError("Could not stage existing profile.")
+                if (!stage.renameTo(profileDir)) throw BackupError("Could not activate restored profile.")
+                rollback.deleteRecursively()
+            } catch (error: Exception) {
+                if (!profileDir.exists() && rollback.exists()) rollback.renameTo(profileDir)
+                throw BackupError("Restore failed; the previous profile was retained where possible.")
+            }
+            return result
+        } finally {
+            staging?.deleteRecursively()
+            plain.fill(0)
         }
-        return result
-    }
-
-    private fun backupToTempZip(plain: ByteArray): File {
-        val file = File.createTempFile("gf-abb-plain", ".zip")
-        file.writeBytes(plain)
-        file.deleteOnExit()
-        return file
     }
 
     private fun decrypt(backup: File, key: ByteArray): ByteArray {
@@ -166,31 +166,48 @@ object AbbBackup {
     }
 
     private fun verifyZip(plain: ByteArray): VerifyResult {
-        val temp = backupToTempZip(plain)
+        val entries = LinkedHashMap<String, ByteArray>()
         try {
-            ZipFile(temp).use { zip ->
-                val names = zip.entries().toList().map { it.name }
-                if (names.count { it == MANIFEST_NAME } != 1) throw BackupError("The backup manifest is missing or duplicated.")
-                val manifest = Json.parse(zip.getInputStream(zip.getEntry(MANIFEST_NAME)).readBytes().toString(Charsets.UTF_8))
-                if (Json.int(manifest, "version", -1) != 1) throw BackupError("The backup manifest has an unsupported format.")
-                val files = manifest.optJSONObject("files") ?: throw BackupError("The backup manifest has no file list.")
-                val expected = files.keys().asSequence().toSet()
-                val actual = names.filter { it != MANIFEST_NAME }.toSet()
-                if (expected != actual) throw BackupError("The backup file list does not match its manifest.")
-                for (name in expected) {
-                    val meta = files.getJSONObject(name)
-                    val bytes = zip.getInputStream(zip.getEntry(name)).use { it.readBytes() }
-                    val digest = sha256Hex(bytes)
-                    if (bytes.size.toLong() != meta.optLong("size", -1L) || digest != meta.optString("sha256")) {
-                        throw BackupError("Integrity verification failed for '$name'.")
+            var total = 0L
+            ZipInputStream(ByteArrayInputStream(plain)).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (entries.size >= 10_000 || entries.containsKey(entry.name) || safeMember(entry.name) == null || entry.isDirectory) {
+                        throw BackupError("The backup contains an unsafe or duplicated member.")
                     }
+                    val data = ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = zip.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > 512L * 1024 * 1024) throw BackupError("The backup expands beyond the safety limit.")
+                        data.write(buffer, 0, read)
+                    }
+                    entries[entry.name] = data.toByteArray()
+                    zip.closeEntry()
                 }
-                return VerifyResult(expected.size, Json.str(manifest, "created_at"), Json.str(manifest, "source_name"))
             }
+            val manifestBytes = entries[MANIFEST_NAME] ?: throw BackupError("The backup manifest is missing.")
+            val manifest = Json.parse(manifestBytes.toString(Charsets.UTF_8))
+            if (Json.int(manifest, "version", -1) != 1) throw BackupError("The backup manifest has an unsupported format.")
+            val files = manifest.optJSONObject("files") ?: throw BackupError("The backup manifest has no file list.")
+            val expected = files.keys().asSequence().toSet()
+            if (expected != entries.keys.filter { it != MANIFEST_NAME }.toSet()) throw BackupError("The backup file list does not match its manifest.")
+            for (name in expected) {
+                val meta = files.getJSONObject(name)
+                val bytes = entries[name] ?: throw BackupError("A backup member is missing.")
+                if (bytes.size.toLong() != meta.optLong("size", -1L) || sha256Hex(bytes) != meta.optString("sha256")) {
+                    throw BackupError("Backup integrity verification failed.")
+                }
+            }
+            return VerifyResult(expected.size, Json.str(manifest, "created_at"), Json.str(manifest, "source_name"))
         } catch (error: BackupError) {
             throw error
-        } catch (error: Exception) {
-            throw BackupError("The backup archive is damaged or invalid: ${error.message}")
+        } catch (_: Exception) {
+            throw BackupError("The backup archive is damaged or invalid.")
+        } finally {
+            entries.values.forEach { it.fill(0) }
         }
     }
 

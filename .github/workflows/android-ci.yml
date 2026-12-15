@@ -39,7 +39,11 @@ jobs:
           echo "sdk.dir=$SDK" > local.properties
           SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" "platforms;android-37" "build-tools;36.0.0" "platform-tools" 2>&1 | tail -3
+          "$SDKM" "build-tools;36.0.0" "platform-tools" > /dev/null
+          if [ ! -f "$SDK/platforms/android-37/android.jar" ]; then
+            "$SDKM" "platforms;android-37" > /dev/null
+          fi
+          test -f "$SDK/platforms/android-37/android.jar"
 
       - name: Stage legacy debug signer outside the checkout
         id: stage_debug
@@ -107,7 +111,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [35, 37]
+        # API 37 system images are not presently offered by this emulator action.
+        api: [35, 36]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

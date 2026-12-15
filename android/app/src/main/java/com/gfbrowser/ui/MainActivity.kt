@@ -22,6 +22,8 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.TextUtils
+import android.text.method.TransformationMethod
+import android.view.WindowManager
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -47,6 +49,8 @@ import com.gfbrowser.core.AbbBackup
 import com.gfbrowser.core.ActivityEvent
 import com.gfbrowser.core.ActivityKinds
 import com.gfbrowser.core.UrlPolicy
+import com.gfbrowser.core.OriginPolicy
+import com.gfbrowser.core.RelayUrlPolicy
 import com.gfbrowser.service.GfModeService
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -117,6 +121,8 @@ class MainActivity : AppCompatActivity() {
         app = application as GfApp
         setContentView(R.layout.activity_main)
         bindViews()
+        relayUrlInput.transformationMethod = HiddenTextTransformation
+        relayKeyInput.transformationMethod = HiddenTextTransformation
         applyGfWindowInsets(findViewById(R.id.mainRoot)) { keyboardVisible ->
             navBar.visibility = if (keyboardVisible) View.GONE else View.VISIBLE
         }
@@ -389,6 +395,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTab(index: Int) {
         currentTab = index.coerceIn(0, 2)
+        if (currentTab == 2) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         browserRoot.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
         activityRoot.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
         settingsRoot.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
@@ -562,14 +570,38 @@ class MainActivity : AppCompatActivity() {
             if (checked != app.state.gfMode) setGfMode(checked)
         }
         findViewById<Button>(R.id.btnCopyToken).setOnClickListener {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = ClipData.newPlainText("gf-master-token", app.masterToken())
-            if (Build.VERSION.SDK_INT >= 33) {
-                clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+            fun copyMaster() {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText("gf-master-token", app.masterToken())
+                if (Build.VERSION.SDK_INT >= 33) {
+                    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+                }
+                clipboard.setPrimaryClip(clip)
+                tokenOutput.text = "मुख्य टोकन कॉपी हुआ। इसे किसी अनजान व्यक्ति से साझा न करें।"
+                toast("मुख्य टोकन कॉपी हुआ।")
             }
-            clipboard.setPrimaryClip(clip)
-            tokenOutput.text = "मुख्य टोकन कॉपी हुआ। इसे किसी अनजान व्यक्ति से साझा न करें।"
-            toast("मुख्य टोकन कॉपी हुआ।")
+            if (app.prefs.getBoolean("master_token_revealed_v12", false)) {
+                copyMaster()
+            } else {
+                val secretView = TextView(this).apply {
+                    text = app.masterToken()
+                    setTextIsSelectable(true)
+                    setPadding(dp(24), dp(16), dp(24), dp(16))
+                }
+                val dialog = AlertDialog.Builder(this)
+                    .setTitle("मुख्य टोकन — एक बार दिखेगा")
+                    .setMessage("इसे सुरक्षित रखें। बाद में यह बटन केवल कॉपी करेगा।")
+                    .setView(secretView)
+                    .setPositiveButton("कॉपी करें") { _, _ -> copyMaster() }
+                    .setNegativeButton("बंद करें", null)
+                    .create()
+                dialog.setOnDismissListener {
+                    secretView.text = ""
+                    app.prefs.edit().putBoolean("master_token_revealed_v12", true).apply()
+                }
+                dialog.setOnShowListener { dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+                dialog.show()
+            }
         }
         findViewById<Button>(R.id.btnIssueToken).setOnClickListener {
             val issued = app.layer.access.issue("device", "read", 24.0)
@@ -585,8 +617,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnSaveRelay).setOnClickListener {
             val url = relayUrlInput.text.toString().trim()
             val key = relayKeyInput.text.toString().trim()
-            val uri = runCatching { Uri.parse(url) }.getOrNull()
-            if (url.isNotEmpty() && (uri?.scheme?.lowercase() != "wss" || uri?.host.isNullOrBlank() || uri?.userInfo != null)) {
+            if (url.isNotEmpty() && !RelayUrlPolicy.isAllowed(url)) {
                 relayUrlInput.error = "मान्य wss:// पता लिखें"
                 return@setOnClickListener
             }
@@ -594,15 +625,30 @@ class MainActivity : AppCompatActivity() {
                 toast("रिले पता और गुप्त कुंजी दोनों लिखें, या दोनों खाली रखें।")
                 return@setOnClickListener
             }
-            app.prefs.edit()
-                .putString(GfApp.KEY_RELAY_URL, url.ifBlank { null })
-                .putString(GfApp.KEY_RELAY_HMAC, key.ifBlank { null })
-                .apply()
+            if (runCatching { app.saveRelayCredentials(url.ifBlank { null }, key.ifBlank { null }) }.isFailure) {
+                toast("रिले सेटिंग्स सुरक्षित रूप से सहेजी नहीं जा सकीं।")
+                return@setOnClickListener
+            }
             app.stopRelay()
             app.applyRuntimePreferences()
             hideKeyboard()
             toast("रिले सेटिंग्स सहेजी गईं।")
             refreshSettings()
+        }
+        findViewById<Button>(R.id.btnSaveSitePolicy).setOnClickListener {
+            val site = OriginPolicy.parseLines(findViewById<EditText>(R.id.siteOriginsInput).text.toString())
+            val bridge = OriginPolicy.parseLines(findViewById<EditText>(R.id.bridgeOriginsInput).text.toString())
+            if (site == null || bridge == null) {
+                toast("साइट origin अमान्य है; केवल http/https origin लिखें।")
+                return@setOnClickListener
+            }
+            val mode = if (findViewById<SwitchMaterial>(R.id.switchSitePolicy).isChecked) "allowlist" else "off"
+            if (runCatching { app.saveSecurityPolicies(mode, site, bridge) }.isFailure) {
+                toast("सुरक्षा सेटिंग्स नहीं सहेजी जा सकीं।")
+                return@setOnClickListener
+            }
+            hideKeyboard()
+            toast("साइट सुरक्षा सहेजी गई; GFBridge के लिए पृष्ठ फिर खोलें।")
         }
         findViewById<Button>(R.id.btnBackupNow).setOnClickListener { runBackup() }
         findViewById<Button>(R.id.btnRestoreBackup).setOnClickListener { runRestore() }
@@ -645,8 +691,13 @@ class MainActivity : AppCompatActivity() {
             else -> "जुड़ने का प्रयास"
         }
         connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay\nमुख्य टोकन: डिवाइस पर उपलब्ध"
-        relayUrlInput.setText(app.prefs.getString(GfApp.KEY_RELAY_URL, "") ?: "")
-        relayKeyInput.setText(app.prefs.getString(GfApp.KEY_RELAY_HMAC, "") ?: "")
+        // Never render or repopulate saved relay credentials. Blank/blank removes them.
+        relayUrlInput.setText("")
+        relayKeyInput.setText("")
+        relayUrlInput.hint = if (app.relayUrl() == null) "सुरक्षित पता यहाँ लिखें" else "•••••••• (सहेजा गया)"
+        findViewById<SwitchMaterial>(R.id.switchSitePolicy).isChecked = app.agentSitePolicy().mode == "allowlist"
+        findViewById<EditText>(R.id.siteOriginsInput).setText(app.agentSitePolicy().allowedOrigins.sorted().joinToString("\n"))
+        findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
         val backups = backupDir().listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
         backupInfo.text = if (backups.isEmpty()) "अभी कोई संग्रह नहीं है।"
         else backups.take(3).joinToString("\n") { "${it.name} · ${it.length() / 1024} KB" }
@@ -745,4 +796,9 @@ class MainActivity : AppCompatActivity() {
             super.onBackPressed()
         }
     }
+}
+
+private object HiddenTextTransformation : TransformationMethod {
+    override fun getTransformation(source: CharSequence?, view: View?): CharSequence = "•".repeat(source?.length ?: 0)
+    override fun onFocusChanged(view: View?, sourceText: CharSequence?, focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) = Unit
 }

@@ -16,6 +16,7 @@ import com.gfbrowser.core.RateLimiter
 import com.gfbrowser.core.UrlPolicy
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.AgentSitePolicy
 import com.gfbrowser.core.Json
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -196,7 +197,7 @@ class CoreLogicTest {
         override suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?> = mapOf("bytes" to 0, "eof" to true)
     }
 
-    private fun layer(engine: FakeEngine = FakeEngine(), state: AgentState = AgentState(gfMode = true)): CommandLayer =
+    private fun layer(engine: FakeEngine = FakeEngine(), state: AgentState = AgentState(gfMode = true), policy: AgentSitePolicy = AgentSitePolicy()): CommandLayer =
         CommandLayer(
             config = GfConfig(),
             engine = engine,
@@ -205,6 +206,7 @@ class CoreLogicTest {
             metrics = MetricsTracker(),
             access = AccessStore(),
             sleeper = { },
+            sitePolicy = { policy },
         )
 
     private val master = AuthPrincipal("master", "full")
@@ -363,4 +365,41 @@ class CoreLogicTest {
         assertNotNull(metrics["rate"])
         assertTrue((metrics["recent_commands"] as List<*>).isNotEmpty())
     }
+    @Test
+    fun sitePolicyBlocksMutationsButNotReadsOrStop() = runBlocking {
+        val engine = FakeEngine().apply { lastUrl = "https://denied.example/path" }
+        val policy = AgentSitePolicy("allowlist", setOf("https://allowed.example"))
+        val l = layer(engine, AgentState(gfMode = true, url = engine.lastUrl), policy)
+        val denied = runCatching { l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master) }.exceptionOrNull() as ApiError
+        assertEquals(403, denied.status)
+        assertEquals("site_not_allowed", denied.reason)
+        assertTrue(engine.clicks.isEmpty())
+        assertNotNull(l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, master)["tabs"])
+        l.dispatch("POST", "/v1/profiles/default/stop", emptyMap(), JSONObject(), master)
+        val goto = JSONObject().put("url", "https://allowed.example/home")
+        l.dispatch("POST", "/v1/profiles/default/goto", emptyMap(), goto, master)
+        l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        assertEquals(listOf("#x"), engine.clicks)
+    }
+
+    @Test
+    fun onlyMasterMayManageScopedTokensAndMutationsArePersisted() = runBlocking {
+        var persisted = ""
+        val store = AccessStore()
+        val l = CommandLayer(GfConfig(), FakeEngine(), AgentState(gfMode = true), access = store,
+            accessChanged = { persisted = it.serialize() })
+        val scoped = AuthPrincipal("scoped", "full")
+        val denied = runCatching { l.dispatch("POST", "/v1/access", emptyMap(), JSONObject(), scoped) }.exceptionOrNull() as ApiError
+        assertEquals(403, denied.status)
+        assertEquals("master_required", denied.reason)
+        val issued = l.dispatch("POST", "/v1/access", emptyMap(), JSONObject().put("scope", "read"), master)
+        val token = issued["token"] as String
+        assertTrue(persisted.isNotBlank())
+        assertFalse(persisted.contains(token))
+        val restored = AccessStore(persisted)
+        assertNotNull(restored.resolve(token))
+        l.dispatch("POST", "/v1/access/revoke", emptyMap(), JSONObject().put("token", token), master)
+        assertNull(AccessStore(persisted).resolve(token))
+    }
+
 }

@@ -12,16 +12,22 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.gfbrowser.GfApp
 import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.BridgeMessagePolicy
+import com.gfbrowser.core.OriginPolicy
+import com.gfbrowser.core.RateLimiter
 import com.gfbrowser.core.ApiError
 import com.gfbrowser.core.EngineBridge
+import com.gfbrowser.core.FileRefPolicy
 import com.gfbrowser.core.GfConfig
 import com.gfbrowser.core.SnapshotScripts
 import kotlinx.coroutines.CompletableDeferred
@@ -185,7 +191,6 @@ class WebViewEngine(
         }
         // Refresh focus after tab switches; the insertion guard also checks synchronously.
         state.passwordFieldFocused = false
-        runCatching { installCredentialFocusWatcher(tab.webView) }
         notifyBrowserUiChanged()
     }
 
@@ -237,7 +242,7 @@ class WebViewEngine(
                 }.start()
             }
         })
-        webView.addJavascriptInterface(JsBridge(webView), "GFBridge")
+        configureBridge(webView)
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
@@ -272,7 +277,6 @@ class WebViewEngine(
                         notifyBrowserUiChanged()
                     }
                 }
-                installCredentialFocusWatcher(view)
                 pendingPageLoads.remove(url)?.complete(true)
             }
 
@@ -364,57 +368,76 @@ class WebViewEngine(
         function gfIsCredential(el) {
           if (!el || !el.tagName) return false;
           var tag = String(el.tagName).toLowerCase();
-          if (tag !== 'input' && tag !== 'textarea') return false;
+          // A cross-origin frame cannot be inspected safely from this document.
+          if (tag === 'iframe' || tag === 'frame') return true;
+          if (tag !== 'input' && tag !== 'textarea' && !el.isContentEditable) return false;
           var type = String(el.type || '').toLowerCase();
           var meta = [el.name, el.id, el.autocomplete, el.getAttribute('aria-label'),
                       el.getAttribute('placeholder')].join(' ').toLowerCase();
-          return type === 'password' || /otp|one[-_ ]*time|verification[-_ ]*code|authentication[-_ ]*code|current[-_ ]*password|new[-_ ]*password/.test(meta);
+          return /^(password|email|tel)$/.test(type) ||
+            /otp|one[-_ ]*time|verification[-_ ]*code|authentication[-_ ]*code|password|passcode|username|user[-_ ]*name|login|e[-_ ]?mail|phone/.test(meta);
         }
     """.trimIndent()
 
-    private fun installCredentialFocusWatcher(view: WebView) {
-        view.evaluateJavascript(
-            """
-            (function() {
-              ${credentialDetectorJs}
-              function report() {
-                try { GFBridge.postMessage(JSON.stringify({type:'password', focused:gfIsCredential(document.activeElement)})); } catch (ignored) {}
-              }
-              if (!window.__gfCredentialWatcherInstalled) {
-                window.__gfCredentialWatcherInstalled = true;
-                document.addEventListener('focusin', report, true);
-                document.addEventListener('focusout', function(){ setTimeout(report, 0); }, true);
-              }
-              report();
-            })()
-            """.trimIndent(),
-            null,
-        )
+    override suspend fun credentialFieldFocused(): Boolean {
+        val script = "(function(){ $credentialDetectorJs; return gfIsCredential(document.activeElement); })()"
+        return try {
+            evaluate(script) as? Boolean ?: true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            true // Cannot verify: do not inject input.
+        }
     }
 
-    // ---------------- JS bridge ----------------
+    /** Re-register before next navigation; removed listeners fail closed immediately. */
+    fun refreshBridgeConfiguration() {
+        onMain { tabs.values.forEach { configureBridge(it.webView) } }
+    }
 
-    inner class JsBridge(private val webView: WebView) {
-        @JavascriptInterface
-        fun postMessage(payload: String) {
-            runCatching {
-                val json = JSONObject(payload)
-                val type = json.optString("type")
-                when (type) {
-                    "error" -> {
-                        errorLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "url" to json.optString("url"), "error" to json.optString("message").take(500)))
-                        trim(errorLog, 300)
-                    }
-                    "password" -> {
-                        val focused = json.optBoolean("focused", false)
-                        onMain {
-                            if (webView === tabs[activeTabId]?.webView) state.passwordFieldFocused = focused
+    private fun configureBridge(view: WebView) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+        runCatching { WebViewCompat.removeWebMessageListener(view, "GFBridge") }
+        val origins = (context.applicationContext as? GfApp)?.bridgeOrigins() ?: emptySet()
+        if (origins.isEmpty()) return
+        val limiter = RateLimiter(30, 10.0)
+        val listener = WebViewCompat.WebMessageListener { sender, message, source, isMainFrame, _ ->
+            val sourceOrigin = OriginPolicy.originOf(source.toString())
+            val allowed = (context.applicationContext as? GfApp)?.bridgeOrigins() ?: emptySet()
+            if (isMainFrame && sourceOrigin != null && sourceOrigin in allowed &&
+                sourceOrigin == OriginPolicy.originOf(sender.url ?: "") && limiter.check(System.currentTimeMillis()).allowed) {
+                val payload = message.data
+                if (payload != null && BridgeMessagePolicy.accepts(payload)) {
+                    val path = sender.url.orEmpty().lowercase()
+                    val title = sender.title.orEmpty().lowercase()
+                    val sensitiveName = Regex("login|log-in|sign[-_]?in|2fa|two[-_]?factor|checkpoint|challenge|captcha|verify")
+                    if (!sensitiveName.containsMatchIn(path) && !sensitiveName.containsMatchIn(title)) {
+                        // Reject pages containing a login, password, OTP, or CAPTCHA widget.
+                        sender.evaluateJavascript("""
+                            (function(){try {
+                              var selectors = 'input[type=password],input[autocomplete=username],input[autocomplete=one-time-code],input[name*=otp i],input[id*=otp i],input[name*=login i],iframe[src*=captcha i],[class*=captcha i],[id*=captcha i]';
+                              var text = (document.body && document.body.innerText || '').slice(0,10000).toLowerCase();
+                              return !!document.querySelector(selectors) || /sign in|log in|two.factor|captcha|verify you are human/.test(text);
+                            } catch(e) {return true;}})()
+                        """.trimIndent()) { sensitive ->
+                            // Navigation, policy, and DOM are checked again before accepting.
+                            val stillAllowed = (context.applicationContext as? GfApp)?.bridgeOrigins()?.contains(sourceOrigin) == true
+                            if (sensitive == "false" && stillAllowed && OriginPolicy.originOf(sender.url ?: "") == sourceOrigin) {
+                                val json = JSONObject(payload)
+                                if (json.optString("type") == "error") {
+                                    // Treat page data as untrusted; never persist its message or URL.
+                                    errorLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "error" to "page_reported_error"))
+                                    trim(errorLog, 300)
+                                }
+                                // A page-supplied focus event never alters security state.
+                            }
                         }
                     }
-                    else -> consoleLog.addLast(mapOf("at_ms" to System.currentTimeMillis(), "level" to "log", "text" to payload.take(500)))
                 }
             }
         }
+        // Some WebViews don't support the feature or rule: leave no legacy fallback.
+        runCatching { WebViewCompat.addWebMessageListener(view, "GFBridge", origins, listener) }
     }
 
     // ---------------- EngineBridge: evaluate ----------------
@@ -534,7 +557,7 @@ class WebViewEngine(
     override suspend fun click(selector: String?, x: Double?, y: Double?, frame: String?) {
         if (selector != null) {
             val raw = evalRaw(activeTab().webView, SnapshotScripts.clickSelector(selector))
-            val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+            val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
             if (!json.optBoolean("ok", false)) {
                 // Fallback: scroll into view then tap the centre via real touch events.
                 val box = elementBox(selector) ?: throw ApiError.notFound("Element not found: $selector")
@@ -654,7 +677,7 @@ class WebViewEngine(
               return JSON.stringify({ selected: wanted, value: el.value });
             })()
         """.trimIndent())
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         if (json.has("error")) throw ApiError.notFound("Element not found: $selector")
         val selected = ArrayList<String>()
         val array = json.optJSONArray("selected")
@@ -693,7 +716,7 @@ class WebViewEngine(
     override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?> {
         val body = SnapshotScripts.scrollBy()
         val raw = evalRaw(activeTab().webView, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         return linkedMapOf("x" to json.optDouble("x", 0.0), "y" to json.optDouble("y", 0.0))
     }
 
@@ -754,7 +777,7 @@ class WebViewEngine(
     override suspend fun elementBox(selector: String): Map<String, Double>? {
         val raw = evalRaw(activeTab().webView, SnapshotScripts.locate(selector))
         if (raw == null || raw == "null") return null
-        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrNull() ?: return null
         return linkedMapOf(
             "x" to json.optDouble("x", 0.0),
             "y" to json.optDouble("y", 0.0),
@@ -765,7 +788,7 @@ class WebViewEngine(
 
     override suspend fun viewport(): Map<String, Double> {
         val raw = evalRaw(activeTab().webView, "JSON.stringify({width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1})")
-        val json = runCatching { JSONObject(raw ?: "{}") }.getOrDefault(JSONObject())
+        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         val width = json.optDouble("width", 390.0).takeIf { it > 0 } ?: 390.0
         val height = json.optDouble("height", 780.0).takeIf { it > 0 } ?: 780.0
         return linkedMapOf("width" to width, "height" to height, "dpr" to json.optDouble("dpr", 2.0))
@@ -789,7 +812,7 @@ class WebViewEngine(
         val tab = onMainResult { activeTab() }
         val frames = ArrayList<Bitmap>()
         val pageInfo = runCatching {
-            val info = runCatching { JSONObject(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})") ?: "{}") }.getOrDefault(JSONObject())
+            val info = runCatching { JSONObject(decodeJsResult(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})"))?.toString() ?: "{}") }.getOrDefault(JSONObject())
             Triple(info.optDouble("h", 0.0), info.optDouble("innerH", 0.0), info.optDouble("y", 0.0))
         }.getOrDefault(Triple(0.0, 0.0, 0.0))
         val capture = onMainResult { captureView(tab.webView) }
@@ -1029,9 +1052,7 @@ class WebViewEngine(
 
     override suspend fun pushFile(fileRef: String, base64Chunk: String, offset: Long): Map<String, Any?> {
         val dir = File(context.filesDir, "gf/files").apply { mkdirs() }
-        val safe = fileRef.replace(Regex("[^A-Za-z0-9._-]"), "-")
-        if (safe.isEmpty()) throw ApiError.badRequest("fileRef is required")
-        val file = File(dir, safe)
+        val (file, safe) = FileRefPolicy.resolve(dir, fileRef)
         val bytes = Base64.getDecoder().decode(base64Chunk)
         java.io.RandomAccessFile(file, "rw").use { randomAccess ->
             randomAccess.seek(offset)
@@ -1042,8 +1063,7 @@ class WebViewEngine(
 
     override suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?> {
         val dir = File(context.filesDir, "gf/files")
-        val safe = fileRef.replace(Regex("[^A-Za-z0-9._-]"), "-")
-        val file = File(dir, safe)
+        val (file, safe) = FileRefPolicy.resolve(dir, fileRef)
         if (!file.exists()) throw ApiError.notFound("File not found: $fileRef", "file_not_found")
         val total = file.length()
         if (offset > total) throw ApiError.badRequest("offset past end of file")
