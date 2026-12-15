@@ -74,6 +74,8 @@ async def fake_phone(base: str, port: int, key: str) -> None:
                 media, kind = await asyncio.to_thread(read_http, base + "/sample-audio.wav")
                 assert media == AUDIO and kind == "audio/wav"
                 payload["result"] = {"file_ref": "synthetic-test", "content_type": kind, "bytes": len(media)}
+            elif op == "keyboard":
+                payload["result"] = {"ok": True, "input_backend": "android-keyevent"}
             elif op == "evaluate":
                 payload["result"] = {"result": json.dumps({"text": TEST_TEXT + "\n", "keys": [{"key": "Enter", "trusted": True}]})}
             elif op == "goto":

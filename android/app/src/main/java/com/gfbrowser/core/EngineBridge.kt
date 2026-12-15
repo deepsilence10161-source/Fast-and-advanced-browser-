@@ -26,7 +26,8 @@ interface EngineBridge {
     suspend fun check(selector: String, checked: Boolean)
     suspend fun hover(selector: String)
     suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?>
-    suspend fun pressKey(key: String)
+    /** Returns the actual input backend used; must not silently fall back after an ambiguous attempt. */
+    suspend fun pressKey(key: String): String
 
     /** Raw touch/pointer injection used by the humanizer (device pixels). */
     suspend fun touchDown(x: Double, y: Double)

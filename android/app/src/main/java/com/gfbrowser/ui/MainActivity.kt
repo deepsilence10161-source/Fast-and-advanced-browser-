@@ -662,6 +662,29 @@ class MainActivity : AppCompatActivity() {
             toast("स्वचालित रिले पता सक्रिय हुआ।")
             refreshSettings()
         }
+        val cdpSwitch = findViewById<SwitchMaterial>(R.id.switchCdpInput)
+        cdpSwitch.isChecked = app.cdpInputEnabled()
+        cdpSwitch.setOnCheckedChangeListener { toggle, checked ->
+            if (checked && !app.cdpInputEnabled()) {
+                toggle.isEnabled = false
+                AlertDialog.Builder(this)
+                    .setTitle("CDP डिबगिंग का जोखिम")
+                    .setMessage("यह प्रयोगात्मक विकल्प प्रत्येक कुंजी के दौरान ऐप के सभी WebView की डेवलपर डिबगिंग खोलता है। अधिकृत डिबगर पृष्ठ और लॉगिन पढ़ या बदल सकता है; कुछ Android संस्करणों पर अन्य स्थानीय पहुँच का जोखिम भी हो सकता है। इसे केवल नियंत्रित परीक्षण में चालू करें। GF बंद या विकल्प बंद करने पर डिबगिंग बंद करने का प्रयास होगा।")
+                    .setPositiveButton("जोखिम समझकर चालू करें") { _, _ ->
+                        if (runCatching { app.setCdpInputEnabled(true) }.isFailure) {
+                            toggle.isChecked = false
+                            toast("CDP सेटिंग सहेजी नहीं जा सकी।")
+                        }
+                        toggle.isEnabled = true
+                    }
+                    .setNegativeButton("रद्द करें") { _, _ -> toggle.isChecked = false; toggle.isEnabled = true }
+                    .setOnCancelListener { toggle.isChecked = false; toggle.isEnabled = true }
+                    .show()
+            } else if (!checked) {
+                runCatching { app.setCdpInputEnabled(false) }
+                    .onFailure { toast("CDP सेटिंग सहेजी नहीं जा सकी।") }
+            }
+        }
         findViewById<Button>(R.id.btnSaveSitePolicy).setOnClickListener {
             val site = OriginPolicy.parseLines(findViewById<EditText>(R.id.siteOriginsInput).text.toString())
             val bridge = OriginPolicy.parseLines(findViewById<EditText>(R.id.bridgeOriginsInput).text.toString())
@@ -728,6 +751,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<EditText>(R.id.bootstrapKeyInput).setText("")
         findViewById<SwitchMaterial>(R.id.switchSitePolicy).isChecked = app.agentSitePolicy().mode == "allowlist"
+        findViewById<SwitchMaterial>(R.id.switchCdpInput).isChecked = app.cdpInputEnabled()
         findViewById<EditText>(R.id.siteOriginsInput).setText(app.agentSitePolicy().allowedOrigins.sorted().joinToString("\n"))
         findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
         val backups = backupDir().listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()

@@ -55,7 +55,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | POST | `/click` | `{selector?\|x?,y?}` | CSS px coordinates |
 | POST | `/type` | `{selector, text, perKeyDelayMs?, clear?}` | 403 when password/OTP focused |
 | POST | `/scroll` | `{dy, dx?, smooth?}` | returns scroll position |
-| POST | `/keyboard` | `{key}` | Enter, Tab, Backspace, Escape, ArrowDown… |
+| POST | `/keyboard` | `{key}` | Enter, Tab, Backspace, Escape, ArrowDown…; response includes `input_backend` |
 | POST | `/select` | `{selector, values:[…]}` | `<select>` / multi-select |
 | POST | `/check` | `{selector, checked?}` | checkbox / radio |
 | POST | `/hover` | `{selector}` | mouseover |
@@ -163,6 +163,6 @@ swaps the staging dir atomically. Key: 32 bytes hex in Keystore-backed encrypted
 - GFBridge uses the origin-aware WebMessageListener only, default-empty exact origins, main frame only, known event schemas, 64 KiB maximum and rate limiting; unsupported WebViews fail closed. Page-supplied focus messages never grant authorization. Credential/challenge detection is best-effort and is not a substitute for trusted agents.
 - File references are canonically constrained to the private file directory; empty, `.` and `..` are rejected.
 - A visible WebView is captured using `PixelCopy` from its window. Hidden/background views cannot safely be captured and return an unavailable/error result rather than a blank success. Window copies can still miss separate protected/video surfaces. Screenshot success returns `mime`, `quality`, `max_width`, `bytes`, and `image_b64`; full-page stitching and separate video/protected surfaces have not been verified on a phone.
-- Keyboard uses native Android `KeyEvent` dispatch rather than JavaScript-created `KeyboardEvent`. This is **not CDP Input**. `isTrusted` and contenteditable behavior must be checked on each supported runtime; no physical-device claim is implied.
+- Keyboard defaults to native Android `KeyEvent` dispatch. An **experimental, explicit opt-in** can use CDP `Input.dispatchKeyEvent` for supported keys, briefly enabling debugging for every WebView in the process. This is a security tradeoff, not a production-hardening guarantee. No silent native retry occurs on CDP failure. Read `CDP_INPUT_SECURITY.md`; CI and phone results must be checked separately. Text insertion uses `execCommand`, not CDP `Input.insertText`.
 - `GET /network` never stores plaintext domains, URLs, paths, query strings, headers or bodies. Hashes are salted per process, are limited to 100 entries and are not persisted.
 - Profiles are not proven isolated; `.abb` verification does not restore an active WebView profile. Avoid uninstalling or clearing app data to test restoration.

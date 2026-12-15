@@ -93,6 +93,8 @@ class GfApp : Application() {
             appVersion = BuildConfigVersion.NAME,
             engine = "webview",
         )
+        // Also override WebView's automatic debugging in debuggable builds.
+        android.webkit.WebView.setWebContentsDebuggingEnabled(false)
         engine = WebViewEngine(this, state)
         val cfg = config
         val access = AccessStore(prefs.getString(KEY_ACCESS_TOKENS, "[]"))
@@ -201,6 +203,15 @@ class GfApp : Application() {
 
     fun bridgeOrigins(): Set<String> = readOrigins(KEY_BRIDGE_ORIGINS)
 
+    fun cdpInputEnabled(): Boolean = prefs.getBoolean(KEY_CDP_INPUT, false)
+
+    fun setCdpInputEnabled(enabled: Boolean) {
+        if (!prefs.edit().putBoolean(KEY_CDP_INPUT, enabled).commit()) {
+            throw IllegalStateException("Input settings could not be saved.")
+        }
+        if (!enabled) engine.disableCdpInputNow()
+    }
+
     fun saveSecurityPolicies(mode: String, siteOrigins: Set<String>, bridgeOrigins: Set<String>) {
         require(mode == "off" || mode == "allowlist")
         require((siteOrigins + bridgeOrigins).all { OriginPolicy.configuredOrigin(it) == it })
@@ -230,6 +241,7 @@ class GfApp : Application() {
                 if (RelayUrlPolicy.isAllowed(url) && !key.isNullOrBlank()) connectRelay(requireNotNull(url), key)
             }
         } else {
+            engine.disableCdpInputNow()
             httpApi.stop()
             stopRelay()
             bootstrapJob?.cancel()
@@ -278,6 +290,7 @@ class GfApp : Application() {
 
     /** Hard kill for panic handling: closes listener and relay instantly. */
     @Synchronized fun emergencyStopAgentChannels() {
+        engine.disableCdpInputNow()
         httpApi.stop()
         stopRelay()
         bootstrapJob?.cancel()
@@ -307,6 +320,7 @@ class GfApp : Application() {
         const val KEY_SITE_POLICY = "site_policy"
         const val KEY_SITE_ORIGINS = "site_origins"
         const val KEY_BRIDGE_ORIGINS = "bridge_origins"
+        const val KEY_CDP_INPUT = "cdp_input_explicit_opt_in"
     }
 }
 

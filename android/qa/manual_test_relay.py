@@ -156,7 +156,7 @@ async def run(args):
                 ("media_download", {"index": 0, "maxBytes": 100_000, "filename": "gf-test-audio.wav"}, "audio download", 200),
                 ("activity_note", {"text": "isolated test"}, "Kartoot feed", 200),
                 ("human_type", {"selector": "#editor", "text": TEST_TEXT, "clear": True, "perKeyDelayMs": 60}, "40-character contenteditable type", 200),
-                ("keyboard", {"key": "Enter"}, "native Enter", 200),
+                ("keyboard", {"key": "Enter"}, "Enter key", 200),
                 ("evaluate", {"js": "JSON.stringify({text:document.querySelector('#editor').innerText,keys:window.keyEvidence})"}, "text and isTrusted check", 200),
                 ("type", {"selector": "#password", "text": "x"}, "password target rejected", 403),
                 ("human_type", {"selector": "#otp", "text": "x"}, "OTP target rejected", 403),
@@ -203,6 +203,10 @@ async def run(args):
                     data = result["result"]
                     ok = (data.get("bytes") == len(AUDIO) and data.get("content_type") == "audio/wav"
                           and isinstance(data.get("file_ref"), str) and audio_requests > previous_audio_requests)
+                backend = None
+                if ok and label == "Enter key":
+                    backend = result["result"].get("input_backend")
+                    ok = backend in ("cdp", "android-keyevent")
                 if ok and label == "text and isTrusted check":
                     try:
                         evidence = json.loads(result["result"]["result"])
@@ -218,7 +222,10 @@ async def run(args):
                     ok = result["result"].get("cleared") is False
                 if ok and label == "clean fixture clears challenge":
                     ok = result["result"].get("cleared") is True
-                mark(label, bool(ok), f"elapsed_ms={round((time.perf_counter() - before) * 1000, 2)}")
+                details = f"elapsed_ms={round((time.perf_counter() - before) * 1000, 2)}"
+                if backend:
+                    details += f"; input_backend={backend}"
+                mark(label, bool(ok), details)
                 if not ok:
                     break
             report["complete"] = all(step["result"] == "PASS" for step in report["steps"]) and len(report["steps"]) == len(steps) + 1

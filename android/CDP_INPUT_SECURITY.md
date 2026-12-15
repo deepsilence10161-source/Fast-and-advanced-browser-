@@ -1,0 +1,15 @@
+# Experimental CDP keyboard input — security and test scope
+
+**Status: experimental; emulator CI and physical-device verification are required.**
+
+GF Browser normally uses Android `KeyEvent` for `/keyboard`. The optional CDP mode exists because some web editors require browser-generated input events. It is **off by default**. A user must explicitly confirm the warning in Settings before the app will attempt it. The active keyboard response reports `input_backend: "cdp"` or `"android-keyevent"`; a failed CDP command is not silently retried through the native path.
+
+The implementation enables `WebView.setWebContentsDebuggingEnabled(true)` briefly while carrying out one CDP key operation and attempts to disable it in `finally`, when the opt-in is revoked, and when GF is turned off. Android applies that setting to **every WebView in the process**, not just the active tab. An authorized debugger can inspect and modify pages and logged-in state while debugging is available; platform-specific local access and behavior of already-attached sessions are not fully established. Android recommends keeping WebView debugging restricted to development builds. **Do not use this option with personal accounts or sensitive pages until its risk is understood and explicitly accepted.**
+
+The internal client connects only to the application's own PID-specific Android abstract local socket, checks the peer UID and PID, and does not expose a CDP TCP port or arbitrary CDP commands through the agent API. It requires a uniquely matched visible target and fails closed on missing/ambiguous targets. Android versions and WebView providers can behave differently. The random target marker is temporary page state and is not an authentication boundary against a hostile page. Enabling debugging is still process-wide; same-process targeting does not eliminate the debugging risk.
+
+The keyboard implementation uses `Input.dispatchKeyEvent` for a limited set of keys. Text input remains a separate `document.execCommand('insertText')` path with a fail-closed rich-editor fallback; it is **not** CDP `Input.insertText`. `isTrusted` is established only by observing an event on a particular test runtime, never assumed for all devices. A timeout or transport error after a command may mean it partially ran: do not retry automatically.
+
+CI uses ADB only on its throwaway emulators to attempt connecting to the DevTools socket before opt-in, after a key, and with GF OFF. That check does not prove that an external debugger attached during the short exposure has been disconnected, and it is not a physical-phone security audit. The release APK must not be described as safe solely because those checks pass.
+
+References: [Android WebView debugging guidance](https://developer.android.com/develop/ui/views/layout/webapps/debug-chrome-devtools), [CDP Input](https://chromedevtools.github.io/devtools-protocol/tot/Input/), [OWASP WebView debugging guidance](https://mas.owasp.org/MASTG/best-practices/MASTG-BEST-0008/).

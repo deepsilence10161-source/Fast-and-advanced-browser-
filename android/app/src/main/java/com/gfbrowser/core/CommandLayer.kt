@@ -479,9 +479,9 @@ class CommandLayer(
     private suspend fun keyboard(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
         requireClean(principal, "keyboard")
         val key = Json.str(body, "key") ?: throw ApiError.badRequest("key is required")
-        engine.pressKey(key)
+        val backend = engine.pressKey(key)
         activity.publish(ActivityKinds.INPUT, "GF pressed key $key")
-        return Responses.ok()
+        return Responses.ok(mapOf("input_backend" to backend))
     }
 
     private suspend fun select(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {

@@ -5,9 +5,9 @@ import org.json.JSONObject
 
 /** Shared state snapshot persisted by the app and evaluated by the pure command layer. */
 data class AgentState(
-    var gfMode: Boolean = false,
-    var paused: Boolean = false,
-    var intervention: Boolean = false,
+    @Volatile var gfMode: Boolean = false,
+    @Volatile var paused: Boolean = false,
+    @Volatile var intervention: Boolean = false,
     var interventionMarkers: List<String> = emptyList(),
     var url: String = "about:blank",
     var title: String = "",

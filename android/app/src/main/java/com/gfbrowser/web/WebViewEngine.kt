@@ -44,6 +44,9 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -132,6 +135,8 @@ class WebViewEngine(
     private val downloads = ArrayDeque<Map<String, Any?>>()
     private val pendingPageLoads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val privateRoutes = PrivateNetworkRoutes(100)
+    private val cdpTransport = CdpInputTransport()
+    private val cdpMutex = Mutex()
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -753,9 +758,14 @@ class WebViewEngine(
         return linkedMapOf("x" to json.optDouble("x", 0.0), "y" to json.optDouble("y", 0.0))
     }
 
-    override suspend fun pressKey(key: String) {
-        // Android KeyEvents enter through WebView's native input pipeline, rather than
-        // DOM dispatchEvent. CDP debugging is deliberately not enabled in release.
+    override suspend fun pressKey(key: String): String {
+        val tab = onMainResult { activeTab() }
+        val app = context.applicationContext as? GfApp
+        if (app?.cdpInputEnabled() == true) {
+            pressKeyCdp(tab.webView, key)
+            return "cdp"
+        }
+        // Safe default: native KeyEvents, without opening WebView debugging.
         val codes = mapOf(
             "Enter" to KeyEvent.KEYCODE_ENTER, "Tab" to KeyEvent.KEYCODE_TAB,
             "Escape" to KeyEvent.KEYCODE_ESCAPE, "Backspace" to KeyEvent.KEYCODE_DEL,
@@ -768,10 +778,109 @@ class WebViewEngine(
             arrayOf(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0))
         } ?: if (key.length == 1) KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(key.toCharArray()) else null
         if (events == null) throw ApiError.badRequest("Unsupported key.")
-        val tab = onMainResult { activeTab() }
         onMainResult {
             if (!tab.webView.isShown || !tab.webView.requestFocus()) throw ApiError.unavailable("The browser view is not visible for keyboard input.")
             events.forEach { tab.webView.dispatchKeyEvent(it) }
+        }
+        return "android-keyevent"
+    }
+
+    /** Called when GF is disabled or the explicit CDP opt-in is revoked. */
+    fun disableCdpInputNow() {
+        cdpTransport.closeAll()
+        onMain { WebView.setWebContentsDebuggingEnabled(false) }
+    }
+
+    private data class CdpKey(val code: String, val virtualKey: Int, val text: String? = null, val modifiers: Int = 0)
+
+    private fun cdpKey(key: String): CdpKey {
+        val known = mapOf(
+            "Enter" to CdpKey("Enter", 13, "\r"), "Tab" to CdpKey("Tab", 9),
+            "Escape" to CdpKey("Escape", 27), "Backspace" to CdpKey("Backspace", 8),
+            "Delete" to CdpKey("Delete", 46), "ArrowDown" to CdpKey("ArrowDown", 40),
+            "ArrowUp" to CdpKey("ArrowUp", 38), "ArrowLeft" to CdpKey("ArrowLeft", 37),
+            "ArrowRight" to CdpKey("ArrowRight", 39), " " to CdpKey("Space", 32, " "),
+        )
+        known[key]?.let { return it }
+        if (key.length == 1 && key[0] in 'a'..'z') return CdpKey("Key${key.uppercase()}", key[0].uppercaseChar().code, key)
+        if (key.length == 1 && key[0] in 'A'..'Z') return CdpKey("Key$key", key[0].code, key, modifiers = 8)
+        if (key.length == 1 && key[0] in '0'..'9') return CdpKey("Digit$key", key[0].code, key)
+        throw ApiError.badRequest("Unsupported CDP key; use type for text.")
+    }
+
+    /**
+     * A per-operation random marker identifies the actual active WebView even
+     * when multiple tabs have the same URL. No URL or CDP data is logged.
+     * The page-global debugging switch is always turned off in finally.
+     */
+    private suspend fun pressKeyCdp(webView: WebView, key: String) = cdpMutex.withLock {
+        val spec = cdpKey(key)
+        val app = context.applicationContext as? GfApp ?: throw ApiError.unavailable("CDP input is unavailable.")
+        val marker = "__gf_cdp_" + UUID.randomUUID().toString().replace("-", "")
+        var selected: CdpInputTransport.Session? = null
+        var stage = "setup"
+        try {
+            onMainResult {
+                if (!state.gfMode || state.paused || !app.cdpInputEnabled() || !webView.isShown || activeTab().webView !== webView || !webView.requestFocus()) {
+                    throw ApiError.unavailable("CDP input requires explicit opt-in and the visible active browser.")
+                }
+                WebView.setWebContentsDebuggingEnabled(true)
+            }
+            val markerJson = SnapshotScripts.jsonString(marker)
+            val installed = withTimeout(3_000) {
+                decodeJsResult(evalRaw(webView, "(function(){window[$markerJson]=true;return window[$markerJson]===true;})()"))
+            }
+            if (installed != true) throw ApiError.unavailable("Could not identify the visible browser target.")
+            stage = "discovery"
+            var targets: List<String>? = null
+            for (attempt in 0 until 12) {
+                targets = runCatching { withContext(Dispatchers.IO) { cdpTransport.targets() } }.getOrNull()
+                if (!targets.isNullOrEmpty()) break
+                kotlinx.coroutines.delay(100) // discovery only; no input action has been sent
+            }
+            val candidates = targets ?: throw ApiError.unavailable("The local WebView DevTools target is unavailable.")
+            stage = "target verification"
+            withContext(Dispatchers.IO) {
+                for (target in candidates) {
+                    val candidate = cdpTransport.attach(target)
+                    try {
+                        val result = candidate.call("Runtime.evaluate", JSONObject().put("expression", "window[$markerJson]===true").put("returnByValue", true))
+                        val matches = result.optJSONObject("result")?.optBoolean("value", false) == true
+                        if (matches) {
+                            if (selected != null) throw java.io.IOException("Ambiguous target")
+                            selected = candidate
+                        } else candidate.close()
+                    } catch (error: Exception) {
+                        candidate.close()
+                        throw error
+                    }
+                }
+                val session = selected ?: throw java.io.IOException("Active target not found")
+                val safe = onMainResult { state.gfMode && !state.paused && app.cdpInputEnabled() && webView.isShown && activeTab().webView === webView }
+                if (!safe || credentialFieldFocused()) throw ApiError.forbidden("Input was blocked because the target changed or is sensitive.", "credential_field_focused")
+                val params = JSONObject().put("type", "keyDown").put("key", key).put("code", spec.code)
+                    .put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers)
+                spec.text?.let { params.put("text", it).put("unmodifiedText", it) }
+                // A lost response after this point is ambiguous: never retry or fall back.
+                stage = "key down"
+                session.call("Input.dispatchKeyEvent", params)
+                stage = "key up"
+                session.call("Input.dispatchKeyEvent", JSONObject().put("type", "keyUp").put("key", key)
+                    .put("code", spec.code).put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers))
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: ApiError) {
+            throw error
+        } catch (_: Exception) {
+            throw ApiError(503, "unavailable", "CDP $stage failed or may have partially completed; do not retry automatically.", "result_unknown")
+        } finally {
+            withContext(NonCancellable) {
+                selected?.close()
+                cdpTransport.closeAll()
+                onMainResult { WebView.setWebContentsDebuggingEnabled(false) }
+                runCatching { withTimeout(1_000) { evalRaw(webView, "delete window[${SnapshotScripts.jsonString(marker)}]") } }
+            }
         }
     }
 

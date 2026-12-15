@@ -179,7 +179,7 @@ class CoreLogicTest {
         override suspend fun check(selector: String, checked: Boolean) {}
         override suspend fun hover(selector: String) {}
         override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean) = mapOf("x" to 0.0, "y" to dy)
-        override suspend fun pressKey(key: String) {}
+        override suspend fun pressKey(key: String): String = "fake"
         override suspend fun touchDown(x: Double, y: Double) {}
         override suspend fun touchMove(x: Double, y: Double) {}
         override suspend fun touchUp(x: Double, y: Double) {}

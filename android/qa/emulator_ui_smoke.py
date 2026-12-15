@@ -144,6 +144,38 @@ def enter_address(url: str) -> None:
     adb("shell", "input", "keyevent", "66")
 
 
+def scroll_settings_to(name: str) -> ET.Element:
+    for _ in range(9):
+        tree = hierarchy()
+        node = node_by_id(tree, name)
+        if node is not None:
+            return node
+        root = node_by_id(tree, "settingsRoot")
+        if root is None:
+            raise AssertionError("Settings scroll container is not visible")
+        x1, y1, x2, y2 = bounds(root)
+        x = (x1 + x2) // 2
+        adb("shell", "input", "swipe", str(x), str(y1 + (y2 - y1) * 4 // 5), str(x), str(y1 + (y2 - y1) // 4), "400")
+    raise AssertionError("Settings item was not found: " + name)
+
+
+def assert_devtools_closed() -> None:
+    # ADB is restricted to this throwaway CI emulator, never a user's phone.
+    pid = adb("shell", "pidof", PACKAGE).strip().split()[0]
+    if not pid.isdigit():
+        raise AssertionError("Browser process ID is unavailable")
+    adb("forward", "tcp:19992", "localabstract:webview_devtools_remote_" + pid)
+    try:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:19992/json/list", timeout=3) as response:
+                response.read(64)  # never print or persist target metadata
+            raise AssertionError("WebView DevTools remained reachable after input")
+        except (OSError, urllib.error.URLError):
+            pass
+    finally:
+        adb("forward", "--remove", "tcp:19992", check=False)
+
+
 def health_available(expected: bool, seconds: int = 20) -> None:
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -340,6 +372,7 @@ def run(apk: Path, previous_apk: Path | None) -> None:
     adb("logcat", "-c")
     adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
     wait_id("homePage", 60)
+    assert_devtools_closed()
     assert_secrets_migrated(master_token_in_memory())
     passed("पुराने APK पर इन-प्लेस अद्यतन; पुराने गुप्त मान साधारण सेटिंग से हटे और एन्क्रिप्टेड भंडारण मौजूद है")
     wait_id("homeSearch")
@@ -453,9 +486,9 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#editor').innerText"})
         if status != 200 or result.get("result") != "editor sample":
             raise AssertionError("Contenteditable text did not arrive exactly")
-        status, _ = post_profile(token, "keyboard", {"key": "Enter"})
-        if status != 200:
-            raise AssertionError("Native Enter injection failed")
+        status, result = post_profile(token, "keyboard", {"key": "Enter"})
+        if status != 200 or result.get("input_backend") != "android-keyevent":
+            raise AssertionError("Default native Enter injection failed")
         status, result = post_profile(token, "evaluate", {"js": "JSON.stringify(window.keyEvidence)"})
         key_evidence = json.loads(result.get("result", "[]")) if status == 200 else []
         if not any(item.get("key") == "Enter" and item.get("trusted") is True for item in key_evidence):
@@ -486,6 +519,38 @@ def run(apk: Path, previous_apk: Path | None) -> None:
             if status != 403 or result.get("reason") != "credential_field_focused":
                 raise AssertionError("A targeted credential field was not blocked")
         passed("वास्तविक WebView में पासवर्ड/OTP लक्ष्य और फ़ोकस पर एजेंट लिखाई रोकी गई")
+        # CDP is opt-in and its process-wide security warning must be confirmed.
+        if node_by_id(hierarchy(), "navSettings") is None:
+            adb("shell", "input", "keyevent", "4")
+        tap_id("navSettings")
+        tap(scroll_settings_to("switchCdpInput"))
+        tap(wait_for(lambda tree: node_containing(tree, "जोखिम समझकर चालू करें"), "CDP opt-in confirmation"))
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "true" else None), "CDP input opted in")
+        tap_id("navBrowse")
+        wait_url("/two")
+        status, _ = post_profile(token, "evaluate", {"js": "window.keyEvidence=[];document.querySelector('#editor').focus();'ok'"})
+        if status != 200:
+            raise AssertionError("Could not focus the CDP fixture")
+        status, result = post_profile(token, "keyboard", {"key": "Enter"})
+        if status != 200 or result.get("input_backend") != "cdp":
+            raise AssertionError("Opt-in CDP Enter failed: HTTP %s, %s" % (status, result.get("detail", "missing backend")))
+        status, result = post_profile(token, "evaluate", {"js": "JSON.stringify(window.keyEvidence)"})
+        key_evidence = json.loads(result.get("result", "[]")) if status == 200 else []
+        if not any(item.get("key") == "Enter" and item.get("trusted") is True for item in key_evidence):
+            raise AssertionError("CDP Enter did not reach contenteditable as trusted")
+        assert_devtools_closed()
+        status, _ = post_profile(token, "evaluate", {"js": "window.gfPmKeyEvents=[];window.gfPm.focus();'ok'"})
+        if status != 200:
+            raise AssertionError("Could not focus the ProseMirror fixture")
+        status, result = post_profile(token, "keyboard", {"key": "Enter"})
+        if status != 200 or result.get("input_backend") != "cdp":
+            raise AssertionError("CDP Enter failed for ProseMirror: HTTP %s, %s" % (status, result.get("detail", "missing backend")))
+        status, result = post_profile(token, "evaluate", {"js": "JSON.stringify(window.gfPmKeyEvents)"})
+        pm_events = json.loads(result.get("result", "[]")) if status == 200 else []
+        if not any(item.get("key") == "Enter" and item.get("trusted") is True for item in pm_events):
+            raise AssertionError("ProseMirror did not observe a trusted CDP Enter")
+        assert_devtools_closed()
+        passed("स्पष्ट सहमति से CDP Input Enter contenteditable और ProseMirror में isTrusted=true; बाद में DevTools बंद")
         # Warm, end-to-end local measurements; not a real-phone performance claim.
         for _ in range(2):
             status, _ = post_profile(token, "screenshot", {"quality": 60, "maxWidth": 720})
@@ -525,6 +590,7 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         wait_status(token, 200)
         tap_id("btnGfOff")
         health_available(False)
+        assert_devtools_closed()
         del token
         passed("GF मोड बंद/चालू, असली लोकल API, विराम पर HTTP 423, फिर से शुरू और बंद")
 

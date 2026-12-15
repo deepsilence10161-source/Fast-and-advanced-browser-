@@ -46,6 +46,12 @@
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="उन्नत कीबोर्ड परीक्षण" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/switchCdpInput" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="56dp" android:text="CDP कुंजी इनपुट (वैकल्पिक)" android:textColor="@color/gf_text" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="डिफ़ॉल्ट बंद। चालू करने पर हर कुंजी के दौरान सभी WebView का डेवलपर डिबगिंग खुल सकता है। अधिकृत डिबगर पृष्ठ और लॉगिन पढ़ या बदल सकता है। केवल नियंत्रित परीक्षण में प्रयोग करें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="साइट सुरक्षा" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
             <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/switchSitePolicy" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="56dp" android:text="एजेंट केवल अनुमत साइटों पर बदलाव करे" android:textColor="@color/gf_text" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="हर पंक्ति में एक पूरा origin लिखें; पथ और वाइल्डकार्ड नहीं। केवल देखने वाले अनुरोध प्रभावित नहीं होते।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
