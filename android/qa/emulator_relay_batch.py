@@ -15,6 +15,7 @@ import http.server
 import json
 import math
 import queue
+import re
 import secrets
 import ssl
 import statistics
@@ -28,6 +29,7 @@ import emulator_ui_smoke as ui
 PACKAGE = "com.gfbrowser.cibench"
 RESULTS = Path("android/qa/results")
 OPS = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+STAGES: list[dict] = []  # Fixed stage names and booleans only; never credentials.
 
 
 def args_for(op: str) -> dict:
@@ -87,19 +89,46 @@ def verify_heartbeat(connection, key: str) -> None:
         raise AssertionError("Isolated relay heartbeat signature mismatch")
 
 
+def parse_keyboard_state(dump: str) -> tuple[bool, bool | None]:
+    """Parse only visibility flags; never save the potentially sensitive dump."""
+    shown = re.search(r"\bmInputShown=(true|false)\b", dump)
+    view = re.search(r"\bmIsInputViewShown=(true|false)\b", dump)
+    if shown is None:
+        raise AssertionError("Keyboard visibility is unavailable; refusing an unsafe Back key")
+    return shown.group(1) == "true", (view.group(1) == "true") if view else None
+
+
+def keyboard_state() -> tuple[bool, bool | None]:
+    return parse_keyboard_state(ui.adb("shell", "dumpsys", "input_method", timeout=20))
+
+
 def enter_settings_text(field_id: str, text: str) -> None:
     """Enter only an ephemeral fixture value; hide the IME before scrolling again."""
+    stage = {"field": field_id, "input_finished": False}
+    STAGES.append(stage)
     ui.tap(ui.scroll_settings_to(field_id))
     ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, field_id)) is not None and n.get("focused") == "true" else None),
                 "test settings field focus", 25)
     ui.adb("shell", "input", "text", text)
-    # Do not send Back unless the keyboard is known to be open: otherwise it
-    # could navigate away from Settings. A tiny resized viewport was hiding the
-    # settings scroll root between URL and key entry on the CI emulator.
-    ui.wait_for(lambda tree: (ET.Element("ok") if ui.node_by_id(tree, "navSettings") is None else None),
-                "test settings keyboard", 25)
-    ui.adb("shell", "input", "keyevent", "4")
-    ui.wait_id("navSettings", 25)
+    stage["input_finished"] = True
+    shown, view_shown = keyboard_state()
+    alive = bool(ui.adb("shell", "pidof", PACKAGE, check=False).strip())
+    stage.update({"process_alive": alive, "keyboard_shown": shown, "keyboard_view_shown": view_shown})
+    if not alive:
+        raise AssertionError("Benchmark app process stopped while entering settings")
+    if shown or view_shown is True:
+        # ESC is non-navigating on this native Settings screen. Never use Back:
+        # IME visibility can change between sampling and a key event.
+        ui.adb("shell", "input", "keyevent", "111")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            shown, view_shown = keyboard_state()
+            if not shown and view_shown is not True:
+                break
+            time.sleep(.25)
+        if shown or view_shown is True:
+            raise AssertionError("The test keyboard remained visible; settings navigation is inconclusive")
+    ui.wait_id("settingsRoot", 25)
 
 
 def sanitized_hierarchy(tree: ET.Element) -> ET.Element:
@@ -218,6 +247,7 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
 
 def run(apk: Path, cert: Path, key_file: Path) -> None:
     from websockets.sync.server import serve
+    STAGES.clear()
     if not apk.is_file() or not cert.is_file() or not key_file.is_file():
         raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
     if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
@@ -259,9 +289,9 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         except queue.Empty:
             raise AssertionError("Isolated WSS relay did not connect") from None
         verify_heartbeat(connection, ephemeral_hmac)
+        # The entry helper has verified the IME is hidden. Do not use Back to
+        # infer/dismiss it: Back can leave the screen or even the app.
         # PixelCopy requires the browser viewport to be attached and visible.
-        if ui.node_by_id(ui.hierarchy(), "navBrowse") is None:
-            ui.adb("shell", "input", "keyevent", "4")
         ui.tap_id("navBrowse")
         ui.wait_url("/one")
         time.sleep(1)
@@ -319,6 +349,14 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
     except Exception as error:
         RESULTS.mkdir(parents=True, exist_ok=True)
         (RESULTS / "relay-failure.txt").write_text("Relay check failed: " + type(error).__name__ + "\n", encoding="utf-8")
+        try:
+            logs = ui.adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30, check=False)
+            fatal_count = sum("Process: " + PACKAGE + "," in block for block in logs.split("FATAL EXCEPTION")[1:])
+            control = {"stages": STAGES, "benchmark_app_fatal_count": fatal_count,
+                       "benchmark_process_alive": bool(ui.adb("shell", "pidof", PACKAGE, check=False).strip())}
+            (RESULTS / "relay-failure-control.json").write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
         try:
             tree = sanitized_hierarchy(ui.hierarchy())
             (RESULTS / "relay-failure-hierarchy.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")

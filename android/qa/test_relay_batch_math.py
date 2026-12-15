@@ -34,15 +34,61 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertIn('resource-id="fixture:id/field"', output)
         self.assertIn('focused="true"', output)
 
-    def test_settings_text_hides_keyboard_before_the_next_scroll(self):
+    def test_keyboard_state_requires_an_explicit_visibility_signal(self):
+        self.assertEqual((False, None), batch.parse_keyboard_state("mInputShown=false"))
+        self.assertEqual((True, True), batch.parse_keyboard_state("mInputShown=true mIsInputViewShown=true"))
+        self.assertEqual((False, True), batch.parse_keyboard_state("mInputShown=false mIsInputViewShown=true"))
+        for dump in ("", "mInputShown=unknown mIsInputViewShown=true"):
+            with self.assertRaises(AssertionError):
+                batch.parse_keyboard_state(dump)
+
+    def exercise_settings_input(self, keyboard_states, *, expected_error=None):
         calls = []
+        def fake_adb(*args, **kwargs):
+            if args[1:3] == ("input", "keyevent"):
+                calls.append("key:" + args[-1])
+            elif args[1:3] == ("input", "text"):
+                calls.append("type")
+            elif args[1] == "pidof":
+                return "1234"
+            return ""
+        batch.STAGES.clear()
         with patch.object(batch.ui, "scroll_settings_to", side_effect=lambda name: calls.append("scroll") or object()), \
              patch.object(batch.ui, "tap", side_effect=lambda node: calls.append("tap")), \
              patch.object(batch.ui, "wait_for", side_effect=lambda *args: calls.append("wait")), \
-             patch.object(batch.ui, "adb", side_effect=lambda *args: calls.append("back" if args[-1] == "4" else "type")), \
-             patch.object(batch.ui, "wait_id", side_effect=lambda *args: calls.append("nav")):
-            batch.enter_settings_text("field", "nonsecret-fixture")
-        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "back", "nav"], calls)
+             patch.object(batch.ui, "adb", side_effect=fake_adb), \
+             patch.object(batch, "keyboard_state", side_effect=keyboard_states), \
+             patch.object(batch.ui, "wait_id", side_effect=lambda *args: calls.append("root")):
+            if expected_error:
+                with self.assertRaises(expected_error):
+                    batch.enter_settings_text("field", "nonsecret-fixture")
+            else:
+                batch.enter_settings_text("field", "nonsecret-fixture")
+        self.assertNotIn("key:4", calls)
+        return calls
+
+    def test_settings_hidden_keyboard_never_navigates_back(self):
+        calls = self.exercise_settings_input([(False, False)])
+        self.assertEqual(["scroll", "tap", "wait", "type", "root"], calls)
+
+    def test_settings_visible_keyboard_is_dismissed_with_escape_only(self):
+        calls = self.exercise_settings_input([(True, True), (False, False)])
+        self.assertEqual(["scroll", "tap", "wait", "type", "key:111", "root"], calls)
+
+    def test_settings_contradictory_visibility_does_not_count_as_hidden(self):
+        calls = self.exercise_settings_input([(False, True), (False, False)])
+        self.assertEqual(["scroll", "tap", "wait", "type", "key:111", "root"], calls)
+
+    def test_settings_unknown_keyboard_state_fails_without_key_event(self):
+        calls = self.exercise_settings_input([AssertionError("unknown")], expected_error=AssertionError)
+        self.assertEqual(["scroll", "tap", "wait", "type"], calls)
+
+    def test_settings_keyboard_that_does_not_hide_fails_without_back(self):
+        # Deterministic timeout: first clock call sets the deadline, the next is
+        # already beyond it. No real sleep or UI retry is needed in this unit test.
+        with patch.object(batch.time, "monotonic", side_effect=[10.0, 15.0]):
+            calls = self.exercise_settings_input([(True, True)], expected_error=AssertionError)
+        self.assertEqual(["scroll", "tap", "wait", "type", "key:111"], calls)
 
     def test_missing_or_negative_timing_cannot_be_reported_as_a_pass(self):
         with self.assertRaises(AssertionError):

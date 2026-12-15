@@ -440,14 +440,46 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     hits: list[str] = []
     agents: list[tuple[str, str]] = []
     cookie_paths: list[str] = []
+    # Each observation is committed with its path and cookie result together.
+    # Only the synthetic cookie-presence boolean is retained, never its header.
+    request_records: list[tuple[str, bool]] = []
+    requests_changed = threading.Condition()
+
+    @classmethod
+    def record_request(cls, path: str, agent: str, has_fixture_cookie: bool) -> None:
+        with cls.requests_changed:
+            cls.hits.append(path)
+            cls.agents.append((path, agent))
+            if has_fixture_cookie:
+                cls.cookie_paths.append(path)
+            cls.request_records.append((path, has_fixture_cookie))
+            cls.requests_changed.notify_all()
+
+    @classmethod
+    def request_marker(cls) -> int:
+        with cls.requests_changed:
+            return len(cls.request_records)
+
+    @classmethod
+    def wait_cookie_observation(cls, path: str, after: int, timeout: float) -> bool | None:
+        """The first exact-path request after a marker: true, false, or unseen."""
+        deadline = time.monotonic() + timeout
+        with cls.requests_changed:
+            while True:
+                for request_path, has_cookie in cls.request_records[after:]:
+                    if request_path == path:
+                        return has_cookie
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                cls.requests_changed.wait(remaining)
 
     def do_GET(self) -> None:
-        Fixture.hits.append(self.path)
-        Fixture.agents.append((self.path, self.headers.get("User-Agent", "")))
         # A noncredential, HttpOnly fixture cookie is checked in server memory;
         # no actual cookie value or header is written to reports/artifacts.
-        if "gf_fixture_cookie=not-a-login" in self.headers.get("Cookie", ""):
-            Fixture.cookie_paths.append(self.path)
+        cookie_parts = self.headers.get("Cookie", "").split(";")
+        has_fixture_cookie = any(part.strip() == "gf_fixture_cookie=not-a-login" for part in cookie_parts)
+        Fixture.record_request(self.path, self.headers.get("User-Agent", ""), has_fixture_cookie)
         if self.path == "/cookie-probe-after-restart":
             body = b"non-sensitive cookie persistence control"
             self.send_response(200)
@@ -577,7 +609,7 @@ def process_death_session_test(token: str) -> None:
     if status != 200:
         raise AssertionError("Could not prepare inert form fixture")
     status, cookie_js = post_profile(token, "evaluate", {"js": "document.cookie.includes('gf_fixture_cookie')"})
-    if status != 200 or cookie_js.get("result") is not False or "/history-b" not in Fixture.cookie_paths:
+    if status != 200 or cookie_js.get("result") is not False or Fixture.wait_cookie_observation("/history-b", 0, 0) is not True:
         raise AssertionError("Persistent HttpOnly cookie positive control failed")
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -605,7 +637,6 @@ def process_death_session_test(token: str) -> None:
     old_pid = adb("shell", "pidof", PACKAGE, check=False).strip()
     if not old_pid:
         raise AssertionError("Process disappeared before the controlled kill")
-    Fixture.cookie_paths.clear()
     adb("shell", "am", "kill", PACKAGE)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and adb("shell", "pidof", PACKAGE, check=False).strip():
@@ -637,16 +668,14 @@ def process_death_session_test(token: str) -> None:
     else:
         raise AssertionError("The restored page did not become ready for cookie control")
     probe = "/cookie-probe-after-restart"
-    Fixture.cookie_paths.clear()
+    marker = Fixture.request_marker()
     status, cookie_js = post_profile(token, "evaluate", {"js": "fetch('/cookie-probe-after-restart',{cache:'no-store'}); !document.cookie.includes('gf_fixture_cookie')"})
     if status != 200 or cookie_js.get("result") is not True:
         raise AssertionError("The HttpOnly cookie visibility control failed after restart")
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and probe not in Fixture.hits:
-        time.sleep(0.2)
-    if probe not in Fixture.hits:
+    observation = Fixture.wait_cookie_observation(probe, marker, 20)
+    if observation is None:
         raise AssertionError("Cookie control request did not reach the fixture; result is inconclusive")
-    if probe not in Fixture.cookie_paths:
+    if observation is not True:
         raise AssertionError("Persistent dummy HttpOnly cookie was absent from the uncached request")
     restored = get_tabs(token)
     actual = [(t["id"], t["url"], t["title"]) for t in restored["tabs"]]
