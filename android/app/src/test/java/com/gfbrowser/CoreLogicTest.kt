@@ -218,7 +218,7 @@ class CoreLogicTest {
         val out = layer(state = state).dispatch("GET", "/health", emptyMap(), null, null)
         assertEquals("ok", out["status"])
         assertEquals("1.2", out["app_version"])
-        assertEquals("webview-cdp", out["engine"])
+        assertEquals("webview", out["engine"])
         assertEquals(77, out["battery_percent"])
         assertEquals(300, out["ram_used_mb"])
         assertEquals(3, out["tab_count"])
