@@ -25,6 +25,7 @@ import android.text.TextUtils
 import android.text.method.TransformationMethod
 import android.view.WindowManager
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -178,9 +179,15 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun wireBrowser() {
-        urlInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                navigateFromBar()
+        urlInput.setOnEditorActionListener { _, actionId, event ->
+            // Hardware Enter can arrive as IME_NULL on some Android/IME versions;
+            // a soft keyboard usually sends GO with no KeyEvent. Consume key-up
+            // and repeats so a single submission does not navigate twice.
+            val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER || event?.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+            val submit = actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE ||
+                (actionId == EditorInfo.IME_NULL && enter)
+            if (submit) {
+                if (event == null || (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)) navigateFromBar()
                 true
             } else false
         }

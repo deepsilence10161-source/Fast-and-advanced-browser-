@@ -141,7 +141,7 @@ def enter_address(url: str) -> None:
     tap_id("urlInput")
     wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and n.get("focused") == "true" else None), "address-bar focus", 25)
     adb("shell", "input", "text", url)
-    wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and url in (n.get("text") or "") else None), "address-bar text", 20)
+    wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and n.get("focused") == "true" and url == (n.get("text") or "") else None), "focused address-bar text", 20)
     adb("shell", "input", "keyevent", "66")
 
 
@@ -510,7 +510,8 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         enter_address("http://127.0.0.1:18765/one")
         wait_url("/one")
         wait_for(lambda tree: node_containing(tree, "Fixture One"), "first page content", 50)
-        assert any(path.startswith("/one") for path in Fixture.hits), "Fixture server did not receive the page request"
+        if sum(path == "/one" for path in Fixture.hits) != 1:
+            raise AssertionError("Hardware Enter did not navigate to the fixture exactly once")
         tap(wait_for(lambda tree: node_containing(tree, "Open second page"), "page link"))
         wait_url("/two")
         wait_for(lambda tree: node_containing(tree, "Fixture Two"), "second page content")
