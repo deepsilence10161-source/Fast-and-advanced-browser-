@@ -47,7 +47,7 @@ def wait_server(base: str) -> None:
     raise AssertionError("Isolated fixture server did not start")
 
 
-async def fake_phone(base: str, port: int, key: str) -> None:
+async def fake_phone(base: str, port: int, key: str, *, wrong_fixture: bool = False) -> None:
     jpeg = io.BytesIO()
     Image.new("RGB", (220, 140), (255, 0, 255)).save(jpeg, format="JPEG")
     screenshot = base64.b64encode(jpeg.getvalue()).decode("ascii")
@@ -79,6 +79,8 @@ async def fake_phone(base: str, port: int, key: str) -> None:
                 payload["result"] = {"bytes": len(AUDIO), "eof": True, "chunk_b64": base64.b64encode(AUDIO).decode("ascii")}
             elif op == "keyboard":
                 payload["result"] = {"ok": True, "input_backend": "android-keyevent"}
+            elif op == "evaluate" and args.get("js", "").startswith("location.href === "):
+                payload["result"] = {"result": not wrong_fixture}
             elif op == "evaluate":
                 payload["result"] = {"result": json.dumps({"text": TEST_TEXT + "\n", "keys": [{"key": "Enter", "trusted": True}]})}
             elif op == "goto":
@@ -92,9 +94,12 @@ async def fake_phone(base: str, port: int, key: str) -> None:
             elif op == "clear_intervention":
                 payload["result"] = {"cleared": not challenge}
             await peer.send(json.dumps(payload))
-    assert operations == ["health", "screenshot", "human_scroll", "media", "media_download", "POST /v1/profiles/default/file/pull", "activity_note",
-                          "human_type", "keyboard", "evaluate", "type", "human_type", "goto", "type",
-                          "clear_intervention", "goto", "clear_intervention"]
+    expected = ["health", "evaluate"] if wrong_fixture else [
+        "health", "evaluate", "screenshot", "human_scroll", "media", "media_download",
+        "POST /v1/profiles/default/file/pull", "activity_note", "human_type", "keyboard", "evaluate",
+        "type", "human_type", "goto", "type", "clear_intervention", "goto", "clear_intervention",
+    ]
+    assert operations == expected
 
 
 def main() -> None:
@@ -129,8 +134,19 @@ def main() -> None:
             asyncio.run(fake_phone(base, port, key))
             result = json.loads((root / "results.json").read_text())
             assert result["complete"] is True
-            assert len(result["steps"]) == 18 and all(item["result"] == "PASS" for item in result["steps"])
+            assert len(result["steps"]) == 19 and all(item["result"] == "PASS" for item in result["steps"])
             assert (root / "results.json").stat().st_mode & 0o077 == 0
+            assert key not in json.dumps(result) and relay_url not in json.dumps(result)
+            # A new session must erase the prior PASS; on a wrong page it must
+            # stop after a read-only fixture check, before capture or input.
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            asyncio.run(fake_phone(base, port, key, wrong_fixture=True))
+            result = json.loads((root / "results.json").read_text())
+            assert result["complete"] is False
+            assert len(result["steps"]) == 3
+            assert result["steps"][-1]["step"] == "verify isolated fixture"
+            assert result["steps"][-1]["result"] == "FAIL"
             assert key not in json.dumps(result) and relay_url not in json.dumps(result)
         finally:
             proc.terminate()

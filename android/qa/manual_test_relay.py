@@ -131,6 +131,11 @@ async def run(args):
             return
         active = True
         try:
+            # Every accepted phone session gets a fresh report; a previous PASS
+            # must not carry over to a later incomplete or failed attempt.
+            report["steps"] = []
+            report["complete"] = False
+            write_report(args.results_file, report)
             incoming = json.loads(await asyncio.wait_for(socket.recv(), 45))
             signed = isinstance(incoming.get("args"), str) and incoming.get("op") == "heartbeat" and hmac.compare_digest(
                 sign(key, incoming.get("id", ""), incoming.get("ts", 0), incoming.get("op", ""), incoming.get("args", "")), incoming.get("sig", ""))
@@ -148,8 +153,12 @@ async def run(args):
                 mark("isolated fixture configuration", False, "invalid test WSS URL")
                 return
             fixture_base = urlunsplit(("https", parsed.netloc, "", "", ""))
+            fixture_url = fixture_base + "/fixture"
             steps = [
                 ("health", {}, "health", 200),
+                # Read-only precondition returning only a boolean, not the active
+                # URL or any page contents. Stop before screenshot/input if wrong.
+                ("evaluate", {"js": "location.href === " + json.dumps(fixture_url)}, "verify isolated fixture", 200),
                 ("screenshot", {"quality": 75, "maxWidth": 720}, "screenshot", 200),
                 ("human_scroll", {"kind": "wheel", "direction": 1}, "human/scroll", 200),
                 ("media", {}, "audio source discovery", 200),
@@ -192,6 +201,8 @@ async def run(args):
                     mark(label, False, "no response; result may be unknown; do not automatically retry")
                     break
                 ok = isinstance(result, dict) and result.get("status") == expected_status
+                if ok and label == "verify isolated fixture":
+                    ok = isinstance(result.get("result"), dict) and result["result"].get("result") is True
                 if ok and op == "screenshot":
                     try:
                         image = base64.b64decode(result["result"]["image_b64"], validate=True)
