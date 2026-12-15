@@ -32,12 +32,27 @@ internal class CdpLeaseGate {
 
     /** Invalidates this lease and closes all sockets without holding the lock during I/O. */
     fun revoke(onlyIfCurrent: Long? = null): Boolean {
-        val resources = synchronized(lock) {
-            if (onlyIfCurrent != null && onlyIfCurrent != generation) return false
-            generation++
-            open.toList().also { open.clear() }
-        }
+        val resources = invalidate(onlyIfCurrent) ?: return false
         resources.forEach { runCatching { it.close() } }
         return true
+    }
+
+    /**
+     * Invalidate synchronously, but never wait for an Android LocalSocket close
+     * on the UI thread: a provider's connect/close may itself block. Closing is
+     * best effort; a message already sent still has an ambiguous outcome.
+     */
+    fun revokeAsync(onlyIfCurrent: Long? = null): Boolean {
+        val resources = invalidate(onlyIfCurrent) ?: return false
+        resources.forEach { resource ->
+            Thread({ runCatching { resource.close() } }, "gf-cdp-close").apply { isDaemon = true }.start()
+        }
+        return true
+    }
+
+    private fun invalidate(onlyIfCurrent: Long?): List<Closeable>? = synchronized(lock) {
+        if (onlyIfCurrent != null && onlyIfCurrent != generation) return@synchronized null
+        generation++
+        open.toList().also { open.clear() }
     }
 }

@@ -84,7 +84,8 @@ class HttpApi(
                     val apiError = ApiError.upstream("Unhandled error: ${error.javaClass.simpleName}: ${error.message?.take(200)}")
                     HttpResponse(apiError.status, apiError.toJsonObject(), "application/json")
                 }
-                writeResponse(socket.getOutputStream(), request.method == "HEAD", response)
+                val bodyBytes = writeResponse(socket.getOutputStream(), request.method == "HEAD", response)
+                layer.metrics.recordEgress("${request.method} ${request.path}", bodyBytes)
             }.onFailure { runCatching { client.close() } }
         }
     }
@@ -172,7 +173,7 @@ class HttpApi(
         return null
     }
 
-    private fun writeResponse(output: OutputStream, headOnly: Boolean, response: HttpResponse) {
+    private fun writeResponse(output: OutputStream, headOnly: Boolean, response: HttpResponse): Long {
         val bodyBytes = response.body.toByteArray(Charsets.UTF_8)
         val builder = StringBuilder()
         builder.append("HTTP/1.1 ${response.status} ${reason(response.status)}\r\n")
@@ -187,6 +188,7 @@ class HttpApi(
         output.write(builder.toString().toByteArray(Charsets.ISO_8859_1))
         if (!headOnly) output.write(bodyBytes)
         output.flush()
+        return if (headOnly) 0L else bodyBytes.size.toLong()
     }
 
     private fun reason(status: Int): String = when (status) {

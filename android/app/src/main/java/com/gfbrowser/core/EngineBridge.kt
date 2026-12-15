@@ -33,6 +33,8 @@ interface EngineBridge {
     suspend fun touchDown(x: Double, y: Double)
     suspend fun touchMove(x: Double, y: Double)
     suspend fun touchUp(x: Double, y: Double)
+    /** Cancel an in-progress gesture when GF mode or pause interrupts a multi-step action. */
+    suspend fun touchCancel(x: Double, y: Double) {}
     suspend fun wheelAt(x: Double, y: Double, dy: Double)
 
     /** Element box in CSS pixels: x, y, width, height, or null. */

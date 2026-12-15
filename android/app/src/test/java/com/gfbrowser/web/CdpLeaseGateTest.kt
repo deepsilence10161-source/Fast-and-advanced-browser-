@@ -29,6 +29,27 @@ class CdpLeaseGateTest {
         gate.check(next)
     }
 
+    @Test fun asynchronousRevocationInvalidatesBeforePotentiallyBlockingClose() {
+        val gate = CdpLeaseGate()
+        val lease = gate.lease()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        gate.track(lease, Closeable {
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            closed.countDown()
+        })
+        try {
+            assertTrue(gate.revokeAsync(lease))
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, closed.count)
+            assertTrue(runCatching { gate.check(lease) }.exceptionOrNull() is IOException)
+            assertFalse(gate.revokeAsync(lease))
+        } finally { release.countDown() }
+        assertTrue(closed.await(5, TimeUnit.SECONDS))
+    }
+
     @Test fun aLateConnectionCannotRegisterAfterRevocationEvenIfOptedInAgain() {
         val gate = CdpLeaseGate()
         val oldLease = gate.lease()

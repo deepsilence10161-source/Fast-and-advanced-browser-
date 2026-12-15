@@ -233,12 +233,13 @@ class GfApp : Application() {
     }
 
     @Synchronized fun setGfModeEnabled(enabled: Boolean) {
+        // Publish OFF before cleanup so dispatchers see it even if I/O stalls.
+        layer.setGfMode(enabled)
         if (!enabled) {
             cdpInputOptIn = false
-            engine.disableCdpInputNow()
+            engine.stopAgentWorkNow()
         }
         prefs.edit().putBoolean(KEY_GF_MODE, enabled).apply()
-        layer.setGfMode(enabled)
         applyRuntimePreferences()
         persistSecrets()
     }
@@ -255,7 +256,7 @@ class GfApp : Application() {
             }
         } else {
             cdpInputOptIn = false
-            engine.disableCdpInputNow()
+            engine.stopAgentWorkNow()
             httpApi.stop()
             stopRelay()
             bootstrapJob?.cancel()
@@ -305,7 +306,7 @@ class GfApp : Application() {
     /** Hard kill for panic handling: closes listener and relay instantly. */
     @Synchronized fun emergencyStopAgentChannels() {
         cdpInputOptIn = false
-        engine.disableCdpInputNow()
+        engine.stopAgentWorkNow()
         httpApi.stop()
         stopRelay()
         bootstrapJob?.cancel()

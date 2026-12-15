@@ -47,8 +47,8 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -57,7 +57,6 @@ import java.lang.ref.WeakReference
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -120,6 +119,16 @@ class WebViewEngine(
 
     private fun notifyBrowserUiChanged() { browserUiObserver?.invoke() }
 
+    private data class TouchGesture(
+        val view: WebView,
+        val downTime: Long,
+        val scale: Double,
+        var x: Float,
+        var y: Float,
+    )
+
+    // Accessed only on the main thread. CommandLayer serializes gesture routes.
+    private var touchGesture: TouchGesture? = null
     private val main = Handler(Looper.getMainLooper())
     private val tabs = LinkedHashMap<String, Tab>()
     private val tabCounter = AtomicInteger(0)
@@ -137,11 +146,9 @@ class WebViewEngine(
     private val privateRoutes = PrivateNetworkRoutes(100)
     private val cdpTransport = CdpInputTransport()
     private val cdpMutex = Mutex()
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    private val http = SafeMediaTransfer.client()
+    private val agentMediaLock = Any()
+    private val agentMediaCalls = mutableSetOf<Call>()
     private var lastBackupAtMs = 0L
     // Captured from the real WebView on the main thread for media requests.
     @Volatile private var webViewUserAgent: String? = null
@@ -488,6 +495,23 @@ class WebViewEngine(
         }
     }
 
+    /** Check pause/GF mode on the WebView thread immediately before each input script. */
+    private suspend fun evalAgentInput(webView: WebView, expression: String): String? {
+        val deferred = CompletableDeferred<String?>()
+        onMain {
+            if (!deferred.isActive) return@onMain
+            when {
+                !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
+                state.paused -> deferred.completeExceptionally(ApiError.paused())
+                tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
+                else -> runCatching {
+                    webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
+                }.onFailure { deferred.completeExceptionally(it) }
+            }
+        }
+        return try { deferred.await() } finally { if (!deferred.isCompleted) deferred.cancel() }
+    }
+
     private fun decodeJsResult(raw: String?): Any? {
         if (raw == null || raw == "null" || raw.isEmpty()) return null
         val trimmed = raw.trim()
@@ -580,7 +604,7 @@ class WebViewEngine(
 
     override suspend fun click(selector: String?, x: Double?, y: Double?, frame: String?) {
         if (selector != null) {
-            val raw = evalRaw(activeTab().webView, SnapshotScripts.clickSelector(selector))
+            val raw = evalAgentInput(onMainResult { activeTab().webView }, SnapshotScripts.clickSelector(selector))
             val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
             if (!json.optBoolean("ok", false)) {
                 // Fallback: scroll into view then tap the centre via real touch events.
@@ -601,18 +625,29 @@ class WebViewEngine(
 
     private suspend fun tap(deviceX: Double, deviceY: Double) {
         val tab = onMainResult { activeTab() }
-        val down = SystemClockCompat.now()
-        onMain {
-            val event = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, deviceX.toFloat(), deviceY.toFloat(), 0)
-            tab.webView.dispatchTouchEvent(event)
-            event.recycle()
+        val gesture = onMainResult {
+            requireTouchAvailable(tab.webView)
+            cancelTouchOnMain()
+            TouchGesture(tab.webView, SystemClockCompat.now(), 1.0, deviceX.toFloat(), deviceY.toFloat()).also {
+                touchGesture = it
+                try { emitTouchOnMain(it, MotionEvent.ACTION_DOWN) } catch (error: Exception) {
+                    touchGesture = null
+                    throw error
+                }
+            }
         }
-        kotlinx.coroutines.delay(60)
-        val up = SystemClockCompat.now()
-        onMain {
-            val event = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, deviceX.toFloat(), deviceY.toFloat(), 0)
-            tab.webView.dispatchTouchEvent(event)
-            event.recycle()
+        var pointerDown = true
+        try {
+            kotlinx.coroutines.delay(60)
+            onMainResult {
+                requireTouchAvailable(gesture.view)
+                if (touchGesture !== gesture) throw ApiError.unavailable("The touch gesture is no longer active.")
+                emitTouchOnMain(gesture, MotionEvent.ACTION_UP)
+                touchGesture = null
+            }
+            pointerDown = false
+        } finally {
+            if (pointerDown) withContext(NonCancellable) { onMainResult { if (touchGesture === gesture) cancelTouchOnMain() } }
         }
     }
 
@@ -649,7 +684,7 @@ class WebViewEngine(
               return 'ok';
             })()
         """.trimIndent()
-        when (decodeJsResult(evalRaw(tab.webView, focusScript))) {
+        when (decodeJsResult(evalAgentInput(tab.webView, focusScript))) {
             "missing" -> throw ApiError.notFound("Element not found: $selector")
             "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
             "ok" -> Unit
@@ -669,7 +704,7 @@ class WebViewEngine(
     }
 
     private suspend fun insertTextChecked(webView: WebView, value: String) {
-        when (decodeJsResult(evalRaw(webView, insertScript(value)))) {
+        when (decodeJsResult(evalAgentInput(webView, insertScript(value)))) {
             "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
             "ok" -> Unit
             else -> throw ApiError.upstream("The target input was no longer available.")
@@ -697,7 +732,7 @@ class WebViewEngine(
     """.trimIndent()
 
     override suspend fun select(selector: String, values: List<String>): List<String> {
-        val raw = evalRaw(activeTab().webView, """
+        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return JSON.stringify({ error: 'not_found' });
@@ -724,7 +759,7 @@ class WebViewEngine(
     }
 
     override suspend fun check(selector: String, checked: Boolean) {
-        val raw = evalRaw(activeTab().webView, """
+        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return 'missing';
@@ -738,7 +773,7 @@ class WebViewEngine(
     }
 
     override suspend fun hover(selector: String) {
-        val raw = evalRaw(activeTab().webView, """
+        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return 'missing';
@@ -753,7 +788,7 @@ class WebViewEngine(
 
     override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?> {
         val body = SnapshotScripts.scrollBy()
-        val raw = evalRaw(activeTab().webView, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
+        val raw = evalAgentInput(onMainResult { activeTab().webView }, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
         val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         return linkedMapOf("x" to json.optDouble("x", 0.0), "y" to json.optDouble("y", 0.0))
     }
@@ -791,6 +826,13 @@ class WebViewEngine(
     fun disableCdpInputNow() {
         cdpTransport.revoke()
         onMain { WebView.setWebContentsDebuggingEnabled(false) }
+    }
+
+    /** Best-effort cancellation of agent media I/O; normal human downloads are separate. */
+    fun stopAgentWorkNow() {
+        disableCdpInputNow()
+        val calls = synchronized(agentMediaLock) { agentMediaCalls.toList().also { agentMediaCalls.clear() } }
+        calls.forEach { call -> Thread({ call.cancel() }, "gf-media-cancel").apply { isDaemon = true }.start() }
     }
 
     private data class CdpKey(val code: String, val virtualKey: Int, val text: String? = null, val modifiers: Int = 0)
@@ -908,7 +950,8 @@ class WebViewEngine(
         } finally {
             withContext(NonCancellable) {
                 main.removeCallbacks(watchdog)
-                selected?.close()
+                // Invalidate first; LocalSocket.close may block, so the gate
+                // closes tracked sockets off the UI thread on a best-effort basis.
                 cdpTransport.revoke(lease)
                 onMainResult { WebView.setWebContentsDebuggingEnabled(false) }
                 runCatching { withTimeout(1_000) { evalRaw(webView, "delete window[$markerJson]") } }
@@ -918,31 +961,83 @@ class WebViewEngine(
 
     // ---------------- EngineBridge: touch + wheel for humanizer ----------------
 
-    override suspend fun touchDown(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_DOWN, x, y)
-    override suspend fun touchMove(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_MOVE, x, y)
-    override suspend fun touchUp(x: Double, y: Double) = dispatchTouch(MotionEvent.ACTION_UP, x, y)
-
-    private suspend fun dispatchTouch(action: Int, x: Double, y: Double) {
+    override suspend fun touchDown(x: Double, y: Double) {
         val tab = onMainResult { activeTab() }
-        val device = cssToDevicePoint(x, y, viewport())
-        val now = SystemClockCompat.now()
-        onMain {
-            val event = MotionEvent.obtain(now, now, action, device.first.toFloat(), device.second.toFloat(), 0)
-            tab.webView.dispatchTouchEvent(event)
-            event.recycle()
+        val page = viewport()
+        onMainResult {
+            requireTouchAvailable(tab.webView)
+            // Recover from any unfinished gesture before beginning another.
+            cancelTouchOnMain()
+            val cssWidth = page["width"]?.takeIf { it > 0 } ?: 390.0
+            val scale = if (tab.webView.width > 0) tab.webView.width / cssWidth else context.resources.displayMetrics.density.toDouble()
+            val now = SystemClockCompat.now()
+            val gesture = TouchGesture(tab.webView, now, scale, (x * scale).toFloat(), (y * scale).toFloat())
+            touchGesture = gesture
+            try {
+                emitTouchOnMain(gesture, MotionEvent.ACTION_DOWN)
+            } catch (error: Exception) {
+                touchGesture = null
+                throw error
+            }
         }
+    }
+
+    override suspend fun touchMove(x: Double, y: Double) = continueTouch(MotionEvent.ACTION_MOVE, x, y)
+    override suspend fun touchUp(x: Double, y: Double) = continueTouch(MotionEvent.ACTION_UP, x, y)
+    override suspend fun touchCancel(x: Double, y: Double) = onMainResult { cancelTouchOnMain() }
+
+    private suspend fun continueTouch(action: Int, x: Double, y: Double) = onMainResult {
+        val gesture = touchGesture
+        if (gesture == null) {
+            // Mobile has no mouse cursor: a pre-down Bezier move is pacing only.
+            if (action == MotionEvent.ACTION_MOVE && state.gfMode && !state.paused) return@onMainResult
+            throw ApiError.unavailable("The touch gesture is no longer active.")
+        }
+        try {
+            requireTouchAvailable(gesture.view)
+            gesture.x = (x * gesture.scale).toFloat()
+            gesture.y = (y * gesture.scale).toFloat()
+            emitTouchOnMain(gesture, action)
+            if (action == MotionEvent.ACTION_UP) touchGesture = null
+        } catch (error: Exception) {
+            cancelTouchOnMain()
+            throw error
+        }
+    }
+
+    private fun requireTouchAvailable(view: WebView) {
+        if (!state.gfMode) throw ApiError.unavailable("GF Mode is OFF; touch stopped.")
+        if (state.paused) throw ApiError.paused()
+        if (!view.isShown || tabs[activeTabId]?.webView !== view) throw ApiError.unavailable("Active browser changed; touch stopped.")
+    }
+
+    private fun emitTouchOnMain(gesture: TouchGesture, action: Int) {
+        val event = MotionEvent.obtain(gesture.downTime, SystemClockCompat.now(), action, gesture.x, gesture.y, 0)
+        try { gesture.view.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+
+    private fun cancelTouchOnMain() {
+        val gesture = touchGesture ?: return
+        touchGesture = null
+        runCatching { emitTouchOnMain(gesture, MotionEvent.ACTION_CANCEL) }
     }
 
     override suspend fun wheelAt(x: Double, y: Double, dy: Double) {
         // Mobile WebViews have no wheel event; translate a wheel delta into a short drag.
         val startY = y + 4
         touchDown(x, startY)
-        kotlinx.coroutines.delay(16)
-        touchMove(x, startY - dy * 0.5)
-        kotlinx.coroutines.delay(16)
-        touchMove(x, startY - dy * 0.85)
-        kotlinx.coroutines.delay(16)
-        touchUp(x, startY - dy)
+        var pointerDown = true
+        try {
+            kotlinx.coroutines.delay(16)
+            touchMove(x, startY - dy * 0.5)
+            kotlinx.coroutines.delay(16)
+            touchMove(x, startY - dy * 0.85)
+            kotlinx.coroutines.delay(16)
+            touchUp(x, startY - dy)
+            pointerDown = false
+        } finally {
+            if (pointerDown) withContext(NonCancellable) { runCatching { touchCancel(x, startY - dy) } }
+        }
     }
 
     /** CSS px → device px using the WebView's scale + density. */
@@ -1113,71 +1208,75 @@ class WebViewEngine(
     }
 
     override suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?> {
-        if (url.startsWith("blob:")) {
-            return downloadBlobViaJs(url, maxBytes, filename)
-        }
-        return kotlinx.coroutines.withContext(Dispatchers.IO) { downloadMediaSync(url, maxBytes, filename) }
+        SafeMediaTransfer.validateLimit(maxBytes)
+        if (url.startsWith("blob:")) throw ApiError.badRequest("Blob downloads are not supported in this build.")
+        return kotlinx.coroutines.withContext(Dispatchers.IO) { downloadMediaSync(url, maxBytes, filename, agentRequest = true) }
     }
 
-    private suspend fun downloadBlobViaJs(blobUrl: String, maxBytes: Long, filename: String?): Map<String, Any?> {
-        val script = """
-            (async function () {
-              const response = await fetch(${SnapshotScripts.jsonString(blobUrl)});
-              const buffer = await response.arrayBuffer();
-              if (buffer.byteLength > $maxBytes) throw new Error('Media exceeds maxBytes');
-              let binary = '';
-              const bytes = new Uint8Array(buffer);
-              for (let i = 0; i < bytes.length; i += 32768) {
-                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-              }
-              return btoa(binary);
-            })()
-        """.trimIndent()
-        val encoded = runCatching { unquote(evalRaw(activeTab().webView, script) ?: "\"\"") }
-            .getOrNull()?.takeIf { it.isNotBlank() }
-            ?: throw ApiError.badRequest("Blob media could not be fetched.")
-        val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrElse { throw ApiError.badRequest("Blob media decode failed.") }
-        if (bytes.size > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
-        return saveDownload(UUID.randomUUID().toString(), filename ?: "blob-media", "application/octet-stream", bytes)
+    private fun requireAgentMediaActive() {
+        if (!state.gfMode) throw ApiError.unavailable("GF Mode is OFF; media download stopped.")
+        if (state.paused) throw ApiError.paused()
     }
 
-    private fun downloadMediaSync(url: String, maxBytes: Long, filename: String?): Map<String, Any?> {
-        val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-        val requestBuilder = Request.Builder().url(url)
-        webViewUserAgent?.let { requestBuilder.header("User-Agent", it) }
-        if (!cookies.isNullOrBlank()) requestBuilder.header("Cookie", cookies)
-        val tab = tabs[activeTabId]
-        if (tab != null) runCatching { requestBuilder.header("Referer", tab.url) }
-        http.newCall(requestBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful) throw ApiError.badRequest("Media download returned HTTP ${response.code}.")
-            val declared = response.header("Content-Length")?.toLongOrNull() ?: 0L
-            if (declared > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
-            val contentType = response.header("Content-Type")?.substringBefore(';') ?: "application/octet-stream"
-            val body = response.body
-            val bytes = body?.bytes() ?: throw ApiError.badRequest("Empty media response.")
-            if (bytes.size > maxBytes) throw ApiError.badRequest("Media exceeds maxBytes.")
-            val name = filename ?: guessFilename(url, null)
-            return saveDownload(UUID.randomUUID().toString(), name, contentType, bytes)
+    private fun downloadMediaSync(url: String, maxBytes: Long, filename: String?, agentRequest: Boolean = false): Map<String, Any?> {
+        SafeMediaTransfer.validateLimit(maxBytes)
+        val target = url.toHttpUrlOrNull() ?: throw ApiError.badRequest("Media URL must be HTTP or HTTPS.")
+        val registered = ArrayList<Call>()
+        try {
+            // Cookies are selected per URL for the original origin only; a
+            // redirected CDN never receives cookies from another origin.
+            SafeMediaTransfer.execute(http, target, webViewUserAgent, onCall = { call ->
+                if (agentRequest) synchronized(agentMediaLock) {
+                    requireAgentMediaActive()
+                    agentMediaCalls.add(call)
+                    registered.add(call)
+                }
+            }) { current ->
+                runCatching { CookieManager.getInstance().getCookie(current.toString()) }.getOrNull()
+            }.use { response ->
+                if (agentRequest) requireAgentMediaActive()
+                if (!response.isSuccessful) throw ApiError.badRequest("Media download returned HTTP ${response.code}.")
+                val declared = response.header("Content-Length")?.toLongOrNull() ?: 0L
+                if (declared > maxBytes) throw ApiError.payloadTooLarge("Media exceeds maxBytes.")
+                val contentType = response.header("Content-Type")?.substringBefore(';') ?: "application/octet-stream"
+                val body = response.body ?: throw ApiError.badRequest("Empty media response.")
+                val name = filename ?: guessFilename(url, null)
+                return body.byteStream().use { input ->
+                    saveDownload(name, contentType, input, maxBytes) { if (agentRequest) requireAgentMediaActive() }
+                }
+            }
+        } finally {
+            synchronized(agentMediaLock) { agentMediaCalls.removeAll(registered.toSet()) }
         }
     }
 
-    private fun saveDownload(id: String, filename: String, contentType: String, bytes: ByteArray): Map<String, Any?> {
-        val dir = File(context.filesDir, "gf/downloads").apply { mkdirs() }
+    private fun saveDownload(filename: String, contentType: String, input: java.io.InputStream, maxBytes: Long, ensureActive: () -> Unit): Map<String, Any?> {
+        val dir = File(context.filesDir, "gf/downloads")
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw ApiError.unavailable("Download storage is unavailable.")
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "-").take(160).ifBlank { "media.bin" }
-        val file = File(dir, safeName)
-        val finalFile = if (file.exists()) File(dir, "${System.currentTimeMillis()}-$safeName") else file
-        finalFile.writeBytes(bytes)
+        val ref = SafeMediaTransfer.newRef()
+        val file = FileRefPolicy.resolve(dir, ref).first
+        if (!file.createNewFile()) throw ApiError.unavailable("Could not reserve a download reference.")
+        val copied = try {
+            file.outputStream().buffered().use { output -> SafeMediaTransfer.copyBounded(input, output, maxBytes, ensureActive) }
+        } catch (error: Exception) {
+            file.delete()
+            throw error
+        }
         val record = linkedMapOf<String, Any?>(
-            "file_ref" to "gf-" + com.gfbrowser.core.AbbBackup.sha256Hex((finalFile.name + bytes.size).toByteArray()).take(16),
-            "path" to finalFile.absolutePath,
-            "bytes" to bytes.size,
+            "file_ref" to ref,
+            "display_name" to safeName,
+            "path" to file.absolutePath,
+            "bytes" to copied.bytes,
             "content_type" to contentType,
-            "sha256" to com.gfbrowser.core.AbbBackup.sha256Hex(bytes),
+            "sha256" to copied.sha256,
             "completed_at_ms" to System.currentTimeMillis(),
         )
-        downloads.addLast(record)
-        trim(downloads, 200)
-        state.downloads = downloads.toList()
+        synchronized(downloads) {
+            downloads.addLast(record)
+            trim(downloads, 200)
+            state.downloads = downloads.toList()
+        }
         return record
     }
 
@@ -1264,18 +1363,19 @@ class WebViewEngine(
             "console" to consoleLog.toList(),
             "errors" to errorLog.toList(),
             "dialogs" to dialogLog.toList(),
-            "downloads" to downloads.toList(),
+            "downloads" to synchronized(downloads) { downloads.toList() },
         )
         state.consoleLog = consoleLog.toList()
         state.errors = errorLog.toList()
         state.dialogs = dialogLog.toList()
-        state.downloads = downloads.toList()
+        state.downloads = synchronized(downloads) { downloads.toList() }
         return snapshot
     }
 
     override suspend fun pushFile(fileRef: String, base64Chunk: String, offset: Long): Map<String, Any?> {
         val dir = File(context.filesDir, "gf/files").apply { mkdirs() }
         val (file, safe) = FileRefPolicy.resolve(dir, fileRef)
+        if (SafeMediaTransfer.isDownloadRef(safe)) throw ApiError.badRequest("This reference is reserved for downloads.")
         val bytes = Base64.getDecoder().decode(base64Chunk)
         java.io.RandomAccessFile(file, "rw").use { randomAccess ->
             randomAccess.seek(offset)
@@ -1286,8 +1386,11 @@ class WebViewEngine(
 
     override suspend fun pullFile(fileRef: String, offset: Long, length: Int): Map<String, Any?> {
         val dir = File(context.filesDir, "gf/files")
-        val (file, safe) = FileRefPolicy.resolve(dir, fileRef)
-        if (!file.exists()) throw ApiError.notFound("File not found: $fileRef", "file_not_found")
+        val (uploaded, safe) = FileRefPolicy.resolve(dir, fileRef)
+        val file = if (SafeMediaTransfer.isDownloadRef(safe)) {
+            FileRefPolicy.resolve(File(context.filesDir, "gf/downloads"), safe).first
+        } else uploaded
+        if (!file.isFile) throw ApiError.notFound("File not found: $fileRef", "file_not_found")
         val total = file.length()
         if (offset > total) throw ApiError.badRequest("offset past end of file")
         val chunkSize = minOf(length.toLong(), total - offset).toInt()

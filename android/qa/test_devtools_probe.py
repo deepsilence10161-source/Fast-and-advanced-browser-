@@ -6,7 +6,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from emulator_ui_smoke import assert_devtools_http_unreachable, assert_no_devtools_socket
+from emulator_ui_smoke import assert_devtools_http_reachable, assert_devtools_http_unreachable, assert_no_devtools_socket
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -26,6 +26,17 @@ class DevtoolsProbeTest(unittest.TestCase):
         try:
             with self.assertRaisesRegex(AssertionError, "HTTP 404"):
                 assert_devtools_http_unreachable("http://127.0.0.1:%d/json/list" % server.server_port)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_http_404_is_a_positive_reachability_control(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert_devtools_http_reachable("http://127.0.0.1:%d/json/list" % server.server_port)
         finally:
             server.shutdown()
             server.server_close()

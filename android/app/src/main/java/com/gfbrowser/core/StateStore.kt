@@ -20,7 +20,7 @@ data class AgentState(
     var errors: List<Map<String, Any?>> = emptyList(),
     var dialogs: List<Map<String, Any?>> = emptyList(),
     @Volatile var passwordFieldFocused: Boolean = false,
-    var downloads: List<Map<String, Any?>> = emptyList(),
+    @Volatile var downloads: List<Map<String, Any?>> = emptyList(),
     var relayConnected: Boolean = false,
     var lastHeartbeatMs: Long = 0L,
 )

@@ -155,6 +155,7 @@ class CoreLogicTest {
     class FakeEngine : EngineBridge {
         var evalResult: Any? = null
         val clicks = ArrayList<String>()
+        val touches = ArrayList<String>()
         var lastUrl = "about:blank"
         var body = "hello"
         var passwordFocused = false
@@ -180,9 +181,10 @@ class CoreLogicTest {
         override suspend fun hover(selector: String) {}
         override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean) = mapOf("x" to 0.0, "y" to dy)
         override suspend fun pressKey(key: String): String = "fake"
-        override suspend fun touchDown(x: Double, y: Double) {}
-        override suspend fun touchMove(x: Double, y: Double) {}
-        override suspend fun touchUp(x: Double, y: Double) {}
+        override suspend fun touchDown(x: Double, y: Double) { touches += "down" }
+        override suspend fun touchMove(x: Double, y: Double) { touches += "move" }
+        override suspend fun touchUp(x: Double, y: Double) { touches += "up" }
+        override suspend fun touchCancel(x: Double, y: Double) { touches += "cancel" }
         override suspend fun wheelAt(x: Double, y: Double, dy: Double) {}
         override suspend fun elementBox(selector: String): Map<String, Double>? = mapOf("x" to 10.0, "y" to 20.0, "width" to 100.0, "height" to 40.0)
         override suspend fun viewport(): Map<String, Double> = mapOf("width" to 390.0, "height" to 800.0, "dpr" to 2.0)
@@ -334,6 +336,19 @@ class CoreLogicTest {
         val scrolled = l.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(), JSONObject().put("kind", "reel").put("direction", 1).put("seed", 3), master)
         assertEquals("reel", scrolled["kind"])
         assertTrue((scrolled["steps"] as Int) in 7..13)
+    }
+
+    @Test
+    fun gfOffCancelsAnInProgressHumanGesture() = runBlocking {
+        val engine = FakeEngine()
+        val state = AgentState(gfMode = true)
+        val layer = CommandLayer(GfConfig(), engine, state, sleeper = { state.gfMode = false })
+        val error = runCatching {
+            layer.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(),
+                JSONObject().put("kind", "reel").put("seed", 5), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals(503, error.status)
+        assertEquals(listOf("down", "move", "cancel"), engine.touches)
     }
 
     @Test

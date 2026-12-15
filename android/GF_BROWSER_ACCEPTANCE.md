@@ -1,6 +1,6 @@
 # GF Browser — Acceptance Report (v1.0-mvp)
 
-> **Correction for readers of this historical v1.0 report:** the older text below overstated several unverified features. The current source does not implement an Android file chooser or active WebView-profile restore, and it does not enable WebView debugging via `setWebContentsDebuggingEnabled`. The APK contains no bundled native libraries, so an “arm64-only” claim cannot be inferred from `abiFilters` alone. Login persistence, session recovery and device performance remain unverified. See `README.md` and `GF_BROWSER_UI_ACCEPTANCE.md` for the current UI build and evidence.
+> **Correction for readers of this historical v1.0 report:** the older text below overstated several unverified features. The current source does not implement an Android file chooser or active WebView-profile restore, and the current experimental, explicitly opted-in CDP keyboard mode can temporarily enable process-wide WebView debugging (see `CDP_INPUT_SECURITY.md`). The APK contains no bundled native libraries, so an “arm64-only” claim cannot be inferred from `abiFilters` alone. Login persistence, session recovery and device performance remain unverified. See `README.md` and `GF_BROWSER_UI_ACCEPTANCE.md` for the current UI build and evidence.
 
 Rule: **no claim without evidence.** Sections are marked **[SANDBOX-VERIFIED]** or **[DEVICE-PENDING]**.
 The sandbox has no Android device/emulator with ColorOS or Instagram login — anything needing the physical OPPO A6x 5G is listed as pending with the exact command to run.
@@ -58,7 +58,7 @@ Nothing below has been run on hardware yet. Each item lists the exact steps so y
 | 7 | Burst 300 → 429 + Retry-After | ✅ logic verified (unit) · ⏳ over HTTP pending | `for i in $(seq 300); do curl -s -o /dev/null -w "%{http_code}\n" -X POST .../click; done` |
 | 8 | Kartoot Panel shows each test-4 command with correct label; PAUSE halts mid-burst | ⏳ DEVICE-PENDING | watch GF Activity tab during burst → tap PAUSE GF → 423 responses |
 | 9 | Battery: screen off, GF idle, 30-min soak → service + WS heartbeat, RAM stable | ⏳ DEVICE-PENDING | `adb shell dumpsys meminfo com.gfbrowser` at 0/15/30 min; relay heartbeat timestamps |
-| 10 | Backup → wipe app → restore → IG still logged in | ⏳ DEVICE-PENDING | Settings → Export .abb → `adb shell pm clear com.gfbrowser` → reinstall → Restore → check IG |
+| 10 | Backup → wipe app → restore → IG still logged in | ⏳ DEVICE-PENDING | Do not clear app data or uninstall. Active WebView-profile restore is not implemented; test only disposable fixture data until a real restore exists. |
 
 > Honest status: **Part A is real, automated, reproducible evidence** (17/17 pass on CI, commit 500fcb1). **Part B requires the physical device** — it is not faked, not simulated, and not claimed.
 
@@ -81,7 +81,7 @@ The app already surfaces live `battery_percent`, `ram_used_mb`, `tab_count` on `
 ## Part D — Known limitations (unchanged from README §8)
 
 - Device-only tests pending (see Part B).
-- WebView JS bridge, not raw CDP sockets (WebView does not expose a local CDP port to apps); `setWebContentsDebuggingEnabled(true)` is on for debug builds.
+- Historical v1.0 note (obsolete for v1.2): the current branch includes an experimental, default-off local-socket CDP keyboard mode; see `CDP_INPUT_SECURITY.md`. Debuggable builds may expose debugging automatically and are not safe for personal accounts.
 - Screencast = JPEG frame polling at ≤ 2 fps; no continuous video stream.
 - Instagram story upload needs the in-app file picker path; DRM/blob-only media download out of MVP scope.
 - Phase-2 custom Chromium engine: `EngineBridge` is the swap seam — one new implementation, zero changes to CommandLayer/HttpApi/RelayClient/UI.

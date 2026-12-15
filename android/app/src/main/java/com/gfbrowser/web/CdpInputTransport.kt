@@ -29,7 +29,7 @@ internal class CdpInputTransport {
 
     fun lease(): Long = gate.lease()
     fun check(lease: Long) = gate.check(lease)
-    fun revoke(onlyIfCurrent: Long? = null): Boolean = gate.revoke(onlyIfCurrent)
+    fun revoke(onlyIfCurrent: Long? = null): Boolean = gate.revokeAsync(onlyIfCurrent)
 
     private fun connect(lease: Long): LocalSocket {
         val socket = LocalSocket()

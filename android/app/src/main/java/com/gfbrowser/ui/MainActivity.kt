@@ -358,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         btnPauseGf.setOnClickListener {
             if (!app.state.gfMode) return@setOnClickListener
             app.layer.setPaused(!app.state.paused)
-            if (app.state.paused) app.engine.disableCdpInputNow()
+            if (app.state.paused) app.engine.stopAgentWorkNow()
             refreshStateCard()
             renderFeed()
             toast(if (app.state.paused) "GF को रोक दिया गया है।" else "GF फिर चालू है।")

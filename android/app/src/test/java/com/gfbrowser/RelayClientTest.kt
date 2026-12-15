@@ -104,6 +104,52 @@ class RelayClientTest {
         }
     }
 
+    @Test fun legacyObjectAndAbsentArgsUseTheirSignedRepresentation() {
+        Fixture(CoreLogicTest.FakeEngine()).use { f ->
+            val ts = System.currentTimeMillis()
+            val objectArgs = JSONObject().put("fixture", "harmless")
+            val objectSig = HmacEnvelope.sign(f.key, "legacy-object", ts, "health", objectArgs.toString())
+            f.socket.get().send(JSONObject().put("id", "legacy-object").put("ts", ts).put("op", "health")
+                .put("args", objectArgs).put("sig", objectSig).toString())
+            assertEquals(200, f.response("legacy-object").getInt("status"))
+
+            val emptySig = HmacEnvelope.sign(f.key, "legacy-empty", ts, "health", "{}")
+            f.socket.get().send(JSONObject().put("id", "legacy-empty").put("ts", ts).put("op", "health")
+                .put("sig", emptySig).toString())
+            assertEquals(200, f.response("legacy-empty").getInt("status"))
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while ((f.layer.metrics.snapshot()["calls"] as Map<*, *>)["GET /health"] != 2L && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(2L, (f.layer.metrics.snapshot()["calls"] as Map<*, *>)["GET /health"])
+            assertTrue(f.layer.metrics.totalEgressBytes > 0)
+        }
+    }
+
+    @Test fun stopWhileHandshakeIsPendingDoesNotReconnect() {
+        val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+        val serverCert = HandshakeCertificates.Builder().heldCertificate(cert).build()
+        val clientCert = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+        val server = MockWebServer()
+        server.useHttps(serverCert.sslSocketFactory(), false)
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+        server.start()
+        val layer = CommandLayer(GfConfig(), CoreLogicTest.FakeEngine(), AgentState(gfMode = true))
+        val http = OkHttpClient.Builder().sslSocketFactory(clientCert.sslSocketFactory(), clientCert.trustManager).build()
+        val client = RelayClient(layer, server.url("/device").toString().replaceFirst("https://", "wss://"), "test-key", http)
+        try {
+            client.start()
+            assertNotNull("Handshake did not reach isolated server", server.takeRequest(10, TimeUnit.SECONDS))
+            layer.state.gfMode = false
+            client.stop()
+            assertFalse(client.isConnected)
+            assertNull("Relay redialed after stop", server.takeRequest(3, TimeUnit.SECONDS))
+            assertFalse(client.isConnected)
+        } finally {
+            client.stop()
+            server.shutdown()
+        }
+    }
+
     @Test fun stopCancelsQueuedWorkWithoutPretendingInFlightIsSafeToRetry() {
         val started = CountDownLatch(1)
         val delegate = CoreLogicTest.FakeEngine()

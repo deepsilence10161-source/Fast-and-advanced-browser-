@@ -1,56 +1,56 @@
 package com.gfbrowser.core
 
 import java.util.ArrayDeque
-import java.util.concurrent.ConcurrentHashMap
 
-/** Egress + latency + action counters for `GET /metrics`. */
+/** In-memory response-payload and latency counters for `GET /metrics`. */
 class MetricsTracker(private val capacity: Int = 2000) {
-    private val latencySamples = ConcurrentHashMap<String, ArrayDeque<Double>>()
-    private val egressByEndpoint = ConcurrentHashMap<String, Long>()
-    private val callsByEndpoint = ConcurrentHashMap<String, Long>()
+    private val lock = Any()
+    private val latencySamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val egressByEndpoint = LinkedHashMap<String, Long>()
+    private val callsByEndpoint = LinkedHashMap<String, Long>()
+    private var egressTotal = 0L
+    private var actions = 0L
 
-    @Volatile var totalEgressBytes: Long = 0
-        private set
+    val totalEgressBytes: Long get() = synchronized(lock) { egressTotal }
+    val actionCount: Long get() = synchronized(lock) { actions }
 
-    @Volatile var actionCount: Long = 0
-        private set
-
-    fun recordLatency(endpoint: String, milliseconds: Double) {
+    fun recordLatency(endpoint: String, milliseconds: Double) = synchronized(lock) {
         val bucket = latencySamples.getOrPut(endpoint) { ArrayDeque() }
-        synchronized(bucket) {
-            bucket.addLast(milliseconds)
-            while (bucket.size > capacity) bucket.pollFirst()
-        }
+        bucket.addLast(milliseconds)
+        while (bucket.size > capacity) bucket.pollFirst()
     }
 
-    fun recordEgress(endpoint: String, bytes: Long) {
-        if (bytes <= 0) return
-        totalEgressBytes += bytes
-        egressByEndpoint.merge(endpoint, bytes) { old, new -> old + new }
-        callsByEndpoint.merge(endpoint, 1L) { old, new -> old + new }
+    fun recordEgress(endpoint: String, bytes: Long) = synchronized(lock) {
+        if (bytes <= 0) return@synchronized
+        egressTotal += bytes
+        egressByEndpoint[endpoint] = (egressByEndpoint[endpoint] ?: 0L) + bytes
+        callsByEndpoint[endpoint] = (callsByEndpoint[endpoint] ?: 0L) + 1L
     }
 
-    fun countAction() {
-        actionCount += 1
-    }
+    fun countAction() = synchronized(lock) { actions += 1 }
 
-    fun reset() {
+    /** Reset and individual counter updates are serialized, not interleaved. */
+    fun reset() = synchronized(lock) {
         latencySamples.clear()
         egressByEndpoint.clear()
         callsByEndpoint.clear()
-        totalEgressBytes = 0
-        actionCount = 0
+        egressTotal = 0
+        actions = 0
     }
 
-    fun recentLatencySamples(endpoint: String, limit: Int = 100): List<Double> {
-        val bucket = latencySamples[endpoint] ?: return emptyList()
-        return synchronized(bucket) { bucket.toList().takeLast(limit.coerceIn(0, 200)).map { round3(it) } }
+    fun recentLatencySamples(endpoint: String, limit: Int = 100): List<Double> = synchronized(lock) {
+        (latencySamples[endpoint]?.toList() ?: emptyList()).takeLast(limit.coerceIn(0, 200)).map { round3(it) }
     }
 
     fun snapshot(): Map<String, Any?> {
+        // Copy under the same lock as updates/resets, then sort outside it.
+        val copy = synchronized(lock) {
+            Snapshot(egressTotal, actions, egressByEndpoint.toMap(), callsByEndpoint.toMap(),
+                latencySamples.mapValues { it.value.toList() })
+        }
         val latency = LinkedHashMap<String, Any?>()
-        for ((endpoint, bucket) in latencySamples) {
-            val values = synchronized(bucket) { bucket.toList() }.sorted()
+        for ((endpoint, samples) in copy.latency) {
+            val values = samples.sorted()
             if (values.isEmpty()) continue
             latency[endpoint] = linkedMapOf(
                 "count" to values.size,
@@ -60,16 +60,24 @@ class MetricsTracker(private val capacity: Int = 2000) {
                 "max_ms" to round3(values.last()),
             )
         }
-        val top = egressByEndpoint.entries.sortedByDescending { it.value }.take(20)
+        val top = copy.egress.entries.sortedByDescending { it.value }.take(20)
         return linkedMapOf(
-            "total_egress_bytes" to totalEgressBytes,
-            "total_egress_megabytes" to round3(totalEgressBytes / 1_048_576.0),
-            "action_count" to actionCount,
-            "calls" to callsByEndpoint.toMap(),
+            "total_egress_bytes" to copy.total,
+            "total_egress_megabytes" to round3(copy.total / 1_048_576.0),
+            "action_count" to copy.actions,
+            "calls" to copy.calls,
             "top_endpoints" to top.map { linkedMapOf("endpoint" to it.key, "bytes" to it.value) },
             "latency" to latency,
         )
     }
+
+    private data class Snapshot(
+        val total: Long,
+        val actions: Long,
+        val egress: Map<String, Long>,
+        val calls: Map<String, Long>,
+        val latency: Map<String, List<Double>>,
+    )
 
     private fun round3(value: Double): Double = Math.round(value * 1000.0) / 1000.0
 }

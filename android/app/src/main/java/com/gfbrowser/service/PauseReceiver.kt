@@ -11,6 +11,6 @@ class PauseReceiver : BroadcastReceiver() {
         if (intent.action != GfModeService.ACTION_PAUSE) return
         val app = context.applicationContext as GfApp
         app.layer.setPaused(true)
-        app.engine.disableCdpInputNow()
+        app.engine.stopAgentWorkNow()
     }
 }

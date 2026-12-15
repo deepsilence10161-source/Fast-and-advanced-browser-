@@ -189,6 +189,43 @@ def assert_devtools_http_unreachable(url: str) -> None:
         raise AssertionError("DevTools HTTP closure is inconclusive") from None
 
 
+def assert_devtools_http_reachable(url: str) -> None:
+    try:
+        with urllib.request.urlopen(url, timeout=3):
+            return
+    except urllib.error.HTTPError:
+        # Even an error response proves this probe reached a server.
+        return
+    except (OSError, urllib.error.URLError):
+        raise AssertionError("Positive DevTools HTTP control was not reachable") from None
+
+
+def assert_devtools_open_positive_control() -> None:
+    # The legacy debuggable APK is used only in the throwaway CI emulator.
+    # Without a positive control, an access-denied probe could masquerade as closure.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        pids = adb("shell", "pidof", PACKAGE).strip().split()
+        table = adb("shell", "cat", "/proc/net/unix")
+        if len(pids) == 1 and pids[0].isdigit():
+            try:
+                assert_no_devtools_socket(table, pids[0])
+            except AssertionError as error:
+                if str(error) != "WebView DevTools socket remains present":
+                    raise
+                adb("forward", "tcp:19992", "localabstract:webview_devtools_remote_" + pids[0])
+                try:
+                    assert_devtools_http_reachable("http://127.0.0.1:19992/json/list")
+                except AssertionError:
+                    pass  # server can appear just after its abstract socket
+                else:
+                    return
+                finally:
+                    adb("forward", "--remove", "tcp:19992", check=False)
+        time.sleep(0.5)
+    raise AssertionError("Positive DevTools socket control was not observed")
+
+
 def assert_devtools_closed() -> None:
     # ADB is restricted to this throwaway CI emulator, never a user's phone.
     pids = adb("shell", "pidof", PACKAGE).strip().split()
@@ -243,6 +280,19 @@ def post_profile(token: str, route: str, payload: dict) -> tuple[int, dict]:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         return error.code, json.load(error)
+
+
+def show_settings_after_editor(token: str) -> None:
+    # Blur first so an asynchronously appearing IME cannot cover the bottom bar
+    # between the hierarchy check and the tap. This touches only the local fixture.
+    status, _ = post_profile(token, "evaluate", {"js": "if(document.activeElement) document.activeElement.blur(); 'ok'"})
+    if status != 200:
+        raise AssertionError("Could not blur the test editor")
+    time.sleep(1)
+    if node_by_id(hierarchy(), "navSettings") is None:
+        adb("shell", "input", "keyevent", "4")
+        time.sleep(1)
+    tap_id("navSettings")
 
 
 def metrics_in_memory(token: str) -> dict:
@@ -369,6 +419,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 <div id='editor' contenteditable='true' role='textbox' style='border:1px solid black;min-height:50px'></div>
 <script>window.keyEvidence=[];document.querySelector('#editor').addEventListener('keydown',function(e){{window.keyEvidence.push({{key:e.key,trusted:e.isTrusted}})}});</script>
 <div id='pm' style='border:1px solid #777;min-height:60px'></div><script src='/prosemirror-bundle.js'></script>
+<div id='scroll-fixture' style='height:1800px'>Long local scroll fixture</div>
 </body></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -396,6 +447,8 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
         adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
         wait_id("btnTabs", 60)
+        assert_devtools_open_positive_control()
+        passed("पुराने debug APK पर DevTools probe का positive control मिला; यह केवल अलग CI emulator है")
         # Compare only in memory; neither the token nor its digest is logged or stored.
         TEST_MASTER = legacy_master_token_in_memory()
     adb("install", "-r", str(apk), timeout=120)
@@ -478,11 +531,17 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         page_agents = [agent for path, agent in Fixture.agents if path.startswith("/two")]
         if actual_agent not in page_agents or "OPPO A6x 5G" in actual_agent:
             raise AssertionError("WebView request does not use the real emulator user agent")
-        status, _ = post_profile(token, "media/download", {"url": "http://127.0.0.1:18765/test-media", "filename": "gf-test.bin", "maxBytes": 512})
+        status, media_result = post_profile(token, "media/download", {"url": "http://127.0.0.1:18765/test-media", "filename": "gf-test.bin", "maxBytes": 512})
         media_agents = [agent for path, agent in Fixture.agents if path == "/test-media"]
         if status != 200 or not media_agents or media_agents[-1] != actual_agent:
             raise AssertionError("Media request did not use the actual WebView user agent")
-        passed("ब्राउज़र और स्थानीय मीडिया डाउनलोड में असली WebView पहचान; फ़ोन की नकली पहचान नहीं")
+        ref = media_result.get("file_ref")
+        if not isinstance(ref, str) or not ref.startswith("gf-dl-"):
+            raise AssertionError("Media download did not return a pullable reference")
+        status, pulled = post_profile(token, "file/pull", {"fileRef": ref, "offset": 0, "length": 512})
+        if status != 200 or base64.b64decode(pulled.get("chunk_b64", "")) != b"Local test media for GF Browser":
+            raise AssertionError("Downloaded media could not be pulled exactly by its file reference")
+        passed("ब्राउज़र और मीडिया में असली WebView पहचान; डाउनलोड को fileRef से सही वापस पढ़ा गया")
         status, result = post_profile(token, "evaluate", {"js": "window.webglReady"})
         if status != 200 or result.get("result") is not True:
             raise AssertionError("GPU canvas fixture was not available")
@@ -495,6 +554,17 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         if sum(1 for r, g, b in pixels if r > 180 and g < 90 and b > 160) < 100:
             raise AssertionError("PixelCopy did not capture the visible GPU-colored canvas")
         passed("PixelCopy चित्र में GPU canvas के रंगीन पिक्सेल मिले")
+        status, _ = post_profile(token, "human/scroll", {"kind": "reel", "direction": 1, "seed": 5})
+        if status != 200:
+            raise AssertionError("Humanized swipe was rejected")
+        time.sleep(0.4)
+        status, result = post_profile(token, "evaluate", {"js": "window.scrollY"})
+        if status != 200 or not isinstance(result.get("result"), (int, float)) or result["result"] <= 10:
+            raise AssertionError("Humanized swipe did not scroll the actual WebView fixture")
+        status, _ = post_profile(token, "evaluate", {"js": "window.scrollTo(0,0);'ok'"})
+        if status != 200:
+            raise AssertionError("Could not reset the scroll fixture")
+        passed("स्थानीय लंबे पृष्ठ पर humanized touch swipe से वास्तविक WebView scroll हुआ")
         status, result = post_profile(token, "type", {"selector": "#plain", "text": "sampletext", "clear": True})
         if status != 200:
             raise AssertionError(f"Ordinary input was rejected: HTTP {status}")
@@ -563,9 +633,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
                 raise AssertionError("A targeted credential field was not blocked")
         passed("वास्तविक WebView में पासवर्ड/OTP लक्ष्य और फ़ोकस पर एजेंट लिखाई रोकी गई")
         # CDP is opt-in and its process-wide security warning must be confirmed.
-        if node_by_id(hierarchy(), "navSettings") is None:
-            adb("shell", "input", "keyevent", "4")
-        tap_id("navSettings")
+        show_settings_after_editor(token)
         tap(scroll_settings_to("switchCdpInput"))
         tap(wait_for(lambda tree: node_containing(tree, "जोखिम समझकर चालू करें"), "CDP opt-in confirmation"))
         wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "true" else None), "CDP input opted in")
@@ -596,9 +664,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         passed("स्पष्ट सहमति से CDP Input Enter contenteditable और ProseMirror में isTrusted=true; बाद में DevTools बंद")
 
         # Revoking consent returns to the safe native backend; re-enable only for the GF-OFF reset check.
-        if node_by_id(hierarchy(), "navSettings") is None:
-            adb("shell", "input", "keyevent", "4")
-        tap_id("navSettings")
+        show_settings_after_editor(token)
         tap(scroll_settings_to("switchCdpInput"))
         wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "false" else None), "CDP consent revoked")
         assert_devtools_closed()
@@ -607,9 +673,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         status, result = post_profile(token, "keyboard", {"key": "Enter"})
         if status != 200 or result.get("input_backend") != "android-keyevent":
             raise AssertionError("Revoking CDP consent did not restore the native keyboard backend")
-        if node_by_id(hierarchy(), "navSettings") is None:
-            adb("shell", "input", "keyevent", "4")
-        tap_id("navSettings")
+        show_settings_after_editor(token)
         tap(scroll_settings_to("switchCdpInput"))
         tap(wait_for(lambda tree: node_containing(tree, "जोखिम समझकर चालू करें"), "CDP second confirmation"))
         wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "true" else None), "CDP consent restored for GF-OFF test")

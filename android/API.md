@@ -59,7 +59,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | POST | `/select` | `{selector, values:[…]}` | `<select>` / multi-select |
 | POST | `/check` | `{selector, checked?}` | checkbox / radio |
 | POST | `/hover` | `{selector}` | mouseover |
-| POST | `/human/click` | `{selector?\|x?,y?, seed?}` | Bezier pointer path, organic hold time; seeded → deterministic |
+| POST | `/human/click` | `{selector?\|x?,y?, seed?}` | Seeded path/pacing and touch hold; mobile pre-touch moves are pacing only, not a visible mouse cursor |
 | POST | `/human/type` | `{selector, text, perKeyDelayMs?, seed?}` | 55–135 ms per key default |
 | POST | `/human/scroll` | `{kind:"reel"\|"wheel", direction:1\|-1, seed?}` | reel = touch swipe with variable steps + dwell; wheel = wheel delta steps |
 | POST | `/screenshot` | `{fullPage?, quality?, maxWidth?, format?}` | JPEG base64 (default 720px wide, q=75) |
@@ -70,15 +70,21 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | POST | `/evaluate` | `{js}` | timeout 10 s; result > 256 KB → 413 |
 | GET | `/network` | — | Last 100 volatile, salted hashes of origins and paths; method/scheme/time/main-frame only, without raw URL, query, headers or body |
 | GET | `/media` | — | `{media:[{url,content_type,kind,source}]}` — **audio-first ordering** |
-| POST | `/media/download` | `{url?\|index?, maxBytes?, filename?}` | cookie-aware fetch → fileRef in app-private `gf/downloads/` |
+| POST | `/media/download` | `{url?\|index?, maxBytes?, filename?}` | Cookie-aware HTTP(S) fetch to app-private storage; returns `file_ref`, `display_name`, `bytes`, `sha256` and `content_type` |
 | POST | `/screencast` | `{durationMs≤30000, fps≤2, quality?, maxWidth?}` | `{frames:[{at_ms,bytes,data_b64}]}` ≤240 frames |
-| GET | `/downloads` | — | `{downloads:[{file_ref,url,bytes,content_type,saved_at_ms}]}` |
+| GET | `/downloads` | — | In-memory recent entries including `file_ref`, `display_name`, `bytes`, `content_type`, and `completed_at_ms` |
 | POST | `/file/push` | `{fileRef, chunk(base64 ≤1MB), offset}` | `{written}` |
-| POST | `/file/pull` | `{fileRef, offset?, length?≤1MB}` | `{bytes_b64, eof}` |
+| POST | `/file/pull` | `{fileRef, offset?, length?≤1MB}` | `{file_ref, offset, bytes, total_bytes, chunk_b64, eof}`; new `gf-dl-…` media refs can be pulled |
 | GET | `/intervention` | — | `{required, markers}` |
 | POST | `/clear-intervention` | — | `{cleared:true\|false, markers}` |
 | POST | `/activity/note` | `{text}` | agent narrates into the Kartoot feed |
 | POST | `/upload` | — | desktop file-chooser upload is not implemented; `file/push` stores a file but does not attach it to a web form |
+
+### Download, interruption, and metrics limits
+
+- Media downloads stream to private files with a **1–52,428,800 byte** `maxBytes` limit; the app attempts to delete oversized and partial files when the transfer fails. Blob/DRM media is unsupported. Up to five redirects are followed manually; cookies are reselected only on the original scheme/host/port, never forwarded to another origin, and HTTPS-to-HTTP redirects are blocked. Some sites/CDNs require cross-origin cookies or Referer and may consequently fail. Previously saved files are not deleted; old download references were not guaranteed pullable.
+- GF OFF or PAUSE requests best-effort cancellation of agent media calls and interrupts multi-step typing/gestures. An already dispatched input, in-flight network request, WebView script, or frame cannot be retracted. This is not an instantaneous, all-operations cancellation guarantee; never automatically retry an ambiguous operation.
+- Egress metrics count UTF-8 **HTTP response-body bytes after flush** and WebSocket payload bytes accepted into OkHttp's send queue. They exclude headers, framing, TLS/network overhead, failed/partial writes and proof of delivery; the current metrics response itself appears only in a later snapshot. Counts reset with the process. Latencies are in-process dispatch timings, not end-to-end phone or relay timings.
 
 ### Example — humanized click + screenshot
 
@@ -115,7 +121,7 @@ POST /v1/profiles/default/screenshot
 
 ## 3. WebSocket relay envelope (primary channel)
 
-HMAC-SHA256 over the **exact UTF-8 bytes** `id|ts|op|argsJson`; `sig` is lowercase hex. `args` is a JSON **string**, not a nested object. The following illustrative signature is not a valid signature:
+HMAC-SHA256 over the **exact UTF-8 bytes** `id|ts|op|argsJson`; `sig` is lowercase hex. Prefer `args` as a JSON **string** and sign that exact string. Legacy object-form `args` is accepted only if the sender signs the Android `JSONObject.toString()` representation; object serialization is not a cross-language canonical form, so use strings for reliable interoperability. Omitted or null `args` signs as `{}`. `id` and `op` must be nonempty, at most 256 characters, and must not contain `|`. The following illustrative signature is not valid:
 
 ```json
 {"id":"c-0001","ts":1765700000000,"op":"goto","args":"{\"url\":\"https://example.org/\"}","sig":"<hex HMAC>"}

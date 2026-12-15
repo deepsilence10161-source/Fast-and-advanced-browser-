@@ -1,6 +1,10 @@
 package com.gfbrowser.core
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
@@ -40,6 +44,8 @@ class CommandLayer(
     private val idCounter = AtomicLong(0L)
     private var humanizer = Humanizer(config)
     private val commandLog = ArrayDeque<String>()
+    // A single WebView touch stream cannot safely interleave multiple gestures.
+    private val gestureMutex = Mutex()
 
     fun newRunId(prefix: String): String = prefix + "-" + idCounter.incrementAndGet().toString().padStart(4, '0')
 
@@ -61,7 +67,6 @@ class CommandLayer(
             return result
         } catch (error: ApiError) {
             metrics.recordLatency(endpoint, elapsedMs(started))
-            metrics.recordEgress(endpoint, error.toJsonObject().length.toLong())
             activity.publish(
                 kind = if (error.status >= 500) ActivityKinds.ERROR else ActivityKinds.SYSTEM,
                 label = "API $method $path → ${error.status} ${error.error}",
@@ -200,16 +205,16 @@ class CommandLayer(
             rest == "/forward" && method == "POST" -> navAction(principal, "forward") { engine.forward() }
             rest == "/reload" && method == "POST" -> navAction(principal, "reload") { engine.reload() }
             rest == "/stop" && method == "POST" -> navAction(principal, "stop") { engine.stop() }
-            rest == "/click" && method == "POST" -> click(body, principal)
+            rest == "/click" && method == "POST" -> gestureMutex.withLock { checkMode(); click(body, principal) }
             rest == "/type" && method == "POST" -> type(body, principal)
             rest == "/scroll" && method == "POST" -> scroll(body, principal)
             rest == "/keyboard" && method == "POST" -> keyboard(body, principal)
             rest == "/select" && method == "POST" -> select(body, principal)
             rest == "/check" && method == "POST" -> check(body, principal)
             rest == "/hover" && method == "POST" -> hover(body, principal)
-            rest == "/human/click" && method == "POST" -> humanClick(body, principal)
+            rest == "/human/click" && method == "POST" -> gestureMutex.withLock { checkMode(); humanClick(body, principal) }
             rest == "/human/type" && method == "POST" -> humanType(body, principal)
-            rest == "/human/scroll" && method == "POST" -> humanScroll(body, principal)
+            rest == "/human/scroll" && method == "POST" -> gestureMutex.withLock { checkMode(); humanScroll(body, principal) }
             rest == "/screenshot" && method == "POST" -> screenshot(body, principal)
             rest == "/snapshot" && method == "GET" -> snapshot(principal, query)
             rest == "/console" && method == "GET" -> mapOf("entries" to state.consoleLog.takeLast(query["limit"]?.toIntOrNull() ?: 200))
@@ -410,12 +415,21 @@ class CommandLayer(
         val steps = humanizer.stepsFor(from, to)
         val path = Bezier.path(from, to, steps, rng)
         for (point in path) {
+            checkMode()
             engine.touchMove(point.x, point.y)
             sleeper(humanizer.moveDelayMs())
         }
+        checkMode()
         engine.touchDown(targetX, targetY)
-        sleeper(humanizer.holdMs())
-        engine.touchUp(targetX, targetY)
+        var pointerDown = true
+        try {
+            sleeper(humanizer.holdMs())
+            checkMode()
+            engine.touchUp(targetX, targetY)
+            pointerDown = false
+        } finally {
+            if (pointerDown) withContext(NonCancellable) { runCatching { engine.touchCancel(targetX, targetY) } }
+        }
         activity.publish(ActivityKinds.INPUT, "GF clicked (humanized) ${selector ?: "at (${targetX.toInt()},${targetY.toInt()})"}")
         return Responses.ok(linkedMapOf("humanized" to true, "steps" to steps))
     }
@@ -458,15 +472,25 @@ class CommandLayer(
         if (kind == "reel") {
             val startY = if (direction > 0) height * 0.78 else height * 0.22
             var currentY = startY
+            checkMode()
             engine.touchDown(centerX, currentY)
-            for (index in 0 until plan.steps) {
-                currentY += -stepDy
-                engine.touchMove(centerX, currentY)
-                sleeper(plan.perStepMs)
+            var pointerDown = true
+            try {
+                for (index in 0 until plan.steps) {
+                    checkMode()
+                    currentY += -stepDy
+                    engine.touchMove(centerX, currentY)
+                    sleeper(plan.perStepMs)
+                }
+                checkMode()
+                engine.touchUp(centerX, currentY)
+                pointerDown = false
+            } finally {
+                if (pointerDown) withContext(NonCancellable) { runCatching { engine.touchCancel(centerX, currentY) } }
             }
-            engine.touchUp(centerX, currentY)
         } else {
             for (index in 0 until plan.steps) {
+                checkMode()
                 engine.wheelAt(centerX, centerY, stepDy)
                 sleeper(plan.perStepMs)
             }
@@ -583,13 +607,9 @@ class CommandLayer(
             }
             ?: throw ApiError.badRequest("url or index is required")
         val record = engine.downloadMedia(url, maxBytes, filename)
-        state.downloads = (state.downloads + mapOf(
-            "file_ref" to record["file_ref"],
-            "url" to url,
-            "bytes" to record["bytes"],
-            "content_type" to record["content_type"],
-            "saved_at_ms" to clock(),
-        )).takeLast(200)
+        if (state.downloads.none { it["file_ref"] == record["file_ref"] }) {
+            state.downloads = (state.downloads + record).takeLast(200)
+        }
         activity.publish(ActivityKinds.MEDIA, "GF grabbed media ${(record["file_ref"] as? String) ?: ""}", "${((record["bytes"] as? Number)?.toLong() ?: 0L) / 1024} KB")
         return record
     }
@@ -607,7 +627,9 @@ class CommandLayer(
         var totalBytes = 0L
         val started = clock()
         while (frames.size < config.screencastMaxFrames) {
+            checkMode()
             val frame = engine.screencastFrame(quality, maxWidth) ?: break
+            checkMode()
             frames += linkedMapOf(
                 "at_ms" to (clock() - started),
                 "bytes" to frame.size,
