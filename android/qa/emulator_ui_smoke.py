@@ -10,6 +10,7 @@ import argparse
 import base64
 import io
 import hashlib
+import http.client
 import http.server
 import json
 import re
@@ -159,19 +160,46 @@ def scroll_settings_to(name: str) -> ET.Element:
     raise AssertionError("Settings item was not found: " + name)
 
 
+def assert_no_devtools_socket(socket_table: str, pid: str) -> None:
+    lines = socket_table.splitlines()
+    if not lines or "Num" not in lines[0] or "Path" not in lines[0]:
+        raise AssertionError("DevTools socket table is unavailable; closure is unverified")
+    name = "@webview_devtools_remote_" + pid
+    if any(line.split() and line.split()[-1] == name for line in lines[1:]):
+        raise AssertionError("WebView DevTools socket remains present")
+
+
+def assert_devtools_http_unreachable(url: str) -> None:
+    try:
+        with urllib.request.urlopen(url, timeout=3):
+            raise AssertionError("WebView DevTools remained reachable after input")
+    except urllib.error.HTTPError as error:
+        # HTTPError is also a URLError/OSError: it PROVES a server responded.
+        raise AssertionError("DevTools responded with HTTP %s" % error.code) from None
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, (ConnectionRefusedError, ConnectionResetError,
+                                     ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected)):
+            return
+        raise AssertionError("DevTools HTTP closure is inconclusive") from None
+    except (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError,
+            BrokenPipeError, http.client.RemoteDisconnected):
+        return
+    except OSError:
+        # A timeout, DNS error, etc. is not proof of closure.
+        raise AssertionError("DevTools HTTP closure is inconclusive") from None
+
+
 def assert_devtools_closed() -> None:
     # ADB is restricted to this throwaway CI emulator, never a user's phone.
-    pid = adb("shell", "pidof", PACKAGE).strip().split()[0]
-    if not pid.isdigit():
-        raise AssertionError("Browser process ID is unavailable")
+    pids = adb("shell", "pidof", PACKAGE).strip().split()
+    if len(pids) != 1 or not pids[0].isdigit():
+        raise AssertionError("Browser process ID is unavailable or ambiguous")
+    pid = pids[0]
+    # An HTTP reset alone could also be access denial; check the named socket too.
+    assert_no_devtools_socket(adb("shell", "cat", "/proc/net/unix"), pid)
     adb("forward", "tcp:19992", "localabstract:webview_devtools_remote_" + pid)
     try:
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:19992/json/list", timeout=3) as response:
-                response.read(64)  # never print or persist target metadata
-            raise AssertionError("WebView DevTools remained reachable after input")
-        except (OSError, urllib.error.URLError):
-            pass
+        assert_devtools_http_unreachable("http://127.0.0.1:19992/json/list")
     finally:
         adb("forward", "--remove", "tcp:19992", check=False)
 
@@ -352,11 +380,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(apk: Path, previous_apk: Path | None) -> None:
+def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> None:
     global TEST_MASTER
     if "device" not in adb("get-state"):
         raise AssertionError("No Android emulator is connected")
     assert_contrast()
+    image_type = adb("shell", "getprop", "ro.build.type").strip()
+    if release_like and image_type != "user":
+        raise AssertionError("Release-like DevTools closure requires an Android user image, got " + image_type)
+    REPORT.append("ENVIRONMENT: Android image type=" + image_type + "; release-like=" + str(release_like))
     if previous_apk is None or not previous_apk.is_file():
         raise AssertionError("Previous signed APK is required for the upgrade and encrypted-migration fixture")
     if previous_apk.is_file():
@@ -373,8 +405,19 @@ def run(apk: Path, previous_apk: Path | None) -> None:
     adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
     wait_id("homePage", 60)
     assert_devtools_closed()
-    assert_secrets_migrated(master_token_in_memory())
-    passed("पुराने APK पर इन-प्लेस अद्यतन; पुराने गुप्त मान साधारण सेटिंग से हटे और एन्क्रिप्टेड भंडारण मौजूद है")
+    if release_like:
+        # The new app must not be debuggable. The old APK's emulator-only token
+        # was obtained before upgrade; run-as cannot inspect release preferences.
+        run_as = subprocess.run(["adb", "shell", "run-as", PACKAGE, "true"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=20, check=False)
+        message = (run_as.stdout + run_as.stderr).decode("utf-8", "replace").lower()
+        if run_as.returncode == 0 or "not debuggable" not in message:
+            raise AssertionError("CI release-like APK was not confirmed non-debuggable")
+        passed("पुराने APK के ऊपर non-debug परीक्षण APK स्थापित; release preferences को run-as से नहीं पढ़ा गया")
+        REPORT.append("NOT INSPECTED: release preference contents; previous debug-emulator evidence covers migration")
+    else:
+        assert_secrets_migrated(master_token_in_memory())
+        passed("पुराने APK पर इन-प्लेस अद्यतन; पुराने गुप्त मान साधारण सेटिंग से हटे और एन्क्रिप्टेड भंडारण मौजूद है")
     wait_id("homeSearch")
     assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
     screenshot("01-home")
@@ -551,6 +594,27 @@ def run(apk: Path, previous_apk: Path | None) -> None:
             raise AssertionError("ProseMirror did not observe a trusted CDP Enter")
         assert_devtools_closed()
         passed("स्पष्ट सहमति से CDP Input Enter contenteditable और ProseMirror में isTrusted=true; बाद में DevTools बंद")
+
+        # Revoking consent returns to the safe native backend; re-enable only for the GF-OFF reset check.
+        if node_by_id(hierarchy(), "navSettings") is None:
+            adb("shell", "input", "keyevent", "4")
+        tap_id("navSettings")
+        tap(scroll_settings_to("switchCdpInput"))
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "false" else None), "CDP consent revoked")
+        assert_devtools_closed()
+        tap_id("navBrowse")
+        status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#editor').focus();'ok'"})
+        status, result = post_profile(token, "keyboard", {"key": "Enter"})
+        if status != 200 or result.get("input_backend") != "android-keyevent":
+            raise AssertionError("Revoking CDP consent did not restore the native keyboard backend")
+        if node_by_id(hierarchy(), "navSettings") is None:
+            adb("shell", "input", "keyevent", "4")
+        tap_id("navSettings")
+        tap(scroll_settings_to("switchCdpInput"))
+        tap(wait_for(lambda tree: node_containing(tree, "जोखिम समझकर चालू करें"), "CDP second confirmation"))
+        wait_for(lambda tree: (n if (n := node_by_id(tree, "switchCdpInput")) is not None and n.get("checked") == "true" else None), "CDP consent restored for GF-OFF test")
+        tap_id("navBrowse")
+        passed("CDP सहमति हटाने पर देशी कीबोर्ड और बंद DevTools वापस आए")
         # Warm, end-to-end local measurements; not a real-phone performance claim.
         for _ in range(2):
             status, _ = post_profile(token, "screenshot", {"quality": 60, "maxWidth": 720})
@@ -591,8 +655,12 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         tap_id("btnGfOff")
         health_available(False)
         assert_devtools_closed()
+        tap_id("navSettings")
+        cdp_toggle = scroll_settings_to("switchCdpInput")
+        if cdp_toggle.get("checked") != "false":
+            raise AssertionError("GF OFF did not erase CDP opt-in")
         del token
-        passed("GF मोड बंद/चालू, असली लोकल API, विराम पर HTTP 423, फिर से शुरू और बंद")
+        passed("GF मोड बंद/चालू, असली लोकल API, विराम पर HTTP 423, फिर से शुरू और बंद; GF OFF पर CDP सहमति रीसेट")
 
         # A narrow 320dp screen and 130% system font scale; the emulator is still Android 15.
         adb("shell", "wm", "size", "960x2000")
@@ -636,10 +704,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--previous-apk", type=Path, default=None)
+    parser.add_argument("--release-like", action="store_true", help="CI-only, non-debuggable APK on a user image")
     args = parser.parse_args()
     RESULTS.mkdir(parents=True, exist_ok=True)
     try:
-        run(args.apk, args.previous_apk)
+        run(args.apk, args.previous_apk, args.release_like)
     except Exception as error:
         REPORT.append(f"FAIL: {type(error).__name__}: {error}")
         print(REPORT[-1], file=sys.stderr, flush=True)

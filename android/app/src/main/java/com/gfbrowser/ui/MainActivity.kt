@@ -358,6 +358,7 @@ class MainActivity : AppCompatActivity() {
         btnPauseGf.setOnClickListener {
             if (!app.state.gfMode) return@setOnClickListener
             app.layer.setPaused(!app.state.paused)
+            if (app.state.paused) app.engine.disableCdpInputNow()
             refreshStateCard()
             renderFeed()
             toast(if (app.state.paused) "GF को रोक दिया गया है।" else "GF फिर चालू है।")
@@ -669,11 +670,11 @@ class MainActivity : AppCompatActivity() {
                 toggle.isEnabled = false
                 AlertDialog.Builder(this)
                     .setTitle("CDP डिबगिंग का जोखिम")
-                    .setMessage("यह प्रयोगात्मक विकल्प प्रत्येक कुंजी के दौरान ऐप के सभी WebView की डेवलपर डिबगिंग खोलता है। अधिकृत डिबगर पृष्ठ और लॉगिन पढ़ या बदल सकता है; कुछ Android संस्करणों पर अन्य स्थानीय पहुँच का जोखिम भी हो सकता है। इसे केवल नियंत्रित परीक्षण में चालू करें। GF बंद या विकल्प बंद करने पर डिबगिंग बंद करने का प्रयास होगा।")
+                    .setMessage("यह प्रयोगात्मक विकल्प प्रत्येक कुंजी के दौरान ऐप के सभी WebView की डेवलपर डिबगिंग खोलता है। अधिकृत डिबगर पृष्ठ और लॉगिन पढ़ या बदल सकता है; कुछ Android संस्करणों पर अन्य स्थानीय पहुँच का जोखिम भी हो सकता है। इसे केवल नियंत्रित परीक्षण में चालू करें। GF बंद या ऐप प्रक्रिया पुनः शुरू होने पर सहमति मिट जाएगी।")
                     .setPositiveButton("जोखिम समझकर चालू करें") { _, _ ->
                         if (runCatching { app.setCdpInputEnabled(true) }.isFailure) {
                             toggle.isChecked = false
-                            toast("CDP सेटिंग सहेजी नहीं जा सकी।")
+                            toast("CDP के लिए GF चालू और सुरक्षित user-build पर non-debug ऐप चाहिए।")
                         }
                         toggle.isEnabled = true
                     }

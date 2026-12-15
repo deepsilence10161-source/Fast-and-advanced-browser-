@@ -14,7 +14,6 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.Collections
 
 /**
  * Private in-process WebView DevTools transport. It never opens TCP, accepts a
@@ -25,37 +24,39 @@ import java.util.Collections
  * must be the current app process. Unsupported providers fail closed.
  */
 internal class CdpInputTransport {
-    private val live = Collections.synchronizedSet(mutableSetOf<LocalSocket>())
+    private val gate = CdpLeaseGate()
     private val random = SecureRandom()
 
-    private fun connect(): LocalSocket {
+    fun lease(): Long = gate.lease()
+    fun check(lease: Long) = gate.check(lease)
+    fun revoke(onlyIfCurrent: Long? = null): Boolean = gate.revoke(onlyIfCurrent)
+
+    private fun connect(lease: Long): LocalSocket {
         val socket = LocalSocket()
         try {
-            socket.connect(LocalSocketAddress("webview_devtools_remote_${Process.myPid()}", LocalSocketAddress.Namespace.ABSTRACT), 2_000)
+            // Register before connect, so GF OFF/opt-out can close an in-flight socket.
+            gate.track(lease, socket)
+            // Android's LocalSocket.connect(address, timeout) is unsupported on AOSP.
+            // The operation watchdog revokes/closes the socket if discovery stalls.
+            socket.connect(LocalSocketAddress("webview_devtools_remote_${Process.myPid()}", LocalSocketAddress.Namespace.ABSTRACT))
+            gate.check(lease)
             socket.soTimeout = 4_000
             val peer = socket.peerCredentials
             if (peer.uid != Process.myUid() || peer.pid != Process.myPid()) throw IOException("Unexpected local peer")
-            live.add(socket)
+            gate.check(lease)
             return socket
         } catch (error: Exception) {
-            runCatching { socket.close() }
+            gate.release(socket)
             throw error
         }
     }
 
-    private fun close(socket: LocalSocket) {
-        live.remove(socket)
-        runCatching { socket.close() }
-    }
+    private fun close(socket: LocalSocket) = gate.release(socket)
 
-    fun closeAll() {
-        val sockets = synchronized(live) { live.toList().also { live.clear() } }
-        sockets.forEach { runCatching { it.close() } }
-    }
-
-    fun targets(): List<String> {
-        val socket = connect()
+    fun targets(lease: Long): List<String> {
+        val socket = connect(lease)
         try {
+            gate.check(lease)
             val output = socket.outputStream
             output.write("GET /json/list HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
             output.flush()
@@ -78,21 +79,23 @@ internal class CdpInputTransport {
         }
     }
 
-    fun attach(target: String): Session {
+    fun attach(lease: Long, target: String): Session {
         if (!TARGET_ID.matches(target)) throw IOException("Invalid target")
-        val socket = connect()
+        val socket = connect(lease)
         try {
             val keyBytes = ByteArray(16).also { random.nextBytes(it) }
             val key = Base64.getEncoder().encodeToString(keyBytes)
             val request = "GET /devtools/page/$target HTTP/1.1\r\n" +
                 "Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
                 "Sec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            gate.check(lease)
             socket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
             socket.outputStream.flush()
             val (status, headers) = readHeaders(socket.inputStream)
             val expected = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1").digest((key + WEBSOCKET_GUID).toByteArray(Charsets.US_ASCII)))
             if (status != 101 || headers["sec-websocket-accept"] != expected) throw IOException("DevTools handshake failed")
-            return Session(socket, { close(socket) }, random)
+            gate.check(lease)
+            return Session(socket, { close(socket) }, random, { gate.check(lease) })
         } catch (error: Exception) {
             close(socket)
             throw error
@@ -103,6 +106,7 @@ internal class CdpInputTransport {
         private val socket: LocalSocket,
         private val closer: () -> Unit,
         private val random: SecureRandom,
+        private val checkLease: () -> Unit,
     ) : Closeable {
         private var nextId = 0
         private val input get() = socket.inputStream
@@ -110,10 +114,12 @@ internal class CdpInputTransport {
 
         /** Only the browser engine calls this with its own fixed methods and params. */
         fun call(method: String, params: JSONObject): JSONObject {
+            checkLease()
             val id = ++nextId
             val request = JSONObject().put("id", id).put("method", method).put("params", params).toString()
             writeFrame(output, 1, request.toByteArray(Charsets.UTF_8), random)
             repeat(256) {
+                checkLease()
                 val message = JSONObject(readMessage(input, output, random).toString(Charsets.UTF_8))
                 if (message.optInt("id", -1) == id) {
                     if (message.has("error")) throw IOException("DevTools command failed")

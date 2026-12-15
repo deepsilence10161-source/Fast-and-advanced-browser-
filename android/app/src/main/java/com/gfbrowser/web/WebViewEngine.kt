@@ -779,7 +779,9 @@ class WebViewEngine(
         } ?: if (key.length == 1) KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(key.toCharArray()) else null
         if (events == null) throw ApiError.badRequest("Unsupported key.")
         onMainResult {
-            if (!tab.webView.isShown || !tab.webView.requestFocus()) throw ApiError.unavailable("The browser view is not visible for keyboard input.")
+            if (!state.gfMode || state.paused || !tab.webView.isShown || activeTab().webView !== tab.webView || !tab.webView.requestFocus()) {
+                throw ApiError.unavailable("The active browser is not available for keyboard input.")
+            }
             events.forEach { tab.webView.dispatchKeyEvent(it) }
         }
         return "android-keyevent"
@@ -787,7 +789,7 @@ class WebViewEngine(
 
     /** Called when GF is disabled or the explicit CDP opt-in is revoked. */
     fun disableCdpInputNow() {
-        cdpTransport.closeAll()
+        cdpTransport.revoke()
         onMain { WebView.setWebContentsDebuggingEnabled(false) }
     }
 
@@ -816,58 +818,87 @@ class WebViewEngine(
     private suspend fun pressKeyCdp(webView: WebView, key: String) = cdpMutex.withLock {
         val spec = cdpKey(key)
         val app = context.applicationContext as? GfApp ?: throw ApiError.unavailable("CDP input is unavailable.")
+        val lease = cdpTransport.lease()
         val marker = "__gf_cdp_" + UUID.randomUUID().toString().replace("-", "")
+        val markerJson = SnapshotScripts.jsonString(marker)
+        // Independently turn debugging off even if an I/O worker stalls. A stale
+        // watchdog cannot revoke a later operation's lease.
+        val watchdog = Runnable {
+            if (cdpTransport.revoke(lease)) WebView.setWebContentsDebuggingEnabled(false)
+        }
         var selected: CdpInputTransport.Session? = null
         var stage = "setup"
+        fun allowedOnMain(): Boolean = state.gfMode && !state.paused && app.cdpInputEnabled() &&
+            webView.isShown && activeTab().webView === webView
         try {
             onMainResult {
-                if (!state.gfMode || state.paused || !app.cdpInputEnabled() || !webView.isShown || activeTab().webView !== webView || !webView.requestFocus()) {
+                cdpTransport.check(lease)
+                if (!allowedOnMain() || !webView.requestFocus()) {
                     throw ApiError.unavailable("CDP input requires explicit opt-in and the visible active browser.")
                 }
-                WebView.setWebContentsDebuggingEnabled(true)
             }
-            val markerJson = SnapshotScripts.jsonString(marker)
+            // Mark the target before opening process-wide debugging.
             val installed = withTimeout(3_000) {
                 decodeJsResult(evalRaw(webView, "(function(){window[$markerJson]=true;return window[$markerJson]===true;})()"))
             }
             if (installed != true) throw ApiError.unavailable("Could not identify the visible browser target.")
-            stage = "discovery"
-            var targets: List<String>? = null
-            for (attempt in 0 until 12) {
-                targets = runCatching { withContext(Dispatchers.IO) { cdpTransport.targets() } }.getOrNull()
-                if (!targets.isNullOrEmpty()) break
-                kotlinx.coroutines.delay(100) // discovery only; no input action has been sent
+            onMainResult {
+                cdpTransport.check(lease)
+                if (!allowedOnMain()) throw ApiError.unavailable("CDP input was revoked before it started.")
+                if (!main.postDelayed(watchdog, 8_000)) throw ApiError.unavailable("Could not schedule the CDP safety watchdog.")
+                WebView.setWebContentsDebuggingEnabled(true)
             }
-            val candidates = targets ?: throw ApiError.unavailable("The local WebView DevTools target is unavailable.")
-            stage = "target verification"
-            withContext(Dispatchers.IO) {
-                for (target in candidates) {
-                    val candidate = cdpTransport.attach(target)
-                    try {
-                        val result = candidate.call("Runtime.evaluate", JSONObject().put("expression", "window[$markerJson]===true").put("returnByValue", true))
-                        val matches = result.optJSONObject("result")?.optBoolean("value", false) == true
-                        if (matches) {
-                            if (selected != null) throw java.io.IOException("Ambiguous target")
-                            selected = candidate
-                        } else candidate.close()
-                    } catch (error: Exception) {
-                        candidate.close()
-                        throw error
+            withTimeout(8_000) {
+                stage = "discovery"
+                var targets: List<String>? = null
+                for (attempt in 0 until 12) {
+                    cdpTransport.check(lease)
+                    targets = try {
+                        withContext(Dispatchers.IO) { cdpTransport.targets(lease) }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
                     }
+                    if (!targets.isNullOrEmpty()) break
+                    kotlinx.coroutines.delay(100) // discovery only; no input action has been sent
                 }
-                val session = selected ?: throw java.io.IOException("Active target not found")
-                val safe = onMainResult { state.gfMode && !state.paused && app.cdpInputEnabled() && webView.isShown && activeTab().webView === webView }
-                if (!safe || credentialFieldFocused()) throw ApiError.forbidden("Input was blocked because the target changed or is sensitive.", "credential_field_focused")
-                val params = JSONObject().put("type", "keyDown").put("key", key).put("code", spec.code)
-                    .put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers)
-                spec.text?.let { params.put("text", it).put("unmodifiedText", it) }
-                // A lost response after this point is ambiguous: never retry or fall back.
-                stage = "key down"
-                session.call("Input.dispatchKeyEvent", params)
-                stage = "key up"
-                session.call("Input.dispatchKeyEvent", JSONObject().put("type", "keyUp").put("key", key)
-                    .put("code", spec.code).put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers))
+                val candidates = targets ?: throw ApiError.unavailable("The local WebView DevTools target is unavailable.")
+                stage = "target verification"
+                withContext(Dispatchers.IO) {
+                    for (target in candidates) {
+                        cdpTransport.check(lease)
+                        val candidate = cdpTransport.attach(lease, target)
+                        try {
+                            val result = candidate.call("Runtime.evaluate", JSONObject().put("expression", "window[$markerJson]===true").put("returnByValue", true))
+                            val matches = result.optJSONObject("result")?.optBoolean("value", false) == true
+                            if (matches) {
+                                if (selected != null) throw java.io.IOException("Ambiguous target")
+                                selected = candidate
+                            } else candidate.close()
+                        } catch (error: Exception) {
+                            candidate.close()
+                            throw error
+                        }
+                    }
+                    val session = selected ?: throw java.io.IOException("Active target not found")
+                    if (credentialFieldFocused()) throw ApiError.forbidden("Input was blocked because a sensitive field is focused.", "credential_field_focused")
+                    val safe = onMainResult { allowedOnMain() }
+                    if (!safe) throw ApiError.unavailable("CDP input was revoked before dispatch.")
+                    cdpTransport.check(lease)
+                    val params = JSONObject().put("type", "keyDown").put("key", key).put("code", spec.code)
+                        .put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers)
+                    spec.text?.let { params.put("text", it).put("unmodifiedText", it) }
+                    // A lost response after this point is ambiguous: never retry or fall back.
+                    stage = "key down"
+                    session.call("Input.dispatchKeyEvent", params)
+                    stage = "key up"
+                    session.call("Input.dispatchKeyEvent", JSONObject().put("type", "keyUp").put("key", key)
+                        .put("code", spec.code).put("windowsVirtualKeyCode", spec.virtualKey).put("nativeVirtualKeyCode", spec.virtualKey).put("modifiers", spec.modifiers))
+                }
             }
+        } catch (_: TimeoutCancellationException) {
+            throw ApiError(503, "unavailable", "CDP $stage timed out and may have partially completed; do not retry automatically.", "result_unknown")
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: ApiError) {
@@ -876,10 +907,11 @@ class WebViewEngine(
             throw ApiError(503, "unavailable", "CDP $stage failed or may have partially completed; do not retry automatically.", "result_unknown")
         } finally {
             withContext(NonCancellable) {
+                main.removeCallbacks(watchdog)
                 selected?.close()
-                cdpTransport.closeAll()
+                cdpTransport.revoke(lease)
                 onMainResult { WebView.setWebContentsDebuggingEnabled(false) }
-                runCatching { withTimeout(1_000) { evalRaw(webView, "delete window[${SnapshotScripts.jsonString(marker)}]") } }
+                runCatching { withTimeout(1_000) { evalRaw(webView, "delete window[$markerJson]") } }
             }
         }
     }

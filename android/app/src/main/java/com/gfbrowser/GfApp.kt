@@ -51,6 +51,8 @@ class GfApp : Application() {
     private var bootstrapJob: Job? = null
     private var relayGeneration = 0L
     private var activeRelayUrl: String? = null // never displayed or logged
+    // Deliberately process-local: a persistence failure can never resurrect opt-in.
+    @Volatile private var cdpInputOptIn = false
 
     val config: GfConfig get() = GfConfig(
         relayUrl = relayUrl(),
@@ -73,6 +75,8 @@ class GfApp : Application() {
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences("gf_browser", Context.MODE_PRIVATE)
+        // Ignore and remove the short-lived prototype's persisted switch on upgrade.
+        if (prefs.contains(KEY_CDP_INPUT)) prefs.edit().remove(KEY_CDP_INPUT).apply()
         val masterKey = MasterKey.Builder(this).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         secrets = EncryptedSharedPreferences.create(
             this,
@@ -203,12 +207,17 @@ class GfApp : Application() {
 
     fun bridgeOrigins(): Set<String> = readOrigins(KEY_BRIDGE_ORIGINS)
 
-    fun cdpInputEnabled(): Boolean = prefs.getBoolean(KEY_CDP_INPUT, false)
+    fun cdpInputEnabled(): Boolean = cdpInputOptIn
 
-    fun setCdpInputEnabled(enabled: Boolean) {
-        if (!prefs.edit().putBoolean(KEY_CDP_INPUT, enabled).commit()) {
-            throw IllegalStateException("Input settings could not be saved.")
+    @Synchronized fun setCdpInputEnabled(enabled: Boolean) {
+        if (enabled && !state.gfMode) throw IllegalStateException("GF Mode must be on before opting in.")
+        // Chromium may force debugging on and ignore disable() on debug Android
+        // images or debuggable apps, so this lifecycle cannot be promised there.
+        if (enabled && (android.os.Build.TYPE != "user" ||
+                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)) {
+            throw IllegalStateException("CDP input requires a non-debuggable app on a user Android build.")
         }
+        cdpInputOptIn = enabled
         if (!enabled) engine.disableCdpInputNow()
     }
 
@@ -224,6 +233,10 @@ class GfApp : Application() {
     }
 
     @Synchronized fun setGfModeEnabled(enabled: Boolean) {
+        if (!enabled) {
+            cdpInputOptIn = false
+            engine.disableCdpInputNow()
+        }
         prefs.edit().putBoolean(KEY_GF_MODE, enabled).apply()
         layer.setGfMode(enabled)
         applyRuntimePreferences()
@@ -241,6 +254,7 @@ class GfApp : Application() {
                 if (RelayUrlPolicy.isAllowed(url) && !key.isNullOrBlank()) connectRelay(requireNotNull(url), key)
             }
         } else {
+            cdpInputOptIn = false
             engine.disableCdpInputNow()
             httpApi.stop()
             stopRelay()
@@ -290,6 +304,7 @@ class GfApp : Application() {
 
     /** Hard kill for panic handling: closes listener and relay instantly. */
     @Synchronized fun emergencyStopAgentChannels() {
+        cdpInputOptIn = false
         engine.disableCdpInputNow()
         httpApi.stop()
         stopRelay()
