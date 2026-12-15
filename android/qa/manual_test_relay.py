@@ -17,6 +17,7 @@ import json
 import math
 import os
 import struct
+import statistics
 import sys
 import time
 import uuid
@@ -61,16 +62,20 @@ AUDIO = sample_audio()
 
 
 def is_fixture_heartbeat(raw: str, expected_url: str) -> bool:
-    # Do not print or save the heartbeat: on an incorrectly prepared phone it
-    # may already contain sensitive URL/title metadata visible to the relay.
+    # 1.2.1 heartbeats expose only origin and an empty title; this is NOT proof
+    # of the exact fixture page. The sequence separately evaluates a boolean
+    # location check before screenshots. 1.2's older full fixture shape remains
+    # accepted for the historical user-run guide.
     try:
         payload = json.loads(raw)
         actual, expected = urlsplit(payload["url"]), urlsplit(expected_url)
-        return (actual.scheme == "https" and actual.hostname == expected.hostname
-                and (actual.port or 443) == (expected.port or 443)
-                and actual.username is None and actual.password is None
-                and actual.path == "/fixture" and not actual.query and not actual.fragment
-                and payload.get("title") == "GF isolated fixture")
+        same_origin = (actual.scheme == "https" and actual.hostname == expected.hostname
+                       and (actual.port or 443) == (expected.port or 443)
+                       and actual.username is None and actual.password is None
+                       and not actual.query and not actual.fragment)
+        redacted = actual.path in ("", "/") and payload.get("title") == ""
+        legacy_fixture = actual.path == "/fixture" and payload.get("title") == "GF isolated fixture"
+        return same_origin and (redacted or legacy_fixture)
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -115,10 +120,10 @@ def valid_heartbeat(message: object, key: str) -> bool:
 
 
 async def monitor_heartbeats(socket, key: str, fixture_url: str) -> None:
-    """Drain heartbeats until closure; abort on a non-fixture or invalid heartbeat.
+    """Drain heartbeats until closure; reject a different origin or invalid signature.
 
-    The fixture guard cannot retract metadata already sent or eliminate the race
-    between a heartbeat and a page switch. Never print the received data.
+    Redacted heartbeats do not prove the current path. Even the later boolean
+    fixture check cannot eliminate a race with a page switch. Never print data.
     """
     try:
         async for raw in socket:
@@ -182,6 +187,97 @@ async def wait_for_confirmation(socket, key: str, fixture_url: str) -> bool:
             await monitoring
         except asyncio.CancelledError:
             pass
+
+
+def latency_stats(values: list[float]) -> dict:
+    if not values or any(not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError("invalid latency sample")
+    ordered = sorted(values)
+    return {"n": len(values), "p50_ms": round(statistics.median(ordered), 3),
+            "p95_ms": round(ordered[math.ceil(len(ordered) * .95) - 1], 3),
+            "max_ms": round(ordered[-1], 3)}
+
+
+async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
+    """User-requested fixture-only burst plus sequential screenshot E2E, no content saved."""
+    nonce = uuid.uuid4().hex
+
+    async def response_for(pending: set[str], timeout: float = 45):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            raw = await asyncio.wait_for(socket.recv(), max(.1, deadline - time.monotonic()))
+            message = json.loads(raw)
+            if message.get("op") == "heartbeat":
+                if not valid_heartbeat(message, key) or not is_fixture_heartbeat(message.get("args", ""), fixture_url):
+                    raise RuntimeError("heartbeat control failed")
+                continue
+            if message.get("type") == "response" and message.get("id") in pending:
+                return message
+        raise TimeoutError("response missing")
+
+    async def send_command(ident: str, op: str, arguments: dict):
+        msg = envelope(key, ident, op, arguments)
+        await socket.send(json.dumps(msg, separators=(",", ":")))
+
+    # An origin-only heartbeat is insufficient: check exact fixture location
+    # before collecting screenshots. A later page switch can still race.
+    check_id = "latency-fixture-" + nonce
+    check_js = "location.href === new URL(" + json.dumps(fixture_url) + ").href"
+    await send_command(check_id, "evaluate", {"js": check_js})
+    check = await response_for({check_id})
+    if check.get("status") != 200 or check.get("result", {}).get("result") is not True:
+        raise RuntimeError("fixture location was not confirmed")
+
+    ops = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+    pending = {}
+    first = time.perf_counter_ns()
+    for i, op in enumerate(ops):
+        ident = f"latency-{nonce}-{i}"
+        arguments = ({"js": "1+1"} if op == "evaluate" else
+                     {"quality": 45, "maxWidth": 320, "fullPage": False} if op == "screenshot" else {})
+        pending[ident] = (op, time.perf_counter_ns())
+        await send_command(ident, op, arguments)
+    samples = []
+    while pending:
+        response = await response_for(set(pending))
+        op, sent_at = pending.pop(response["id"])
+        elapsed = (time.perf_counter_ns() - sent_at) / 1_000_000
+        timing = response.get("timing")
+        if response.get("status") != 200 or not isinstance(timing, dict) or timing.get("clock") != "monotonic_on_device":
+            raise RuntimeError("operation or device timing missing")
+        dispatch, execution = timing.get("received_to_operation_start_ms"), timing.get("operation_execution_ms")
+        if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or not all(math.isfinite(x) and x >= 0 for x in (dispatch, execution)):
+            raise RuntimeError("invalid device timing")
+        samples.append({"op": op, "dispatch_ms": float(dispatch), "execution_ms": float(execution), "e2e_ms": elapsed})
+    batch_total = (time.perf_counter_ns() - first) / 1_000_000
+    per_op = {}
+    for op in ("health", "tabs", "evaluate", "screenshot"):
+        subset = [s for s in samples if s["op"] == op]
+        per_op[op] = {"dispatch": latency_stats([s["dispatch_ms"] for s in subset]),
+                      "execution": latency_stats([s["execution_ms"] for s in subset]),
+                      "e2e": latency_stats([s["e2e_ms"] for s in subset])}
+
+    # The separate screenshot E2E series avoids judging a per-screenshot target
+    # from only one sample or conflating it with burst queue wait.
+    screenshots = []
+    for i in range(10):
+        ident = f"latency-shot-{nonce}-{i}"
+        before = time.perf_counter_ns()
+        await send_command(ident, "screenshot", {"quality": 45, "maxWidth": 320, "fullPage": False})
+        response = await response_for({ident})
+        elapsed = (time.perf_counter_ns() - before) / 1_000_000
+        image = response.get("result", {}).get("image_b64", "")
+        if response.get("status") != 200 or not isinstance(image, str) or not image.startswith("/9j/"):
+            raise RuntimeError("screenshot response missing")
+        screenshots.append(elapsed)
+    e2e = latency_stats(screenshots)
+    return {"status": "MEASURED", "scope": "user-run isolated relay and real network; not production relay",
+            "dispatch_definition": "device onMessage entry to operation start, excluding network",
+            "e2e_definition": "test relay send to complete response, including network and execution",
+            "batch_count": len(samples), "batch_total_ms": round(batch_total, 3),
+            "all_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
+            "per_op": per_op, "sequential_screenshot_e2e": e2e,
+            "screenshot_e2e_p50_below_500_ms": statistics.median(screenshots) < 500}
 
 
 async def run(args):
@@ -249,6 +345,7 @@ async def run(args):
             # must not carry over to a later incomplete or failed attempt.
             report["steps"] = []
             report["complete"] = False
+            report.pop("latency", None)
             write_report(args.results_file, report)
             incoming = json.loads(await asyncio.wait_for(socket.recv(), 45))
             signed = valid_heartbeat(incoming, key)
@@ -265,7 +362,7 @@ async def run(args):
             fixture_base = urlunsplit(("https", parsed.netloc, "", "", ""))
             fixture_url = fixture_base + "/fixture"
             fixture_heartbeat = is_fixture_heartbeat(incoming["args"], fixture_url)
-            mark("heartbeat is isolated fixture", fixture_heartbeat)
+            mark("heartbeat from isolated origin", fixture_heartbeat)
             if not fixture_heartbeat:
                 return
             verified = True
@@ -381,6 +478,14 @@ async def run(args):
             report["complete"] = all(step["result"] == "PASS" for step in report["steps"]) and len(report["steps"]) == len(steps) + 2
             write_report(args.results_file, report)
             if report["complete"]:
+                if args.latency_benchmark:
+                    try:
+                        report["latency"] = await measure_relay_latency(socket, key, fixture_url)
+                        print("INFO: isolated relay timing measured; see private results file", flush=True)
+                    except Exception:
+                        report["latency"] = {"status": "INCONCLUSIVE", "detail": "fixture, response, or timing unavailable; no automatic retry"}
+                        print("FAIL: isolated relay timing inconclusive", flush=True)
+                    write_report(args.results_file, report)
                 print("INFO: sequence complete; save the report; monitoring until disconnect", flush=True)
                 await monitor_heartbeats(socket, key, fixture_url)
             else:
@@ -404,7 +509,8 @@ def main():
     parser.add_argument("--results-file", type=Path, required=True)
     parser.add_argument("--relay-url-file", type=Path)
     parser.add_argument("--port", type=int, default=9881)
-    parser.add_argument("--monitor-only", action="store_true", help="observe fixture heartbeats and disconnect; send no test commands")
+    parser.add_argument("--monitor-only", action="store_true", help="observe origin heartbeats and disconnect; send no test commands")
+    parser.add_argument("--latency-benchmark", action="store_true", help="after the fixture sequence, run a 30-command burst and ten sequential screenshots")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))

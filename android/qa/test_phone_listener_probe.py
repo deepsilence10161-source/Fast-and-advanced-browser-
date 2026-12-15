@@ -61,6 +61,15 @@ class PhoneListenerProbeTest(unittest.TestCase):
 
     @patch.object(probe.http.client, "HTTPConnection")
     @patch.object(probe, "adb")
+    def test_current_patch_version_is_identified(self, adb, http):
+        adb.side_effect = [done("23456\n"), done()]
+        response = http.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"app_version":"1.2.1","engine":"webview","gf_mode":true}'
+        self.assertTrue(probe.identifies_gf_health())
+
+    @patch.object(probe.http.client, "HTTPConnection")
+    @patch.object(probe, "adb")
     def test_forward_is_removed_when_health_fails(self, adb, http):
         adb.side_effect = [done("23456\n"), done()]
         http.return_value.getresponse.side_effect = probe.http.client.HTTPException()

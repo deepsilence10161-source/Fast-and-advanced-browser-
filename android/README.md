@@ -1,4 +1,7 @@
-# GF Browser — Android (v1.2 work in progress)
+# GF Browser — Android (v1.2.1 work in progress)
+
+> 1.2.1 में सीमित same-install tab/navigation recovery और relay receive-to-operation timing जोड़े गए हैं। Cookies/फॉर्म/profile export नहीं; query/fragment हटते हैं। वास्तविक फोन, निजी signer और वास्तविक relay **PENDING**। विवरण [`API.md`](API.md) और [`GF_BROWSER_V1.2.1_ACCEPTANCE.md`](GF_BROWSER_V1.2.1_ACCEPTANCE.md) में हैं।
+
 
 > यह फ़ाइल 1.1 का ऐतिहासिक उपयोग-विवरण भी रखती है। 1.2 का API और सीमाएँ [`API.md`](API.md), CDP जोखिम [`CDP_INPUT_SECURITY.md`](CDP_INPUT_SECURITY.md), और फ़ोन परीक्षण [`GF_PHONE_RELAY_VERIFICATION_HI.md`](GF_PHONE_RELAY_VERIFICATION_HI.md) में हैं। निजी रिलीज़ हस्ताक्षर और असली फ़ोन/रिले अभी सत्यापित नहीं हैं। पुराने या नए **debug APK** को निजी खातों के लिए प्रयोग न करें।
 

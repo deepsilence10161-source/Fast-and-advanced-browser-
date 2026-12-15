@@ -27,14 +27,15 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Real RelayClient on WSS with a fake engine and an isolated, ephemeral TLS certificate. */
 class RelayClientTest {
-    private class Fixture(engine: EngineBridge) : AutoCloseable {
+    private class Fixture(engine: EngineBridge, initialUrl: String = "about:blank", initialTitle: String = "") : AutoCloseable {
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val server = MockWebServer()
         val messages = LinkedBlockingQueue<JSONObject>()
         val outboundBytes = AtomicLong(0)
         val opened = CountDownLatch(1)
         val socket = AtomicReference<WebSocket>()
-        val layer = CommandLayer(GfConfig(), engine, AgentState(gfMode = true), sleeper = {})
+        val layer = CommandLayer(GfConfig(), engine, AgentState(gfMode = true, url = initialUrl, title = initialTitle), sleeper = {})
+        lateinit var heartbeatArgs: JSONObject
         val client: RelayClient
 
         init {
@@ -60,6 +61,7 @@ class RelayClientTest {
             assertTrue("WSS fixture did not connect", opened.await(20, TimeUnit.SECONDS))
             val heartbeat = messages.poll(10, TimeUnit.SECONDS) ?: error("Heartbeat not received")
             assertEquals("heartbeat", heartbeat.getString("op"))
+            heartbeatArgs = JSONObject(heartbeat.getString("args"))
             assertTrue(HmacEnvelope.verify(key, heartbeat.getString("id"), heartbeat.getLong("ts"), "heartbeat", heartbeat.getString("args"), heartbeat.getString("sig")))
         }
 
@@ -104,6 +106,16 @@ class RelayClientTest {
             val duplicate = f.response("item-0")
             assertEquals(403, duplicate.getInt("status"))
             assertEquals("duplicate_command", duplicate.getString("reason"))
+        }
+    }
+
+    @Test fun unsolicitedHeartbeatNeverContainsPathQueryFragmentOrPageTitle() {
+        Fixture(CoreLogicTest.FakeEngine(), "https://example.test/private?token=fixture-value#fragment", "fixture-title-sensitive").use { f ->
+            assertEquals("https://example.test", f.heartbeatArgs.getString("url"))
+            assertEquals("", f.heartbeatArgs.getString("title"))
+            assertEquals(1, f.heartbeatArgs.getInt("tabs"))
+            assertFalse(f.heartbeatArgs.toString().contains("fixture-value"))
+            assertFalse(f.heartbeatArgs.toString().contains("fixture-title-sensitive"))
         }
     }
 

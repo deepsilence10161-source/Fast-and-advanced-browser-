@@ -6,6 +6,7 @@ import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.HmacEnvelope
 import com.gfbrowser.core.Json
 import com.gfbrowser.core.RelayUrlPolicy
+import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RelayOperationTrace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -189,7 +190,10 @@ class RelayClient(
     private fun sendHeartbeat(webSocket: WebSocket) {
         val id = "hb-" + UUID.randomUUID().toString().take(8)
         val now = System.currentTimeMillis()
-        val args = Json.obj("url" to layer.state.url, "title" to layer.state.title, "tabs" to layer.state.tabCount).toString()
+        // Unsolicited heartbeat never includes page paths, queries, fragments or
+        // titles. Other explicitly authorized page APIs can still reveal data.
+        val origin = OriginPolicy.originOf(layer.state.url) ?: "about:blank"
+        val args = Json.obj("url" to origin, "title" to "", "tabs" to layer.state.tabCount).toString()
         sendMeasured(webSocket, HmacEnvelope.envelopeJson(hmacKey, id, now, "heartbeat", args), "WS heartbeat")
     }
 

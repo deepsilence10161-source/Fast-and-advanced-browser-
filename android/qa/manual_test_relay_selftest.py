@@ -25,7 +25,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from fake_device_relay_e2e import envelope, sign
-from manual_test_relay import AUDIO, TEST_TEXT, is_fixture_heartbeat, valid_heartbeat, valid_type_evidence
+from manual_test_relay import AUDIO, TEST_TEXT, is_fixture_heartbeat, valid_heartbeat, valid_type_evidence, measure_relay_latency
 
 HERE = Path(__file__).resolve().parent
 
@@ -171,10 +171,63 @@ async def disconnect_at_prompt(port: int, key: str, report_path: Path) -> None:
         await asyncio.to_thread(wait_report, report_path, lambda r: len(r.get("steps", [])) == 2 and all(s["result"] == "PASS" for s in r["steps"]))
 
 
+async def synthetic_latency_check() -> None:
+    class FakeSocket:
+        def __init__(self, wrong_fixture=False, missing_timing=False):
+            self.replies = asyncio.Queue()
+            self.sent = []
+            self.wrong_fixture = wrong_fixture
+            self.missing_timing = missing_timing
+
+        async def send(self, raw):
+            request = json.loads(raw)
+            self.sent.append(request["op"])
+            args = json.loads(request["args"])
+            result = {"ok": True}
+            if request["op"] == "evaluate":
+                result = {"result": not self.wrong_fixture if args.get("js", "").startswith("location.href ===") else 2}
+            elif request["op"] == "screenshot":
+                result = {"image_b64": "/9j/2Q=="}
+            answer = {"type": "response", "id": request["id"], "status": 200, "result": result}
+            if not self.missing_timing:
+                answer["timing"] = {"clock": "monotonic_on_device", "received_to_operation_start_ms": 2.0,
+                                    "operation_execution_ms": 4.0}
+            await self.replies.put(json.dumps(answer))
+
+        async def recv(self):
+            return await self.replies.get()
+
+    url = "https://example.invalid/fixture"
+    peer = FakeSocket()
+    result = await measure_relay_latency(peer, "synthetic-only-key", url)
+    assert result["status"] == "MEASURED" and result["batch_count"] == 30
+    assert result["all_dispatch_below_60_ms"] is True
+    assert result["per_op"]["screenshot"]["dispatch"]["n"] == 7
+    assert result["sequential_screenshot_e2e"]["n"] == 10
+    assert len(peer.sent) == 41 and "synthetic-only-key" not in json.dumps(result) and url not in json.dumps(result)
+    bad = FakeSocket(wrong_fixture=True)
+    try:
+        await measure_relay_latency(bad, "synthetic-only-key", url)
+        raise AssertionError("wrong fixture accepted")
+    except RuntimeError:
+        assert bad.sent == ["evaluate"]
+    no_timing = FakeSocket(missing_timing=True)
+    try:
+        await measure_relay_latency(no_timing, "synthetic-only-key", url)
+        raise AssertionError("missing timing accepted")
+    except RuntimeError:
+        assert len(no_timing.sent) == 31  # no automatic retries
+
+
 def main() -> None:
+    asyncio.run(synthetic_latency_check())
     expected_url = "https://example.invalid:443/fixture"
     page = {"url": "https://example.invalid/fixture", "title": "GF isolated fixture"}
     assert is_fixture_heartbeat(json.dumps(page), expected_url)
+    redacted = {**page, "url": "https://example.test", "title": ""}
+    expected_origin = "https://example.test/fixture"
+    assert is_fixture_heartbeat(json.dumps(redacted), expected_origin)
+    assert not is_fixture_heartbeat(json.dumps({**redacted, "url": "https://other.test"}), expected_origin)
     for bad in ("https://other.invalid/fixture", "https://user@example.invalid/fixture",
                 "https://example.invalid/fixture?private=1", "http://example.invalid/fixture"):
         assert not is_fixture_heartbeat(json.dumps({**page, "url": bad}), expected_url)
@@ -251,7 +304,7 @@ def main() -> None:
                 asyncio.run(fake_phone(base, port, key, report_a, wrong_heartbeat=True))
                 result = json.loads(report_a.read_text())
                 assert result["complete"] is False and len(result["steps"]) == 2
-                assert result["steps"][-1]["step"] == "heartbeat is isolated fixture"
+                assert result["steps"][-1]["step"] == "heartbeat from isolated origin"
                 assert result["steps"][-1]["result"] == "FAIL"
                 assert "wrong.invalid" not in json.dumps(result)
                 # Disconnecting while waiting for Enter must release the session;

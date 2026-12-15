@@ -72,9 +72,125 @@ def check_response(response: dict) -> tuple[float, float]:
         raise AssertionError("On-device timing fields were not returned")
     dispatch = timing.get("received_to_operation_start_ms")
     execution = timing.get("operation_execution_ms")
-    if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or dispatch < 0 or execution < 0:
+    if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or not all(math.isfinite(x) and x >= 0 for x in (dispatch, execution)):
         raise AssertionError("Invalid on-device timing")
     return float(dispatch), float(execution)
+
+
+def verify_heartbeat(connection, key: str) -> None:
+    heartbeat = json.loads(connection.recv(timeout=20))
+    if heartbeat.get("op") != "heartbeat":
+        raise AssertionError("Isolated relay heartbeat missing")
+    payload = f"{heartbeat['id']}|{heartbeat['ts']}|heartbeat|{heartbeat['args']}".encode()
+    if not hmac.compare_digest(heartbeat.get("sig", ""), hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()):
+        raise AssertionError("Isolated relay heartbeat signature mismatch")
+
+
+def bootstrap_startup_test(accepted, tls, key: str) -> None:
+    """HTTPS signed config + two local WSS paths, never a production relay."""
+    state = {"url": "wss://localhost:18999/auto-a", "invalid": False}
+    served = threading.Event()
+
+    class Config(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/bootstrap":
+                self.send_error(404)
+                return
+            ts = int(time.time() * 1000)
+            url = state["url"]
+            signed = f"bootstrap|{ts}|relay_url|{url}".encode()
+            signature = ("0" * 64 if state["invalid"] else hmac.new(key.encode(), signed, hashlib.sha256).hexdigest())
+            body = json.dumps({"url": url, "ts": ts, "sig": signature}, separators=(",", ":")).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            served.set()
+
+        def log_message(self, fmt, *args):
+            pass
+
+    config = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Config)
+    config.socket = tls.wrap_socket(config.socket, server_side=True)
+    threading.Thread(target=config.serve_forever, daemon=True).start()
+
+    def take_path(path: str, timeout: float = 50):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                peer = accepted.get(timeout=max(0.1, end - time.monotonic()))
+            except queue.Empty:
+                break
+            if peer.request.path == path:
+                verify_heartbeat(peer, key)
+                return peer
+        raise AssertionError("Expected isolated test relay path was not connected")
+
+    def restart():
+        ui.adb("shell", "am", "force-stop", PACKAGE)
+        ui.adb("shell", "am", "start", "-n", f"{PACKAGE}/com.gfbrowser.ui.MainActivity")
+        ui.wait_id("btnTabs", 60)
+
+    def enter_pair(url_id: str, key_id: str, save_id: str, address: str):
+        ui.tap_id("navSettings")
+        ui.tap(ui.scroll_settings_to(url_id))
+        ui.adb("shell", "input", "text", address)
+        ui.tap(ui.scroll_settings_to(key_id))
+        ui.adb("shell", "input", "text", key)
+        ui.adb("shell", "input", "keyevent", "4")
+        ui.tap(ui.scroll_settings_to(save_id))
+
+    try:
+        ui.adb("reverse", "tcp:18998", f"tcp:{config.server_port}")
+        enter_pair("bootstrapUrlInput", "bootstrapKeyInput", "btnSaveBootstrap", "https://localhost:18998/bootstrap")
+        take_path("/auto-a")
+        state["url"] = "wss://localhost:18999/auto-b"
+        served.clear()
+        restart()
+        if not served.wait(35):
+            raise AssertionError("Startup did not fetch the stable HTTPS configuration")
+        take_path("/auto-b")
+
+        # A tampered document must be fetched but never dialed after restart.
+        while True:
+            try: accepted.get_nowait()
+            except queue.Empty: break
+        state["url"] = "wss://localhost:18999/bad-signature"
+        state["invalid"] = True
+        served.clear()
+        restart()
+        if not served.wait(35):
+            raise AssertionError("Tampered bootstrap positive-fetch control was not seen")
+        end = time.monotonic() + 7
+        while time.monotonic() < end:
+            try: peer = accepted.get(timeout=max(.1, end - time.monotonic()))
+            except queue.Empty: break
+            if peer.request.path == "/bad-signature":
+                raise AssertionError("Invalid signed bootstrap endpoint was dialed")
+
+        # Explicit manual save must win even after the config changes and a restart.
+        enter_pair("relayUrlInput", "relayKeyInput", "btnSaveRelay", "wss://localhost:18999/manual")
+        take_path("/manual")
+        state["url"] = "wss://localhost:18999/should-not-auto"
+        state["invalid"] = False
+        served.clear()
+        restart()
+        take_path("/manual")
+        if served.wait(3):
+            raise AssertionError("Manual override unexpectedly fetched auto config at startup")
+        result = {"scope": "CI-only emulator with one-run local TLS CA",
+                  "fixed_https_bootstrap_and_signed_a": "PASS",
+                  "updated_b_after_process_restart": "PASS",
+                  "bad_signature_rejected_after_positive_fetch": "PASS",
+                  "manual_override_survives_restart": "PASS",
+                  "production_relay": "NOT TOUCHED", "real_relay": "PENDING (user-run)"}
+        (RESULTS / "relay-bootstrap.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print("PASS: isolated HTTPS bootstrap, restart switch, bad-signature rejection and manual override", flush=True)
+    finally:
+        config.shutdown()
+        ui.adb("reverse", "--remove", "tcp:18998", check=False)
 
 
 def run(apk: Path, cert: Path, key_file: Path) -> None:
@@ -122,12 +238,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             connection = accepted.get(timeout=45)
         except queue.Empty:
             raise AssertionError("Isolated WSS relay did not connect") from None
-        heartbeat = json.loads(connection.recv(timeout=20))
-        if heartbeat.get("op") != "heartbeat":
-            raise AssertionError("Isolated relay heartbeat missing")
-        hb_payload = f"{heartbeat['id']}|{heartbeat['ts']}|heartbeat|{heartbeat['args']}".encode()
-        if not hmac.compare_digest(heartbeat.get("sig", ""), hmac.new(ephemeral_hmac.encode(), hb_payload, hashlib.sha256).hexdigest()):
-            raise AssertionError("Isolated relay heartbeat signature mismatch")
+        verify_heartbeat(connection, ephemeral_hmac)
         # PixelCopy requires the browser viewport to be attached and visible.
         if ui.node_by_id(ui.hierarchy(), "navBrowse") is None:
             ui.adb("shell", "input", "keyevent", "4")
@@ -184,6 +295,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         print("PASS: authenticated 30-command real-Android WSS batch timing collected; 60 ms target all samples:",
               report["target_all_dispatch_below_60_ms"], "(emulator loopback only)", flush=True)
         print("MEASURE: batch total %.3f ms; per-op dispatch statistics in relay-batch.json" % total, flush=True)
+        bootstrap_startup_test(accepted, tls, ephemeral_hmac)
     finally:
         finished.set()
         socket_server.shutdown()
