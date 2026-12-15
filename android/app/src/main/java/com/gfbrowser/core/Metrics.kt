@@ -6,6 +6,8 @@ import java.util.ArrayDeque
 class MetricsTracker(private val capacity: Int = 2000) {
     private val lock = Any()
     private val latencySamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayDispatchSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayExecutionSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val egressByEndpoint = LinkedHashMap<String, Long>()
     private val callsByEndpoint = LinkedHashMap<String, Long>()
     private var egressTotal = 0L
@@ -18,6 +20,19 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val bucket = latencySamples.getOrPut(endpointLabel(endpoint)) { ArrayDeque() }
         bucket.addLast(milliseconds)
         while (bucket.size > capacity) bucket.pollFirst()
+    }
+
+    fun recordRelayTiming(endpoint: String, sample: RelayTimingSample) = synchronized(lock) {
+        val label = endpointLabel(endpoint)
+        if (label == "OTHER" || sample.dispatchMs < 0 || sample.executionMs < 0 ||
+            !sample.dispatchMs.isFinite() || !sample.executionMs.isFinite()) return@synchronized
+        fun add(map: MutableMap<String, ArrayDeque<Double>>, value: Double) {
+            val bucket = map.getOrPut(label) { ArrayDeque() }
+            bucket.addLast(value)
+            while (bucket.size > capacity) bucket.pollFirst()
+        }
+        add(relayDispatchSamples, sample.dispatchMs)
+        add(relayExecutionSamples, sample.executionMs)
     }
 
     fun recordEgress(endpoint: String, bytes: Long) = synchronized(lock) {
@@ -33,6 +48,8 @@ class MetricsTracker(private val capacity: Int = 2000) {
     /** Reset and individual counter updates are serialized, not interleaved. */
     fun reset() = synchronized(lock) {
         latencySamples.clear()
+        relayDispatchSamples.clear()
+        relayExecutionSamples.clear()
         egressByEndpoint.clear()
         callsByEndpoint.clear()
         egressTotal = 0
@@ -47,7 +64,8 @@ class MetricsTracker(private val capacity: Int = 2000) {
         // Copy under the same lock as updates/resets, then sort outside it.
         val copy = synchronized(lock) {
             Snapshot(egressTotal, actions, egressByEndpoint.toMap(), callsByEndpoint.toMap(),
-                latencySamples.mapValues { it.value.toList() })
+                latencySamples.mapValues { it.value.toList() },
+                relayDispatchSamples.mapValues { it.value.toList() }, relayExecutionSamples.mapValues { it.value.toList() })
         }
         val latency = LinkedHashMap<String, Any?>()
         for ((endpoint, samples) in copy.latency) {
@@ -69,6 +87,11 @@ class MetricsTracker(private val capacity: Int = 2000) {
             "calls" to copy.calls,
             "top_endpoints" to top.map { linkedMapOf("endpoint" to it.key, "bytes" to it.value) },
             "latency" to latency,
+            "relay_timing" to linkedMapOf(
+                "definition" to "onMessage entry to operation start; operation execution is separate",
+                "dispatch" to summarize(copy.relayDispatch),
+                "execution" to summarize(copy.relayExecution),
+            ),
         )
     }
 
@@ -78,7 +101,18 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val egress: Map<String, Long>,
         val calls: Map<String, Long>,
         val latency: Map<String, List<Double>>,
+        val relayDispatch: Map<String, List<Double>>,
+        val relayExecution: Map<String, List<Double>>,
     )
+
+    private fun summarize(samples: Map<String, List<Double>>): Map<String, Any?> = samples.mapValues { (_, values) ->
+        val sorted = values.sorted()
+        val n = sorted.size
+        val median = if (n % 2 == 0) (sorted[n / 2 - 1] + sorted[n / 2]) / 2 else sorted[n / 2]
+        val p95Index = (kotlin.math.ceil(n * 0.95).toInt() - 1).coerceIn(0, n - 1)
+        linkedMapOf("count" to n, "p50_ms" to round3(median),
+            "p95_ms" to round3(sorted[p95Index]), "max_ms" to round3(sorted.last()))
+    }
 
     companion object {
         private const val PREFIX = "/v1/profiles/default"

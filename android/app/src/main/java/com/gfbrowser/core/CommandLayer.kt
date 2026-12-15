@@ -55,7 +55,7 @@ class CommandLayer(
     @Suppress("unused")
     val commandLogSize: Int get() = synchronized(commandLog) { commandLog.size }
 
-    suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace? = null): Map<String, Any?> {
         val started = System.nanoTime()
         val path = rawPath.trimEnd('/').ifEmpty { "/" }
         val endpoint = MetricsTracker.endpointLabel("$method $path")
@@ -68,7 +68,7 @@ class CommandLayer(
                 tracking = true
             }
             enforceSitePolicy(method, path, body, principal)
-            val result = route(method, path, query, body, principal)
+            val result = route(method, path, query, body, principal, trace)
             finish(endpoint, started)
             return result
         } catch (error: ApiError) {
@@ -82,8 +82,12 @@ class CommandLayer(
             throw error
         } finally {
             if (tracking) workTracker.end()
+            trace?.sample()?.let { metrics.recordRelayTiming(endpoint, it) }
         }
     }
+
+    private suspend fun <T> measuredOperation(trace: RelayOperationTrace?, block: suspend () -> T): T =
+        if (trace == null) block() else trace.measure(block)
 
     private fun elapsedMs(started: Long): Double = (System.nanoTime() - started) / 1_000_000.0
 
@@ -150,10 +154,11 @@ class CommandLayer(
         query: Map<String, String>,
         body: JSONObject?,
         principal: AuthPrincipal?,
+        trace: RelayOperationTrace?,
     ): Map<String, Any?> {
-        // --- health ---
+        // Health has no engine call; handler entry is its operation start.
         if (path == "/health" && method == "GET") {
-            return linkedMapOf(
+            return measuredOperation(trace) { linkedMapOf(
                 "status" to "ok",
                 "app_version" to config.versionName,
                 "engine" to config.engine,
@@ -163,7 +168,7 @@ class CommandLayer(
                 "gf_mode" to state.gfMode,
                 "paused" to state.paused,
                 "intervention" to state.intervention,
-            )
+            ) }
         }
 
         // --- master-only control ---
@@ -206,7 +211,7 @@ class CommandLayer(
 
         return when {
             rest == "/health" && method == "GET" -> health(principal)
-            rest == "/tabs" && method == "GET" -> tabsList(principal)
+            rest == "/tabs" && method == "GET" -> tabsList(principal, trace)
             rest == "/tabs" && method == "POST" -> tabsMutate(body, principal)
             rest == "/goto" && method == "POST" -> goto(body, principal)
             rest == "/back" && method == "POST" -> navAction(principal, "back") { engine.back() }
@@ -223,12 +228,12 @@ class CommandLayer(
             rest == "/human/click" && method == "POST" -> gestureMutex.withLock { checkMode(); humanClick(body, principal) }
             rest == "/human/type" && method == "POST" -> humanType(body, principal)
             rest == "/human/scroll" && method == "POST" -> gestureMutex.withLock { checkMode(); humanScroll(body, principal) }
-            rest == "/screenshot" && method == "POST" -> screenshot(body, principal)
+            rest == "/screenshot" && method == "POST" -> screenshot(body, principal, trace)
             rest == "/snapshot" && method == "GET" -> snapshot(principal, query)
             rest == "/console" && method == "GET" -> mapOf("entries" to state.consoleLog.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/errors" && method == "GET" -> mapOf("entries" to state.errors.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/dialogs" && method == "GET" -> mapOf("entries" to state.dialogs.takeLast(query["limit"]?.toIntOrNull() ?: 100))
-            rest == "/evaluate" && method == "POST" -> evaluate(body, principal)
+            rest == "/evaluate" && method == "POST" -> evaluate(body, principal, trace)
             rest == "/network" && method == "GET" -> network(principal)
             rest == "/media" && method == "GET" -> media(principal)
             rest == "/media/download" && method == "POST" -> mediaDownload(body, principal)
@@ -313,9 +318,9 @@ class CommandLayer(
         )
     }
 
-    private suspend fun tabsList(principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun tabsList(principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
         authorize(principal, "tabs_get")
-        val tabs = engine.listTabs()
+        val tabs = measuredOperation(trace) { engine.listTabs() }
         return mapOf("tabs" to tabs, "active" to tabs.firstOrNull { it["active"] == true }?.get("id"), "limit" to engine.tabLimit())
     }
 
@@ -545,12 +550,12 @@ class CommandLayer(
 
     // ---------------- routes: perception ----------------
 
-    private suspend fun screenshot(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun screenshot(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
         authorize(principal, "screenshot")
         val quality = Json.int(body, "quality", config.screenshotDefaultQuality).coerceIn(10, 100)
         val maxWidth = Json.int(body, "maxWidth", config.screenshotDefaultMaxWidth).coerceIn(160, 2048)
         val fullPage = Json.bool(body, "fullPage", false)
-        val bytes = engine.screenshotJpeg(quality, maxWidth, fullPage)
+        val bytes = measuredOperation(trace) { engine.screenshotJpeg(quality, maxWidth, fullPage) }
         activity.publish(ActivityKinds.PERCEPTION, "GF took a screenshot", "${bytes.size / 1024} KB, q$quality, ≤${maxWidth}px")
         return linkedMapOf(
             "mime" to "image/jpeg",
@@ -573,10 +578,10 @@ class CommandLayer(
         return result
     }
 
-    private suspend fun evaluate(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun evaluate(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
         authorizeAndBudget(principal, "evaluate")
         val expression = Json.str(body, "js") ?: Json.str(body, "expression") ?: throw ApiError.badRequest("js is required")
-        val result = engine.evaluate(expression)
+        val result = measuredOperation(trace) { engine.evaluate(expression) }
         val encoded = Json.obj("result" to result).toString()
         if (encoded.toByteArray(Charsets.UTF_8).size > config.evalMaxResultBytes) {
             throw ApiError.payloadTooLarge("evaluate result exceeded ${config.evalMaxResultBytes} bytes.")

@@ -46,7 +46,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.gfbrowser.GfApp
 import com.gfbrowser.R
-import com.gfbrowser.core.AbbBackup
 import com.gfbrowser.core.ActivityEvent
 import com.gfbrowser.core.ActivityKinds
 import com.gfbrowser.core.UrlPolicy
@@ -63,8 +62,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -95,7 +92,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tokenOutput: TextView
     private lateinit var relayUrlInput: EditText
     private lateinit var relayKeyInput: EditText
-    private lateinit var backupInfo: TextView
+    private lateinit var sessionInfo: TextView
     private lateinit var btnPauseGf: Button
     private lateinit var navBrowse: TextView
     private lateinit var navActivity: TextView
@@ -140,7 +137,35 @@ class MainActivity : AppCompatActivity() {
         currentFilter = savedInstanceState?.getString("filter")
         showTab(savedInstanceState?.getInt("section", 0) ?: 0)
         refreshStateCard()
+        showSessionRecoveryIfNeeded()
         handler.post(uiTick)
+    }
+
+    private fun showSessionRecoveryIfNeeded() {
+        val offer = app.engine.sessionRecoveryOffer() ?: return
+        if (offer.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("पिछला सत्र उपलब्ध नहीं है")
+                .setMessage("सत्र की सुरक्षित फ़ाइल या कुंजी उपलब्ध नहीं है। नया खाली सत्र खुलेगा; पुरानी फ़ाइलें नहीं मिटाई जाएँगी। लॉगिन या कुकी नहीं पढ़ी जातीं।")
+                .setPositiveButton("ठीक है") { _, _ -> app.engine.acceptSessionRecovery(emptyList()) }
+                .setCancelable(false)
+                .show()
+            return
+        }
+        val choices = BooleanArray(offer.size)
+        val labels = offer.map { item ->
+            val title = item.title.ifBlank { "पुराना टैब" }
+            "$title · ${item.url}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("सत्र क्षतिग्रस्त है: पते चुनें")
+            .setMultiChoiceItems(labels, choices) { _, which, checked -> choices[which] = checked }
+            .setPositiveButton("चुने हुए पते खोलें") { _, _ ->
+                app.engine.acceptSessionRecovery(offer.filterIndexed { index, _ -> choices[index] })
+            }
+            .setNegativeButton("नया खाली सत्र") { _, _ -> app.engine.acceptSessionRecovery(emptyList()) }
+            .setCancelable(false)
+            .show()
     }
 
     private fun bindViews() {
@@ -168,7 +193,7 @@ class MainActivity : AppCompatActivity() {
         tokenOutput = findViewById(R.id.tokenOutput)
         relayUrlInput = findViewById(R.id.relayUrlInput)
         relayKeyInput = findViewById(R.id.relayKeyInput)
-        backupInfo = findViewById(R.id.backupInfo)
+        sessionInfo = findViewById(R.id.sessionInfo)
         btnPauseGf = findViewById(R.id.btnPauseGf)
         navBrowse = findViewById(R.id.navBrowse)
         navActivity = findViewById(R.id.navActivity)
@@ -708,8 +733,6 @@ class MainActivity : AppCompatActivity() {
             hideKeyboard()
             toast("साइट सुरक्षा सहेजी गई; GFBridge के लिए पृष्ठ फिर खोलें।")
         }
-        findViewById<Button>(R.id.btnBackupNow).setOnClickListener { runBackup() }
-        findViewById<Button>(R.id.btnRestoreBackup).setOnClickListener { runRestore() }
         findViewById<Button>(R.id.btnNativeBrowserSettings).setOnClickListener {
             runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
                 .onFailure { toast("ऐप की जानकारी नहीं खुल सकी।") }
@@ -762,57 +785,11 @@ class MainActivity : AppCompatActivity() {
         findViewById<SwitchMaterial>(R.id.switchCdpInput).isChecked = app.cdpInputEnabled()
         findViewById<EditText>(R.id.siteOriginsInput).setText(app.agentSitePolicy().allowedOrigins.sorted().joinToString("\n"))
         findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
-        val backups = backupDir().listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
-        backupInfo.text = if (backups.isEmpty()) "अभी कोई संग्रह नहीं है।"
-        else backups.take(3).joinToString("\n") { "${it.name} · ${it.length() / 1024} KB" }
+        sessionInfo.text = if (app.engine.sessionStorageWarning())
+            "सत्र का सुरक्षित भंडारण उपलब्ध नहीं है; पुरानी फ़ाइलें नहीं हटाई गईं।"
+        else "टैब सूची, शीर्षक और नेविगेशन इसी इंस्टॉल में सुरक्षित किए जाते हैं। कुकी या फ़ॉर्म संग्रहीत नहीं होते।"
     }
 
-    private fun runBackup() {
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                val sources = buildList {
-                    add(File(filesDir, "app_webview") to "app_webview")
-                    add(File(filesDir, "gf") to "gf")
-                }
-                AbbBackup.create(sources, File(backupDir(), "gf-backup-${System.currentTimeMillis()}.abb"), AbbBackup.decodeKey(app.backupKeyHex()))
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { created ->
-                    backupInfo.text = "संग्रह बना: ${created.files} फ़ाइलें, ${created.bytes / 1024} KB। ब्राउज़र सत्र की वापसी सत्यापित नहीं है।"
-                    toast("एन्क्रिप्टेड संग्रह बनाया गया।")
-                    app.activityLog.publish(ActivityKinds.SYSTEM, "संग्रह बनाया: ${created.files} फ़ाइलें")
-                }.onFailure { toast("संग्रह नहीं बन सका।") }
-            }
-        }
-    }
-
-    private fun runRestore() {
-        val latest = backupDir().listFiles()?.sortedByDescending { it.lastModified() }?.firstOrNull()
-        if (latest == null) {
-            toast("पहले संग्रह बनाएँ।")
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("नवीनतम संग्रह जाँचें?")
-            .setMessage("फ़ाइलें एक अलग ऐप-निजी फ़ोल्डर में जाँची जाएँगी। वर्तमान ब्राउज़र सत्र या लॉगिन अपने-आप वापस नहीं आएगा।")
-            .setPositiveButton("जाँचें") { _, _ ->
-                scope.launch(Dispatchers.IO) {
-                    val result = runCatching {
-                        AbbBackup.restore(latest, AbbBackup.decodeKey(app.backupKeyHex()), File(filesDir, "restored-profile"))
-                    }
-                    withContext(Dispatchers.Main) {
-                        result.onSuccess { verify ->
-                            backupInfo.text = "${verify.files} फ़ाइलों की जाँच हुई। सक्रिय ब्राउज़र डेटा नहीं बदला गया।"
-                            toast("संग्रह की जाँच पूरी हुई।")
-                        }.onFailure { toast("संग्रह की जाँच नहीं हो सकी।") }
-                    }
-                }
-            }
-            .setNegativeButton("रहने दें", null)
-            .show()
-    }
-
-    private fun backupDir(): File = File(getExternalFilesDir(null) ?: filesDir, "GF_SHARE/backups").apply { mkdirs() }
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     private fun batteryPercent(): Int = runCatching {
@@ -839,6 +816,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         if (::app.isInitialized) {
+            app.engine.checkpointSession()
             app.engine.detachCaptureWindow()
             app.engine.detachContainer()
         }

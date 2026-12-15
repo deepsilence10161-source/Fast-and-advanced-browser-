@@ -152,6 +152,35 @@ class RelayClientTest {
         }
     }
 
+    @Test fun websocketTimingIncludesTimeQueuedBehindAnExecutingOperation() {
+        val started = CountDownLatch(1)
+        val delegate = CoreLogicTest.FakeEngine()
+        val slow = object : EngineBridge by delegate {
+            override suspend fun evaluate(expression: String): Any? {
+                started.countDown()
+                delay(250)
+                return "ok"
+            }
+        }
+        Fixture(slow).use { f ->
+            f.send("timing-slow", "evaluate", JSONObject().put("js", "1"))
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            f.send("timing-health", "health")
+            val first = f.response("timing-slow")
+            val second = f.response("timing-health")
+            val firstTiming = first.getJSONObject("timing")
+            val secondTiming = second.getJSONObject("timing")
+            assertTrue(firstTiming.getDouble("operation_execution_ms") >= 200.0)
+            assertTrue("Receive-to-start must include queue wait", secondTiming.getDouble("received_to_operation_start_ms") >= 150.0)
+            assertTrue(secondTiming.getDouble("operation_execution_ms") < firstTiming.getDouble("operation_execution_ms"))
+            assertEquals("monotonic_on_device", secondTiming.getString("clock"))
+            val timing = f.layer.metrics.snapshot()["relay_timing"] as Map<*, *>
+            val dispatch = timing["dispatch"] as Map<*, *>
+            assertTrue(dispatch.containsKey("GET /health"))
+            assertTrue(dispatch.containsKey("POST /v1/profiles/default/evaluate"))
+        }
+    }
+
     @Test fun stopWhileHandshakeIsPendingDoesNotReconnect() {
         val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         val serverCert = HandshakeCertificates.Builder().heldCertificate(cert).build()

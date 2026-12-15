@@ -48,7 +48,7 @@ def device_ready() -> bool:
 
 
 def identifies_gf_health() -> bool:
-    """Check GF 1.2 health through an ephemeral forward, without showing body."""
+    """Check supported GF health through an ephemeral forward, without showing body."""
     forwarded_port: Optional[int] = None
     try:
         result = adb("forward", "--no-rebind", "tcp:0", f"tcp:{PORT}")
@@ -67,7 +67,7 @@ def identifies_gf_health() -> bool:
             response = connection.getresponse()
             body = json.loads(response.read(4096))
             return (response.status == 200 and isinstance(body, dict)
-                    and body.get("app_version") == "1.2" and body.get("engine") == "webview"
+                    and body.get("app_version") in {"1.2", "1.2.1"} and body.get("engine") == "webview"
                     and body.get("gf_mode") is True)
         finally:
             connection.close()

@@ -341,6 +341,6 @@ class GfApp : Application() {
 }
 
 object BuildConfigVersion {
-    const val NAME = "1.2"
-    const val VERSION_CODE = 3
+    const val NAME = "1.2.1"
+    const val VERSION_CODE = 4
 }

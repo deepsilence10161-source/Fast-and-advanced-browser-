@@ -12,7 +12,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** Stream limits and redirect policy for cookie-aware media downloads. */
+/** Stream limits and redirect policy for cookie-free media downloads. */
 internal object SafeMediaTransfer {
     const val MAX_BYTES = 52_428_800L
     private const val MAX_REDIRECTS = 5
@@ -51,16 +51,15 @@ internal object SafeMediaTransfer {
     }
 
     /**
-     * Follow bounded GET redirects manually: cookies are reselected for each
-     * URL on the original origin only, never copied to another origin. HTTPS
-     * downgrades and URL credentials are rejected. The caller closes the reply.
+     * Follow bounded GET redirects manually without extracting or forwarding
+     * WebView cookies. HTTPS downgrades and URL credentials are rejected.
+     * The caller closes the reply.
      */
     fun execute(
         client: OkHttpClient,
         initial: HttpUrl,
         userAgent: String?,
         onCall: (Call) -> Unit = {},
-        cookiesFor: (HttpUrl) -> String?,
     ): Response {
         require(!client.followRedirects && !client.followSslRedirects) { "Media client must not follow redirects automatically." }
         validateUrl(initial)
@@ -69,9 +68,6 @@ internal object SafeMediaTransfer {
         while (true) {
             val request = Request.Builder().url(current)
             userAgent?.let { request.header("User-Agent", it) }
-            if (sameOrigin(initial, current)) {
-                cookiesFor(current)?.takeIf { it.isNotBlank() }?.let { request.header("Cookie", it) }
-            }
             val call = client.newCall(request.build())
             onCall(call)
             val response = call.execute()
@@ -94,9 +90,6 @@ internal object SafeMediaTransfer {
     private fun validateUrl(url: HttpUrl) {
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) throw ApiError.badRequest("Media URL credentials are not allowed.")
     }
-
-    private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
-        a.scheme == b.scheme && a.host == b.host && a.port == b.port
 
     fun newRef(): String = "gf-dl-" + UUID.randomUUID().toString().replace("-", "")
     fun isDownloadRef(ref: String): Boolean = downloadRef.matches(ref)

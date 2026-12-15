@@ -6,6 +6,7 @@ import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.HmacEnvelope
 import com.gfbrowser.core.Json
 import com.gfbrowser.core.RelayUrlPolicy
+import com.gfbrowser.core.RelayOperationTrace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,7 +65,7 @@ class RelayClient(
 
     private data class QueuedCommand(
         val socket: WebSocket, val id: String, val method: String, val path: String,
-        val args: JSONObject, val acceptedAtNs: Long, val generation: Long,
+        val args: JSONObject, val acceptedAtNs: Long, val receivedAtNs: Long, val generation: Long,
     )
     @Volatile var lastConnectAtMs: Long = 0L
         private set
@@ -137,7 +138,8 @@ class RelayClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (connected.get() && socket === webSocket && scope.isActive) acceptEnvelope(webSocket, text)
+                val receivedAtNs = System.nanoTime()
+                if (connected.get() && socket === webSocket && scope.isActive) acceptEnvelope(webSocket, text, receivedAtNs)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -192,7 +194,7 @@ class RelayClient(
     }
 
     /** Authenticate before enqueuing, and never repeat an ID with an ambiguous outcome. */
-    private fun acceptEnvelope(webSocket: WebSocket, raw: String) {
+    private fun acceptEnvelope(webSocket: WebSocket, raw: String, receivedAtNs: Long) {
         if (raw.length > 2_000_000) return
         val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val id = envelope.optString("id")
@@ -254,7 +256,7 @@ class RelayClient(
                             cancelled += next
                         }
                     } else {
-                        val command = QueuedCommand(webSocket, id, method, path, args, System.nanoTime(), generation)
+                        val command = QueuedCommand(webSocket, id, method, path, args, System.nanoTime(), receivedAtNs, generation)
                         if (!queue.trySend(command).isSuccess) {
                             seen.remove(id)
                             failure = notStarted("queue_full_not_started")
@@ -292,8 +294,9 @@ class RelayClient(
                 if (remaining <= 0) reply(command.socket, command.id, notStarted("queue_expired_not_started"), endpoint)
                 continue
             }
+            val trace = RelayOperationTrace(command.receivedAtNs)
             val task = scope.async(start = CoroutineStart.LAZY) {
-                layer.dispatch(command.method, command.path, emptyMap(), command.args, relayPrincipal)
+                layer.dispatch(command.method, command.path, emptyMap(), command.args, relayPrincipal, trace)
             }
             val allowed = synchronized(commandLock) {
                 if (stopping || command.generation != generation) {
@@ -313,7 +316,7 @@ class RelayClient(
             try {
                 val duration = if (command.path.endsWith("/evaluate")) minOf(remaining, 10_000L) else remaining
                 val result = withTimeout(duration) { task.await() }
-                replyWithResult(command.socket, command.id, result, endpoint)
+                replyWithResult(command.socket, command.id, result, endpoint, trace)
             } catch (_: TimeoutCancellationException) {
                 task.cancel()
                 reply(command.socket, command.id, unknownResult(), endpoint)
@@ -375,8 +378,9 @@ class RelayClient(
         sendMeasured(webSocket, payload, endpoint)
     }
 
-    private fun replyWithResult(webSocket: WebSocket, id: String, result: Map<String, Any?>, endpoint: String) {
-        val payload = Json.obj("type" to "response", "id" to id, "status" to 200, "result" to result).toString()
-        sendMeasured(webSocket, payload, endpoint)
+    private fun replyWithResult(webSocket: WebSocket, id: String, result: Map<String, Any?>, endpoint: String, trace: RelayOperationTrace? = null) {
+        val envelope = Json.obj("type" to "response", "id" to id, "status" to 200, "result" to result)
+        trace?.sample()?.let { envelope.put("timing", JSONObject(it.responseFields())) }
+        sendMeasured(webSocket, envelope.toString(), endpoint)
     }
 }

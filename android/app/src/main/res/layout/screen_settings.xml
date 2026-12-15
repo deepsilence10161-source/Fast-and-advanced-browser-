@@ -62,11 +62,10 @@
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="एन्क्रिप्टेड संग्रह" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:lineSpacingExtra="3dp" android:text="प्रयोगात्मक: संग्रह की जाँच होती है; लॉगिन और ब्राउज़र सत्र की वापसी अभी सत्यापित नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
-            <com.google.android.material.button.MaterialButton android:id="@+id/btnBackupNow" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="एन्क्रिप्टेड संग्रह बनाएँ" />
-            <com.google.android.material.button.MaterialButton android:id="@+id/btnRestoreBackup" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="नवीनतम संग्रह की जाँच करें" />
-            <TextView android:id="@+id/backupInfo" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="इसी इंस्टॉल पर सत्र" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:lineSpacingExtra="3dp" android:text="प्रक्रिया रुकने के बाद सुरक्षित टैब वापस आते हैं। सुरक्षा के लिए पते से query, fragment और user-info हटते हैं; कुछ संवेदनशील पथ केवल साइट के मूल पते तक सीमित होते हैं। लॉगिन की गारंटी नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <TextView android:id="@+id/sessionInfo" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:text="पुरानी प्रोफ़ाइल-संग्रह सुविधा बंद है। पहले से बने संग्रह अपने-आप नहीं हटाए गए हैं।" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
@@ -75,6 +74,6 @@
             <com.google.android.material.button.MaterialButton android:id="@+id/btnSetupChecklist" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="तैयारी की सूची खोलें" />
             <com.google.android.material.button.MaterialButton android:id="@+id/btnNativeBrowserSettings" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="ऐप की जानकारी खोलें" />
         </LinearLayout>
-        <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:text="GF Browser · 1.2" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+        <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:text="GF Browser · 1.2.1" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
     </LinearLayout>
 </ScrollView>

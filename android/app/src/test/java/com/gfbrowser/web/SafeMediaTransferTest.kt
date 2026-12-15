@@ -33,11 +33,11 @@ class SafeMediaTransferTest {
         try {
             first.enqueue(MockResponse().setResponseCode(302).setHeader("Location", second.url("/other")))
             second.enqueue(MockResponse().setBody("ok"))
-            SafeMediaTransfer.execute(SafeMediaTransfer.client(), first.url("/media"), "fixture-ua") { "fixture=session" }.use { response ->
+            SafeMediaTransfer.execute(SafeMediaTransfer.client(), first.url("/media"), "fixture-ua").use { response ->
                 assertEquals(200, response.code)
                 assertEquals("ok", response.body?.string())
             }
-            assertEquals("fixture=session", first.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+            assertNull("Cookie sent to original origin", first.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
             val redirected = second.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(redirected)
             assertNull("Cookie crossed origin", redirected?.getHeader("Cookie"))
@@ -48,15 +48,15 @@ class SafeMediaTransferTest {
         }
     }
 
-    @Test fun sameOriginRedirectReselectsCookiesForTheNewPath() {
+    @Test fun sameOriginRedirectNeverExtractsOrSendsCookies() {
         val server = MockWebServer()
         server.start()
         try {
             server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/new"))
             server.enqueue(MockResponse().setBody("ok"))
-            SafeMediaTransfer.execute(SafeMediaTransfer.client(), server.url("/old"), null) { "path=" + it.encodedPath }.close()
-            assertEquals("path=/old", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
-            assertEquals("path=/new", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+            SafeMediaTransfer.execute(SafeMediaTransfer.client(), server.url("/old"), null).close()
+            assertNull(server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+            assertNull(server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
         } finally { server.shutdown() }
     }
 
@@ -65,9 +65,9 @@ class SafeMediaTransferTest {
         server.start()
         try {
             val credentialed = "https://name:password@example.com/file".toHttpUrl()
-            assertTrue(runCatching { SafeMediaTransfer.execute(SafeMediaTransfer.client(), credentialed, null) { null } }.exceptionOrNull() is ApiError)
+            assertTrue(runCatching { SafeMediaTransfer.execute(SafeMediaTransfer.client(), credentialed, null) }.exceptionOrNull() is ApiError)
             repeat(6) { server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/loop")) }
-            val failure = runCatching { SafeMediaTransfer.execute(SafeMediaTransfer.client(), server.url("/loop"), null) { null } }.exceptionOrNull()
+            val failure = runCatching { SafeMediaTransfer.execute(SafeMediaTransfer.client(), server.url("/loop"), null) }.exceptionOrNull()
             assertTrue(failure is ApiError)
             assertEquals(6, server.requestCount)
         } finally { server.shutdown() }

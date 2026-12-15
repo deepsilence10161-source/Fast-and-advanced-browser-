@@ -776,6 +776,11 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         adb("shell", "settings", "put", "system", "font_scale", "1.3")
         adb("shell", "am", "force-stop", PACKAGE)
         adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+        wait_id("btnTabs", 60)
+        # Session restore keeps the previous page; create a fresh blank tab for the
+        # home-screen layout check instead of assuming restart clears browsing.
+        tap_id("btnTabs")
+        tap_id("btnNewTab")
         wait_id("homePage", 60)
         assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
         screenshot("05-narrow-large-text")

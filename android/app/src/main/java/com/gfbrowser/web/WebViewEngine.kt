@@ -16,7 +16,6 @@ import android.view.PixelCopy
 import android.view.Window
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -28,6 +27,12 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.gfbrowser.GfApp
 import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.BrowserSessionCodec
+import com.gfbrowser.core.BrowserSessionLoad
+import com.gfbrowser.core.BrowserSessionRepository
+import com.gfbrowser.core.RecoveryTab
+import com.gfbrowser.core.SavedBrowserSession
+import com.gfbrowser.core.SavedBrowserTab
 import com.gfbrowser.core.BridgeMessagePolicy
 import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RateLimiter
@@ -39,6 +44,10 @@ import com.gfbrowser.core.FileRefPolicy
 import com.gfbrowser.core.GfConfig
 import com.gfbrowser.core.SnapshotScripts
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
@@ -81,6 +90,12 @@ class WebViewEngine(
         var lastUsedMs: Long = System.currentTimeMillis(),
         var loading: Boolean = false,
         var progress: Int = 100,
+        // Only restored sessions use this virtual history. Ordinary live tabs
+        // continue to use the native WebView back/forward list.
+        var restoredHistory: MutableList<String>? = null,
+        var restoredIndex: Int = 0,
+        var pendingRestoredVisit: Boolean = false,
+        var lazyRestoredLoad: Boolean = false,
     )
 
     /** Small main-thread snapshot for the native browser chrome. */
@@ -112,8 +127,8 @@ class WebViewEngine(
             url = tab?.url ?: "about:blank",
             title = tab?.title ?: "",
             tabCount = tabs.size.coerceAtLeast(1),
-            canGoBack = tab?.webView?.canGoBack() ?: false,
-            canGoForward = tab?.webView?.canGoForward() ?: false,
+            canGoBack = tab?.let { canNavigate(it, -1) } ?: false,
+            canGoForward = tab?.let { canNavigate(it, 1) } ?: false,
             loading = tab?.loading ?: false,
             progress = tab?.progress ?: 100,
         )
@@ -151,7 +166,22 @@ class WebViewEngine(
     private val http = SafeMediaTransfer.client()
     private val agentMediaLock = Any()
     private val agentMediaCalls = mutableSetOf<Call>()
-    private var lastBackupAtMs = 0L
+    private val sessionRepository = BrowserSessionRepository(File(context.filesDir, "browser-session"), AndroidSessionKey())
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionWrites = Channel<SavedBrowserSession>(Channel.CONFLATED)
+    private var tabsInitialized = false
+    private var sessionWritesEnabled = true
+    private var sessionKeyUnavailable = false
+    private var recoveryOffer: List<RecoveryTab>? = null
+    @Volatile private var sessionWriteFailed = false
+
+    init {
+        sessionScope.launch {
+            for (snapshot in sessionWrites) {
+                sessionWriteFailed = runCatching { sessionRepository.save(snapshot) }.isFailure
+            }
+        }
+    }
     // Captured from the real WebView on the main thread for media requests.
     @Volatile private var webViewUserAgent: String? = null
 
@@ -166,10 +196,9 @@ class WebViewEngine(
     private suspend fun <T> onMainResult(block: () -> T): T = withContext(Dispatchers.Main) { block() }
 
     fun attachContainer(frame: FrameLayout) {
+        check(Looper.myLooper() == Looper.getMainLooper())
         container = frame
-        if (tabs.isEmpty()) {
-            createTabInternal("main", "about:blank", "main", loadImmediately = true)
-        }
+        initializeTabsIfNeeded()
         for ((id, tab) in tabs.toList()) {
             val parent = tab.webView.parent as? ViewGroup
             if (parent === frame && tab.webView.visibility != View.VISIBLE) {
@@ -217,9 +246,151 @@ class WebViewEngine(
             tab.webView.visibility = View.VISIBLE
             tab.webView.bringToFront()
         }
+        // Only the active restored tab is loaded. Other pages are not replayed.
+        if (tab.lazyRestoredLoad) {
+            tab.lazyRestoredLoad = false
+            tab.pendingRestoredVisit = true
+            tab.webView.loadUrl(tab.url)
+        }
         // Refresh focus after tab switches; the insertion guard also checks synchronously.
         state.passwordFieldFocused = false
         notifyBrowserUiChanged()
+    }
+
+    private fun initializeTabsIfNeeded() {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (tabsInitialized) return
+        tabsInitialized = true
+        when (val loaded = sessionRepository.load()) {
+            is BrowserSessionLoad.Restored -> {
+                loaded.session.tabs.forEach { saved ->
+                    val tab = createTabInternal(saved.id, saved.history[saved.index], null, loadImmediately = false)
+                    tab.title = saved.title
+                    tab.restoredHistory = saved.history.toMutableList()
+                    tab.restoredIndex = saved.index
+                    tab.lazyRestoredLoad = tab.url != "about:blank"
+                    saved.id.removePrefix("tab-").toIntOrNull()?.let { tabCounter.set(maxOf(tabCounter.get(), it)) }
+                }
+                activeTabId = loaded.session.activeId
+            }
+            is BrowserSessionLoad.Recovery -> {
+                // Do not overwrite the rescue list before the user chooses.
+                sessionWritesEnabled = false
+                recoveryOffer = loaded.tabs
+                createTabInternal("main", "about:blank", "main", loadImmediately = true)
+            }
+            BrowserSessionLoad.Unavailable -> {
+                // Preserve unreadable files/key state; never manufacture a replacement key.
+                sessionWritesEnabled = false
+                sessionKeyUnavailable = true
+                recoveryOffer = emptyList()
+                createTabInternal("main", "about:blank", "main", loadImmediately = true)
+            }
+            BrowserSessionLoad.Empty -> createTabInternal("main", "about:blank", "main", loadImmediately = true)
+        }
+        state.tabCount = tabs.size
+    }
+
+    /** null = no warning; empty = damaged or inaccessible with no recoverable list. */
+    fun sessionRecoveryOffer(): List<RecoveryTab>? = recoveryOffer?.toList()
+
+    /** Opens only addresses explicitly chosen by the user after corruption. */
+    fun acceptSessionRecovery(selected: List<RecoveryTab>) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val available = recoveryOffer ?: return
+        val chosen = selected.filter { it in available }.take(tabLimit())
+        recoveryOffer = null
+        if (!sessionKeyUnavailable) sessionWritesEnabled = true
+        if (chosen.isNotEmpty()) {
+            tabs.values.forEach { (it.webView.parent as? ViewGroup)?.removeView(it.webView); it.webView.destroy() }
+            tabs.clear()
+            chosen.forEachIndexed { index, item ->
+                val id = if (index == 0) "main" else newTabId()
+                val tab = createTabInternal(id, item.url, null, loadImmediately = false)
+                tab.title = item.title
+                tab.restoredHistory = mutableListOf(item.url)
+                tab.restoredIndex = 0
+                tab.lazyRestoredLoad = item.url != "about:blank"
+            }
+            activeTabId = "main"
+            ensureActiveTabAttached()
+        }
+        checkpointSession()
+    }
+
+    fun sessionStorageWarning(): Boolean = sessionKeyUnavailable || sessionWriteFailed
+
+    /** Main-thread metadata capture; encrypted disk writes are ordered and asynchronous. */
+    fun checkpointSession() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { main.post { checkpointSession() }; return }
+        if (!tabsInitialized || !sessionWritesEnabled || tabs.isEmpty()) return
+        val saved = tabs.values.map { tab ->
+            val virtual = tab.restoredHistory
+            val history: List<String>
+            val index: Int
+            if (virtual != null && virtual.isNotEmpty()) {
+                history = virtual.toList()
+                index = tab.restoredIndex.coerceIn(history.indices)
+            } else {
+                val native = tab.webView.copyBackForwardList()
+                if (native.size == 0 || native.currentIndex < 0) {
+                    history = listOf(BrowserSessionCodec.safeUrl(tab.url) ?: "about:blank")
+                    index = 0
+                } else {
+                    val start = (native.size - BrowserSessionCodec.MAX_HISTORY).coerceAtLeast(0)
+                        .coerceAtMost(native.currentIndex)
+                    val end = minOf(native.size, start + BrowserSessionCodec.MAX_HISTORY)
+                    history = (start until end).map { position ->
+                        BrowserSessionCodec.safeUrl(native.getItemAtIndex(position)?.url.orEmpty()) ?: "about:blank"
+                    }
+                    index = (native.currentIndex - start).coerceIn(history.indices)
+                }
+            }
+            SavedBrowserTab(tab.id, tab.title, history, index)
+        }
+        sessionWrites.trySend(SavedBrowserSession(saved, activeTabId))
+    }
+
+    private fun canNavigate(tab: Tab, delta: Int): Boolean {
+        val history = tab.restoredHistory
+        return if (history == null) {
+            if (delta < 0) tab.webView.canGoBack() else tab.webView.canGoForward()
+        } else tab.restoredIndex + delta in history.indices
+    }
+
+    private fun navigateRestored(tab: Tab, delta: Int): Boolean {
+        val history = tab.restoredHistory ?: return false
+        val targetIndex = tab.restoredIndex + delta
+        if (targetIndex !in history.indices) return false
+        tab.restoredIndex = targetIndex
+        tab.pendingRestoredVisit = true
+        val desired = history[targetIndex]
+        val native = tab.webView.copyBackForwardList()
+        val nativeIndex = native.currentIndex + delta
+        val nativeItem = if (nativeIndex in 0 until native.size) native.getItemAtIndex(nativeIndex) else null
+        // Prefer the native item if it corresponds to our target, preserving
+        // its in-process details; otherwise load only the selected saved URL.
+        if (nativeItem != null && BrowserSessionCodec.safeUrl(nativeItem.url) == desired &&
+            (if (delta < 0) tab.webView.canGoBack() else tab.webView.canGoForward())) {
+            if (delta < 0) tab.webView.goBack() else tab.webView.goForward()
+        } else tab.webView.loadUrl(desired)
+        checkpointSession()
+        notifyBrowserUiChanged()
+        return true
+    }
+
+    private fun recordRestoredVisit(tab: Tab, rawUrl: String, isReload: Boolean) {
+        val history = tab.restoredHistory ?: return
+        val url = BrowserSessionCodec.safeUrl(rawUrl) ?: "about:blank"
+        if (tab.pendingRestoredVisit || isReload) {
+            history[tab.restoredIndex] = url
+            tab.pendingRestoredVisit = false
+        } else if (history[tab.restoredIndex] != url) {
+            while (history.lastIndex > tab.restoredIndex) history.removeAt(history.lastIndex)
+            history.add(url)
+            if (history.size > BrowserSessionCodec.MAX_HISTORY) history.removeAt(0)
+            tab.restoredIndex = history.lastIndex
+        }
     }
 
     private fun createTabInternal(id: String, url: String, name: String?, loadImmediately: Boolean): Tab {
@@ -282,6 +453,13 @@ class WebViewEngine(
                 return uri.scheme != "http" && uri.scheme != "https" && uri.scheme != "about"
             }
 
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                val tab = tabs[tabId] ?: return
+                recordRestoredVisit(tab, url, isReload)
+                checkpointSession()
+                if (tabId == activeTabId) notifyBrowserUiChanged()
+            }
+
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 val tab = tabs[tabId] ?: return
                 tab.url = url
@@ -299,10 +477,14 @@ class WebViewEngine(
                 tab.url = url
                 tab.loading = false
                 tab.progress = 100
+                if (tab.pendingRestoredVisit) recordRestoredVisit(tab, url, isReload = true)
+                checkpointSession()
                 if (tabId == activeTabId) notifyBrowserUiChanged()
                 view.evaluateJavascript("document.title") { title ->
+                    if (tabs[tabId] !== tab || view.url != url) return@evaluateJavascript
                     val clean = title?.trim('"') ?: ""
                     tab.title = clean
+                    checkpointSession()
                     if (tabId == activeTabId) {
                         state.url = url
                         state.title = clean
@@ -337,6 +519,7 @@ class WebViewEngine(
             override fun onReceivedTitle(view: WebView, title: String?) {
                 val tab = tabs[tabId] ?: return
                 tab.title = title.orEmpty()
+                checkpointSession()
                 if (tabId == activeTabId) {
                     state.title = tab.title
                     notifyBrowserUiChanged()
@@ -386,12 +569,11 @@ class WebViewEngine(
     }
 
     private fun activeTab(): Tab {
-        val current = tabs[activeTabId]
-        if (current != null) return current
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            return runBlocking { onMainResult { createTabInternal("main", "about:blank", "main", true) } }
-        }
-        return createTabInternal("main", "about:blank", "main", true)
+        if (Looper.myLooper() != Looper.getMainLooper()) return runBlocking { onMainResult { activeTab() } }
+        initializeTabsIfNeeded()
+        val current = tabs[activeTabId] ?: createTabInternal("main", "about:blank", "main", true)
+        if (current.lazyRestoredLoad) ensureActiveTabAttached()
+        return current
     }
 
     // Rechecked immediately before every agent insertion, not only at page load.
@@ -551,7 +733,8 @@ class WebViewEngine(
     override suspend fun back(): Map<String, Any?> {
         val tab = onMainResult { activeTab() }
         val moved = onMainResult {
-            if (tab.webView.canGoBack()) {
+            if (tab.restoredHistory != null) navigateRestored(tab, -1)
+            else if (tab.webView.canGoBack()) {
                 tab.webView.goBack()
                 true
             } else false
@@ -563,7 +746,8 @@ class WebViewEngine(
     override suspend fun forward(): Map<String, Any?> {
         val tab = onMainResult { activeTab() }
         val moved = onMainResult {
-            if (tab.webView.canGoForward()) {
+            if (tab.restoredHistory != null) navigateRestored(tab, 1)
+            else if (tab.webView.canGoForward()) {
                 tab.webView.goForward()
                 true
             } else false
@@ -1220,17 +1404,14 @@ class WebViewEngine(
         val target = url.toHttpUrlOrNull() ?: throw ApiError.badRequest("Media URL must be HTTP or HTTPS.")
         val registered = ArrayList<Call>()
         try {
-            // Cookies are selected per URL for the original origin only; a
-            // redirected CDN never receives cookies from another origin.
+            // Downloads do not extract or forward the WebView cookie store.
             SafeMediaTransfer.execute(http, target, webViewUserAgent, onCall = { call ->
                 if (agentRequest) synchronized(agentMediaLock) {
                     requireAgentMediaActive()
                     agentMediaCalls.add(call)
                     registered.add(call)
                 }
-            }) { current ->
-                runCatching { CookieManager.getInstance().getCookie(current.toString()) }.getOrNull()
-            }.use { response ->
+            }).use { response ->
                 if (agentRequest) requireAgentMediaActive()
                 if (!response.isSuccessful) throw ApiError.badRequest("Media download returned HTTP ${response.code}.")
                 val declared = response.header("Content-Length")?.toLongOrNull() ?: 0L
@@ -1299,6 +1480,7 @@ class WebViewEngine(
 
     override suspend fun listTabs(): List<Map<String, Any?>> {
         return onMainResult {
+            initializeTabsIfNeeded()
             tabs.values.map { tab ->
                 linkedMapOf<String, Any?>(
                     "id" to tab.id,
@@ -1313,6 +1495,7 @@ class WebViewEngine(
 
     override suspend fun openTab(url: String, name: String?): Map<String, Any?> {
         return onMainResult {
+            initializeTabsIfNeeded()
             val limit = tabLimit()
             if (tabs.size >= limit) throw ApiError(429, "rate_limited", "Tab limit reached.", "tab_limit")
             val id = newTabId()
@@ -1322,12 +1505,14 @@ class WebViewEngine(
             state.tabCount = tabs.size
             ensureActiveTabAttached()
             if (url != "about:blank") tab.webView.loadUrl(url)
+            checkpointSession()
             linkedMapOf("id" to id, "name" to name, "url" to url, "title" to tab.title, "active" to true)
         }
     }
 
     override suspend fun closeTab(tabId: String) {
         onMainResult {
+            initializeTabsIfNeeded()
             val tab = tabs.remove(tabId) ?: return@onMainResult
             (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
             runCatching { tab.webView.destroy() }
@@ -1339,16 +1524,19 @@ class WebViewEngine(
             }
             state.tabCount = tabs.size
             ensureActiveTabAttached()
+            checkpointSession()
         }
     }
 
     override suspend fun focusTab(tabId: String): Map<String, Any?> {
         return onMainResult {
+            initializeTabsIfNeeded()
             if (!tabs.containsKey(tabId)) throw ApiError.notFound("Tab not found: $tabId", "tab_not_found")
             activeTabId = tabId
             val tab = tabs[tabId]!!
             state.tabCount = tabs.size
             ensureActiveTabAttached()
+            checkpointSession()
             linkedMapOf("id" to tab.id, "name" to tab.name, "title" to tab.title, "url" to tab.url, "active" to true)
         }
     }
