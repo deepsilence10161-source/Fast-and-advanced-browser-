@@ -57,6 +57,6 @@
             </LinearLayout>
         </HorizontalScrollView>
         <LinearLayout android:id="@+id/feedContainer" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:orientation="vertical" />
-        <com.google.android.material.button.MaterialButton android:id="@+id/btnClearLog" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="आज की सूची साफ़ करें" />
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnClearLog" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="गतिविधि सूची साफ़ करें" />
     </LinearLayout>
 </ScrollView>

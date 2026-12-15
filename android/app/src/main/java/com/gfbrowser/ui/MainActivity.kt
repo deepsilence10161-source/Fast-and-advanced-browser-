@@ -438,7 +438,14 @@ class MainActivity : AppCompatActivity() {
                 ActivityKinds.NOTE -> "✦"
                 else -> "•"
             }
-            feedContainer.addView(feedRow(icon, "${row["time"]}  ·  ${row["label"]}", row["detail"] as? String ?: "", row["ok"] == true))
+            val label = when (val original = row["label"] as? String ?: "") {
+                "GF Mode ON" -> "GF मोड चालू"
+                "GF Mode OFF" -> "GF मोड बंद"
+                "GF paused by you" -> "GF को आपने रोका"
+                "GF resumed" -> "GF फिर चालू"
+                else -> original
+            }
+            feedContainer.addView(feedRow(icon, "${row["time"]}  ·  $label", row["detail"] as? String ?: "", row["ok"] == true))
         }
     }
 
@@ -620,11 +627,9 @@ class MainActivity : AppCompatActivity() {
                 app.setGfModeEnabled(false)
                 toast("पृष्ठभूमि सेवा शुरू नहीं हो सकी।")
             }
-            if (app.state.gfMode) app.activityLog.publish(ActivityKinds.SYSTEM, "GF मोड चालू किया गया")
         } else {
             GfModeService.stop(this)
             app.emergencyStopAgentChannels()
-            app.activityLog.publish(ActivityKinds.SYSTEM, "GF मोड बंद किया गया")
         }
         refreshSettings()
         refreshStateCard()
