@@ -1,0 +1,133 @@
+package com.gfbrowser
+
+import com.gfbrowser.core.AgentState
+import com.gfbrowser.core.CommandLayer
+import com.gfbrowser.core.EngineBridge
+import com.gfbrowser.core.GfConfig
+import com.gfbrowser.core.HmacEnvelope
+import com.gfbrowser.net.RelayClient
+import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/** Real RelayClient on WSS with a fake engine and an isolated, ephemeral TLS certificate. */
+class RelayClientTest {
+    private class Fixture(engine: EngineBridge) : AutoCloseable {
+        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        val server = MockWebServer()
+        val messages = LinkedBlockingQueue<JSONObject>()
+        val opened = CountDownLatch(1)
+        val socket = AtomicReference<WebSocket>()
+        val layer = CommandLayer(GfConfig(), engine, AgentState(gfMode = true), sleeper = {})
+        val client: RelayClient
+
+        init {
+            val cert = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+            val serverCert = HandshakeCertificates.Builder().heldCertificate(cert).build()
+            val clientCert = HandshakeCertificates.Builder().addTrustedCertificate(cert.certificate).build()
+            server.useHttps(serverCert.sslSocketFactory(), false)
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    socket.set(webSocket)
+                    opened.countDown()
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    messages.offer(JSONObject(text))
+                }
+            }))
+            server.start()
+            val http = OkHttpClient.Builder().sslSocketFactory(clientCert.sslSocketFactory(), clientCert.trustManager).build()
+            val address = server.url("/device").toString().replaceFirst("https://", "wss://")
+            client = RelayClient(layer, address, key, http)
+            client.start()
+            assertTrue("WSS fixture did not connect", opened.await(20, TimeUnit.SECONDS))
+            val heartbeat = messages.poll(10, TimeUnit.SECONDS) ?: error("Heartbeat not received")
+            assertEquals("heartbeat", heartbeat.getString("op"))
+            assertTrue(HmacEnvelope.verify(key, heartbeat.getString("id"), heartbeat.getLong("ts"), "heartbeat", heartbeat.getString("args"), heartbeat.getString("sig")))
+        }
+
+        fun send(id: String, op: String, args: JSONObject = JSONObject(), ts: Long = System.currentTimeMillis(), bad: Boolean = false) {
+            val rawArgs = args.toString()
+            val sig = if (bad) "0".repeat(64) else HmacEnvelope.sign(key, id, ts, op, rawArgs)
+            socket.get().send(JSONObject().put("id", id).put("ts", ts).put("op", op).put("args", rawArgs).put("sig", sig).toString())
+        }
+
+        fun response(id: String): JSONObject {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+            while (System.nanoTime() < deadline) {
+                val item = messages.poll(1, TimeUnit.SECONDS) ?: continue
+                if (item.optString("id") == id && item.optString("type") == "response") return item
+            }
+            error("Response not received for $id")
+        }
+
+        override fun close() {
+            client.stop()
+            server.shutdown()
+        }
+    }
+
+    @Test fun signedSingleWssConnectionProcessesBatchAndRejectsBadEnvelopes() {
+        Fixture(CoreLogicTest.FakeEngine()).use { f ->
+            val sequence = listOf("health", "screenshot", "human_scroll", "media", "activity_note")
+            sequence.forEachIndexed { i, op ->
+                val args = if (op == "activity_note") JSONObject().put("text", "fixture") else JSONObject()
+                f.send("item-$i", op, args)
+            }
+            sequence.indices.forEach { i ->
+                val reply = f.messages.poll(20, TimeUnit.SECONDS) ?: error("Batch response missing")
+                assertEquals("item-$i", reply.getString("id"))
+                assertEquals(200, reply.getInt("status"))
+            }
+            f.send("bad-signature", "health", bad = true)
+            assertEquals(401, f.response("bad-signature").getInt("status"))
+            f.send("expired", "health", ts = System.currentTimeMillis() - 301_000)
+            assertEquals(401, f.response("expired").getInt("status"))
+            f.send("item-0", "health")
+            val duplicate = f.response("item-0")
+            assertEquals(403, duplicate.getInt("status"))
+            assertEquals("duplicate_command", duplicate.getString("reason"))
+        }
+    }
+
+    @Test fun stopCancelsQueuedWorkWithoutPretendingInFlightIsSafeToRetry() {
+        val started = CountDownLatch(1)
+        val delegate = CoreLogicTest.FakeEngine()
+        val slow = object : EngineBridge by delegate {
+            override suspend fun evaluate(expression: String): Any? {
+                started.countDown()
+                delay(10_000)
+                return "late"
+            }
+        }
+        Fixture(slow).use { f ->
+            f.send("slow", "evaluate", JSONObject().put("js", "1"))
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            f.send("queued", "health")
+            f.send("stop", "stop")
+            // Responses may arrive in a different order when stop preempts the queue.
+            val replies = mutableMapOf<String, JSONObject>()
+            repeat(3) {
+                val item = f.messages.poll(20, TimeUnit.SECONDS) ?: error("Cancellation response missing")
+                replies[item.getString("id")] = item
+            }
+            assertEquals("result_unknown", replies.getValue("slow").getString("reason"))
+            assertEquals("queue_cancelled_not_started", replies.getValue("queued").getString("reason"))
+            assertEquals(200, replies.getValue("stop").getInt("status"))
+        }
+    }
+}

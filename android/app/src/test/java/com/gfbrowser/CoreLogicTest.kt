@@ -135,6 +135,7 @@ class CoreLogicTest {
         tracker.recordEgress("GET /health", 50)
         val snapshot = tracker.snapshot()
         assertEquals(150L, snapshot["total_egress_bytes"])
+        assertEquals(listOf(20.0, 30.0, 40.0), tracker.recentLatencySamples("GET /health", 3))
         @Suppress("UNCHECKED_CAST")
         val latency = (snapshot["latency"] as Map<String, Any?>)["GET /health"] as Map<String, Any?>
         assertEquals(4, latency["count"])
@@ -143,7 +144,7 @@ class CoreLogicTest {
 
     // ---------------- CommandLayer contract tests with a fake engine ----------------
 
-    private class FakeEngine : EngineBridge {
+    class FakeEngine : EngineBridge {
         var evalResult: Any? = null
         val clicks = ArrayList<String>()
         var lastUrl = "about:blank"

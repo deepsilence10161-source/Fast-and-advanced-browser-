@@ -138,7 +138,9 @@ def wait_url(part: str) -> ET.Element:
 
 def enter_address(url: str) -> None:
     tap_id("urlInput")
+    wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and n.get("focused") == "true" else None), "address-bar focus", 25)
     adb("shell", "input", "text", url)
+    wait_for(lambda tree: (n if (n := node_by_id(tree, "urlInput")) is not None and url in (n.get("text") or "") else None), "address-bar text", 20)
     adb("shell", "input", "keyevent", "66")
 
 
@@ -181,6 +183,12 @@ def post_profile(token: str, route: str, payload: dict) -> tuple[int, dict]:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         return error.code, json.load(error)
+
+
+def metrics_in_memory(token: str) -> dict:
+    request = urllib.request.Request("http://127.0.0.1:18787/v1/metrics", headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        return json.load(response)
 
 
 def wait_status(token: str, expected: int, seconds: int = 20) -> None:
@@ -475,12 +483,16 @@ def run(apk: Path, previous_apk: Path | None) -> None:
             with urllib.request.urlopen("http://127.0.0.1:18787/health", timeout=5) as response:
                 json.load(response)
             health_ms.append(round((time.perf_counter() - started) * 1000, 3))
+        dispatch_ms = metrics_in_memory(token).get("dispatch_samples_ms", {}).get("GET /health", [])[-30:]
+        if len(dispatch_ms) < 30:
+            raise AssertionError("Raw dispatch samples are missing")
         benchmarks = {"environment": "isolated Android emulator, loopback end-to-end; not real device",
                       "screenshot_ms": screenshot_ms, "screenshot_p50_ms": statistics.median(screenshot_ms),
                       "health_http_ms": health_ms, "health_http_p50_ms": statistics.median(health_ms),
+                      "health_dispatch_ms": dispatch_ms, "health_dispatch_p50_ms": statistics.median(dispatch_ms),
                       "snapshot_cache_hit_ms": None}
         (RESULTS / "benchmarks.json").write_text(json.dumps(benchmarks, indent=2) + "\n", encoding="utf-8")
-        REPORT.append("MEASURE: warm screenshot p50 {:.3f} ms; local health HTTP p50 {:.3f} ms (emulator only)".format(benchmarks["screenshot_p50_ms"], benchmarks["health_http_p50_ms"]))
+        REPORT.append("MEASURE: warm screenshot p50 {:.3f} ms; health HTTP p50 {:.3f} ms; health dispatch p50 {:.3f} ms (emulator only)".format(benchmarks["screenshot_p50_ms"], benchmarks["health_http_p50_ms"], benchmarks["health_dispatch_p50_ms"]))
         if node_by_id(hierarchy(), "navActivity") is None:
             adb("shell", "input", "keyevent", "4")
         tap_id("navActivity")

@@ -181,6 +181,8 @@ class CommandLayer(
                 "window_seconds" to rate.windowSeconds,
             )
             snapshot["recent_commands"] = recentCommands()
+            // Raw, bounded samples of the inexpensive health dispatch path, in milliseconds.
+            snapshot["dispatch_samples_ms"] = mapOf("GET /health" to metrics.recentLatencySamples("GET /health"))
             return snapshot
         }
 

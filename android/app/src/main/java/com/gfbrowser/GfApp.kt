@@ -91,7 +91,7 @@ class GfApp : Application() {
         state = AgentState(
             gfMode = prefs.getBoolean(KEY_GF_MODE, false),
             appVersion = BuildConfigVersion.NAME,
-            engine = "webview-cdp",
+            engine = "webview",
         )
         engine = WebViewEngine(this, state)
         val cfg = config

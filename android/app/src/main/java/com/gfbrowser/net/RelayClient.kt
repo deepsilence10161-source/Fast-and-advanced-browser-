@@ -9,6 +9,12 @@ import com.gfbrowser.core.RelayUrlPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -28,15 +34,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Outbound WebSocket relay (survives carrier NAT — the phone dials out, the hub
  * never dials in). Envelopes are HMAC-SHA256 signed as `HMAC(key, "id|ts|op|argsJson")`.
  * Only runs while GF Mode is ON. The relay holds no master token: it is always
- * treated as a scoped "full" principal so it can never touch /v1/access or /v1/metrics.
+ * treated as a scoped "full" principal and cannot manage /v1/access.
  */
 class RelayClient(
     private val layer: CommandLayer,
     private val url: String,
     private val hmacKey: String,
+    testClient: OkHttpClient? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient.Builder()
+    private val client = testClient ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .pingInterval(layer.config.heartbeatSeconds.toLong() * 2, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -44,8 +51,21 @@ class RelayClient(
 
     private val relayPrincipal = AuthPrincipal(kind = "relay", scope = "full", label = "relay")
     private val connected = AtomicBoolean(false)
+    private val socketLock = Any()
     @Volatile private var socket: WebSocket? = null
     @Volatile private var reconnectJob: Job? = null
+    private var queueWorker: Job? = null
+    private val queue = Channel<QueuedCommand>(32)
+    private val commandLock = Any()
+    private val seen = LinkedHashMap<String, Long>()
+    private var generation = 0L
+    private var stopping = false
+    private var activeCommand: Job? = null
+
+    private data class QueuedCommand(
+        val socket: WebSocket, val id: String, val method: String, val path: String,
+        val args: JSONObject, val acceptedAtNs: Long, val generation: Long,
+    )
     @Volatile var lastConnectAtMs: Long = 0L
         private set
     @Volatile var connectAttempts: Int = 0
@@ -53,9 +73,11 @@ class RelayClient(
 
     val isConnected: Boolean get() = connected.get()
 
-    fun start() {
+    @Synchronized fun start() {
         require(RelayUrlPolicy.isAllowed(url)) { "Relay requires WSS without URL credentials." }
+        check(scope.isActive) { "A stopped relay client cannot be restarted." }
         if (reconnectJob?.isActive == true) return
+        queueWorker = scope.launch { consumeQueue() }
         reconnectJob = scope.launch {
             var backoffMs = 1_000L
             while (isActive) {
@@ -73,53 +95,90 @@ class RelayClient(
         }
     }
 
-    fun stop() {
-        runCatching { socket?.close(1000, "gf_mode_off") }
-        socket = null
-        connected.set(false)
+    @Synchronized fun stop() {
+        // Cancel an in-progress connection as well as an open one. A late callback
+        // must not reconnect or send a heartbeat after GF is OFF.
+        val previous = synchronized(socketLock) {
+            val current = socket
+            socket = null
+            connected.set(false)
+            current
+        }
+        previous?.cancel()
         reconnectJob?.cancel()
+        queue.close()
+        queueWorker?.cancel()
+        synchronized(commandLock) { activeCommand?.cancel() }
         scope.cancel()
     }
 
     private fun dial(): Boolean {
-        if (!RelayUrlPolicy.isAllowed(url)) return false
+        if (!RelayUrlPolicy.isAllowed(url) || !scope.isActive) return false
         val request = Request.Builder().url(url).build()
         val latch = java.util.concurrent.CountDownLatch(1)
         val opened = AtomicBoolean(false)
-        val fresh = client.newWebSocket(request, object : WebSocketListener() {
+        val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                connected.set(true)
-                lastConnectAtMs = System.currentTimeMillis()
-                opened.set(true)
+                val accepted = synchronized(socketLock) {
+                    if (socket !== webSocket || !scope.isActive) false else {
+                        connected.set(true)
+                        lastConnectAtMs = System.currentTimeMillis()
+                        opened.set(true)
+                        true
+                    }
+                }
                 latch.countDown()
+                if (!accepted) {
+                    webSocket.cancel()
+                    return
+                }
                 sendHeartbeat(webSocket)
                 scheduleHeartbeat(webSocket)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope.launch { handleEnvelope(webSocket, text) }
+                if (connected.get() && socket === webSocket && scope.isActive) acceptEnvelope(webSocket, text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(socketLock) { if (socket === webSocket) connected.set(false) }
+                latch.countDown()
+                webSocket.close(code, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                connected.set(false)
+                synchronized(socketLock) { if (socket === webSocket) connected.set(false) }
                 latch.countDown()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                connected.set(false)
+                synchronized(socketLock) { if (socket === webSocket) connected.set(false) }
                 latch.countDown()
             }
-        })
-        socket = fresh
-        latch.await(20, TimeUnit.SECONDS)
-        return opened.get()
+        }
+        val fresh = synchronized(socketLock) {
+            if (!scope.isActive) return false
+            client.newWebSocket(request, listener).also { socket = it }
+        }
+        val completed = try { latch.await(20, TimeUnit.SECONDS) } catch (_: InterruptedException) { false }
+        if (!completed) {
+            val shouldCancel = synchronized(socketLock) {
+                if (socket === fresh && !opened.get()) {
+                    socket = null
+                    connected.set(false)
+                    true
+                } else false
+            }
+            if (shouldCancel) fresh.cancel()
+        }
+        return opened.get() && connected.get() && socket === fresh
     }
 
     private fun scheduleHeartbeat(webSocket: WebSocket) {
         scope.launch {
-            while (isActive && connected.get()) {
+            while (isActive && connected.get() && socket === webSocket) {
                 delay(layer.config.heartbeatSeconds.toLong() * 1000)
-                if (!connected.get()) break
+                if (!connected.get() || socket !== webSocket) break
                 sendHeartbeat(webSocket)
             }
         }
@@ -132,16 +191,22 @@ class RelayClient(
         runCatching { webSocket.send(HmacEnvelope.envelopeJson(hmacKey, id, now, "heartbeat", args)) }
     }
 
-    private suspend fun handleEnvelope(webSocket: WebSocket, raw: String) {
+    /** Authenticate before enqueuing, and never repeat an ID with an ambiguous outcome. */
+    private fun acceptEnvelope(webSocket: WebSocket, raw: String) {
+        if (raw.length > 2_000_000) return
         val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val id = envelope.optString("id")
         val ts = envelope.optLong("ts")
         val op = envelope.optString("op")
-        val argsJson = envelope.optString("args", "{}")
+        val value = envelope.opt("args")
+        val argsJson = value as? String ?: run {
+            if (id.isNotEmpty()) reply(webSocket, id, ApiError.badRequest("args must be a JSON string."))
+            return
+        }
         val sig = envelope.optString("sig")
         val now = System.currentTimeMillis()
-        if (id.isEmpty() || op.isEmpty()) return
-        if (kotlin.math.abs(now - ts) > 300_000L) {
+        if (id.isEmpty() || id.length > 256 || op.isEmpty() || op.length > 256) return
+        if (ts < now - 300_000L || ts > now + 300_000L) {
             reply(webSocket, id, ApiError.unauthorized("Envelope timestamp outside the ±5 minute window."))
             return
         }
@@ -149,15 +214,109 @@ class RelayClient(
             reply(webSocket, id, ApiError.unauthorized("Envelope signature mismatch."))
             return
         }
-        val (opName, opPath) = splitOp(op)
-        val args = runCatching { JSONObject(argsJson) }.getOrNull() ?: JSONObject()
-        try {
-            val result = layer.dispatch(opName, opPath, emptyMap(), args, relayPrincipal)
-            replyWithResult(webSocket, id, result)
-        } catch (error: ApiError) {
-            reply(webSocket, id, error)
-        } catch (error: Exception) {
-            reply(webSocket, id, ApiError.upstream("Relay handler error: ${error.javaClass.simpleName}"))
+        if (op == "pong") {
+            layer.state.lastHeartbeatMs = now
+            return
+        }
+        val args = runCatching { JSONObject(argsJson) }.getOrNull()
+        if (args == null) {
+            reply(webSocket, id, ApiError.badRequest("args must contain a JSON object string."))
+            return
+        }
+        val (method, path) = splitOp(op)
+        val isStop = method == "POST" && path == "/v1/profiles/${layer.config.defaultProfile}/stop"
+        val cancelled = ArrayList<QueuedCommand>()
+        var failure: ApiError? = null
+        synchronized(commandLock) {
+            seen.entries.removeAll { now - it.value > 600_000L }
+            when {
+                seen.containsKey(id) -> failure = ApiError.forbidden("The command ID was already accepted; its result may be unknown.", "duplicate_command")
+                stopping -> failure = notStarted("queue_stopping_not_started")
+                // Reserve space for stop even when the normal command budget is full.
+                seen.size >= (if (isStop) 1088 else 1024) -> failure = notStarted("replay_guard_full_not_started")
+                else -> {
+                    seen[id] = now
+                    if (isStop) {
+                        generation++
+                        stopping = true
+                        activeCommand?.cancel(CancellationException("Agent stop requested"))
+                        while (true) {
+                            val next = queue.tryReceive().getOrNull() ?: break
+                            seen.remove(next.id)
+                            cancelled += next
+                        }
+                    } else {
+                        val command = QueuedCommand(webSocket, id, method, path, args, System.nanoTime(), generation)
+                        if (!queue.trySend(command).isSuccess) {
+                            seen.remove(id)
+                            failure = notStarted("queue_full_not_started")
+                        }
+                    }
+                }
+            }
+        }
+        failure?.let { reply(webSocket, id, it); return }
+        cancelled.forEach { reply(it.socket, it.id, notStarted("queue_cancelled_not_started")) }
+        if (isStop) scope.launch {
+            try {
+                val result = layer.dispatch(method, path, emptyMap(), args, relayPrincipal)
+                replyWithResult(webSocket, id, result)
+            } catch (error: ApiError) {
+                reply(webSocket, id, error)
+            } catch (_: Exception) {
+                reply(webSocket, id, ApiError.upstream("Stop command failed; the current operation may have partially completed."))
+            } finally {
+                synchronized(commandLock) { stopping = false }
+            }
+        }
+    }
+
+    private fun notStarted(reason: String) = ApiError(503, "unavailable", "The command was not started.", reason)
+    private fun unknownResult() = ApiError(503, "unavailable", "The command may have started; do not retry automatically.", "result_unknown")
+
+    private suspend fun consumeQueue() {
+        for (command in queue) {
+            val elapsed = (System.nanoTime() - command.acceptedAtNs) / 1_000_000L
+            val remaining = 30_000L - elapsed
+            if (!connected.get() || command.socket !== socket || remaining <= 0) {
+                synchronized(commandLock) { seen.remove(command.id) }
+                if (remaining <= 0) reply(command.socket, command.id, notStarted("queue_expired_not_started"))
+                continue
+            }
+            val task = scope.async(start = CoroutineStart.LAZY) {
+                layer.dispatch(command.method, command.path, emptyMap(), command.args, relayPrincipal)
+            }
+            val allowed = synchronized(commandLock) {
+                if (stopping || command.generation != generation) {
+                    seen.remove(command.id)
+                    false
+                } else {
+                    activeCommand = task
+                    task.start()
+                    true
+                }
+            }
+            if (!allowed) {
+                task.cancel()
+                reply(command.socket, command.id, notStarted("queue_cancelled_not_started"))
+                continue
+            }
+            try {
+                val duration = if (command.path.endsWith("/evaluate")) minOf(remaining, 10_000L) else remaining
+                val result = withTimeout(duration) { task.await() }
+                replyWithResult(command.socket, command.id, result)
+            } catch (_: TimeoutCancellationException) {
+                task.cancel()
+                reply(command.socket, command.id, unknownResult())
+            } catch (error: ApiError) {
+                reply(command.socket, command.id, error)
+            } catch (_: CancellationException) {
+                if (scope.isActive) reply(command.socket, command.id, unknownResult())
+            } catch (error: Exception) {
+                reply(command.socket, command.id, ApiError.upstream("Relay handler error: ${error.javaClass.simpleName}"))
+            } finally {
+                synchronized(commandLock) { if (activeCommand === task) activeCommand = null }
+            }
         }
     }
 
@@ -181,6 +340,10 @@ class RelayClient(
             "human_click" to "POST /v1/profiles/default/human/click",
             "human_type" to "POST /v1/profiles/default/human/type",
             "human_scroll" to "POST /v1/profiles/default/human/scroll",
+            "keyboard" to "POST /v1/profiles/default/keyboard",
+            "media_download" to "POST /v1/profiles/default/media/download",
+            "clear_intervention" to "POST /v1/profiles/default/clear-intervention",
+            "activity_note" to "POST /v1/profiles/default/activity/note",
             "evaluate" to "POST /v1/profiles/default/evaluate",
             "screencast" to "POST /v1/profiles/default/screencast",
         )

@@ -46,13 +46,14 @@ jobs:
         env:
           GF_CI_RELAY_HMAC: ${{ secrets.GF_CI_RELAY_HMAC }}
         run: |
-          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-relay-libs" "websockets==15.0.1"
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-relay-libs" "websockets==15.0.1" "Pillow==11.3.0"
           if [ -z "$GF_CI_RELAY_HMAC" ]; then
             umask 077
             python3 -c 'import secrets; print(secrets.token_hex(32),end="")' > "$RUNNER_TEMP/gf-relay-test-key"
             export GF_CI_RELAY_KEY_FILE="$RUNNER_TEMP/gf-relay-test-key"
           fi
           PYTHONPATH="$RUNNER_TEMP/gf-relay-libs" python3 qa/fake_device_relay_e2e.py
+          PYTHONPATH="$RUNNER_TEMP/gf-relay-libs" python3 qa/manual_test_relay_selftest.py
           rm -f "$RUNNER_TEMP/gf-relay-test-key"
 
       - name: Upload isolated relay evidence

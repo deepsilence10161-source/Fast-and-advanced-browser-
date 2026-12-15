@@ -3,7 +3,7 @@ package com.gfbrowser.core
 /** Pure (Android-free) configuration shared by the agent engine and unit tests. */
 data class GfConfig(
     val versionName: String = "1.2",
-    val engine: String = "webview-cdp",
+    val engine: String = "webview",
     val port: Int = 8787,
     val host: String = "127.0.0.1",
     val actionRateLimit: Int = 240,

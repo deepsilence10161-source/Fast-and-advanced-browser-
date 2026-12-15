@@ -1,4 +1,6 @@
-# GF Browser — Agent API Contract (MVP)
+# GF Browser — Agent API Contract
+
+> **v1.2 status:** code and checks are in progress. Real-relay verification: PENDING (user-run). Treat emulator/JVM evidence separately from a physical device. Never publish credentials or private relay addresses.
 
 > **Safety and implementation note:** this document describes the MVP contract, not a security certification. Password/OTP typing checks are best-effort; screenshots, page text and arbitrary JavaScript evaluation can still expose sensitive information. Connect only a trusted agent and do not rely on this browser to keep credentials hidden from an authorized agent. File-chooser uploads and WebView-profile restore are not implemented. Physical-device and relay tests remain pending.
 
@@ -19,7 +21,7 @@ Both channels are **dead unless GF Mode is ON** (in-app switch). When OFF the TC
 - Header: `Authorization: Bearer <token>` (constant-time compare).
 - `GET /health` is the only unauthenticated route (minimal payload).
 - **Master token** (`gf_…`): generated once on first launch, shown only in-app (Settings → Copy). Never stored in logs, never sent to a relay.
-- **Scoped tokens** (`abp_…`): issued via `POST /v1/access {label, scope, ttlHours}`. Only the SHA-256 fingerprint is stored; the raw token is shown **once**. `scope: "read"` allows only screenshots / snapshot / tabs GET / console / errors / dialogs / media / downloads / metrics / access list.
+- **Scoped tokens** (`abp_…`): issued via `POST /v1/access {label, scope, ttlHours}`. Only the SHA-256 fingerprint is stored; the raw token is shown **once**. `scope: "read"` allows the documented read-only profile routes and metrics; `/v1/access` management/listing is master-only.
 - **Password/OTP typing guard** → `/type` and `/human/type` check for a focused or targeted credential field and return `403 {reason:"credential_field_focused"}` when detected. Detection is best-effort; screenshots and `/evaluate` can still expose page data.
 - **Checkpoint guard** — CAPTCHA / login-wall / 2FA markers detected on the page → `state.intervention=true`; click/type/human-\* return `429 {error:"rate_limited", reason:"manual_intervention"}`, navigation stays allowed; `POST /clear-intervention` returns `true` **only if the page is clean**.
 - **Action budget** — 240 actions / 60 s sliding window → `429` + `Retry-After` header.
@@ -37,7 +39,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 |---|---|---|---|
 | GET | `/health` | — | `{status, app_version, engine, battery_percent, ram_used_mb, tab_count, gf_mode, paused, intervention}` |
 | GET | `/v1/metrics` | — | `{latency:{endpoint:{count,min_ms,median_ms,p95_ms,max_ms}}, total_egress_bytes, action_count, rate:{limit,remaining,window_seconds}, recent_commands}` |
-| GET | `/v1/access` | — | `{tokens:[{label,scope,prefix,created_at,expires_at,expired}]}` |
+| GET | `/v1/access` | — | Master only; `{tokens:[{label,scope,prefix,created_at,expires_at,expired}]}` |
 | POST | `/v1/access` | `{label, scope: "full"\|"read", ttlHours}` | `{token:"abp_…", label, scope, expires_at}` — token shown ONCE |
 | POST | `/v1/access/revoke` | `{token}` | `{revoked:true\|false}` |
 
@@ -46,7 +48,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | Method | Path | Body / Query | Notes |
 |---|---|---|---|
 | GET | `/health` | — | profile health: `{profile, app_version, engine, gf_mode, paused, url, title, tabs, battery_percent, ram_used_mb}` |
-| GET | `/tabs` | — | `{tabs:[{id,title,url,active}], active}` |
+| GET | `/tabs` | — | `{tabs:[{id,title,url,active}], active, limit}`; limit 5 or 8 from memory state |
 | POST | `/tabs` | `{action:"open"\|"close"\|"focus", url?, name?, tab_id?}` | opens a tab |
 | POST | `/goto` | `{url, wait:"load"\|"networkidle"\|"commit", timeoutMs?}` | http/https/about:blank only; `javascript:`/`file://`/`user:pass@` rejected |
 | POST | `/back` `/forward` `/reload` `/stop` | — | `{url,status,title}` |
@@ -66,6 +68,7 @@ Base prefix: `/v1/profiles/default`. JSON in/out, UTF-8.
 | GET | `/errors` | `?limit=` | `{entries:[{ts,message,source,line}]}` |
 | GET | `/dialogs` | `?limit=` | `{entries:[{ts,type,message,handled}]}` |
 | POST | `/evaluate` | `{js}` | timeout 10 s; result > 256 KB → 413 |
+| GET | `/network` | — | Last 100 volatile, salted hashes of origins and paths; method/scheme/time/main-frame only, without raw URL, query, headers or body |
 | GET | `/media` | — | `{media:[{url,content_type,kind,source}]}` — **audio-first ordering** |
 | POST | `/media/download` | `{url?\|index?, maxBytes?, filename?}` | cookie-aware fetch → fileRef in app-private `gf/downloads/` |
 | POST | `/screencast` | `{durationMs≤30000, fps≤2, quality?, maxWidth?}` | `{frames:[{at_ms,bytes,data_b64}]}` ≤240 frames |
@@ -88,7 +91,7 @@ POST /v1/profiles/default/human/click
 ```json
 POST /v1/profiles/default/screenshot
 {"quality":70,"maxWidth":720}
-→ 200 {"ok":true,"format":"jpeg","width":720,"height":1600,"bytes":48213,"data_b64":"/9j/4AAQ..."}
+→ 200 {"mime":"image/jpeg","quality":70,"max_width":720,"bytes":48213,"image_b64":"/9j/4AAQ..."}
 ```
 
 ### Error envelope
@@ -112,27 +115,22 @@ POST /v1/profiles/default/screenshot
 
 ## 3. WebSocket relay envelope (primary channel)
 
-HMAC-SHA256 over `"id|ts|op|argsJson"` — hex digest in `sig`.
-
-**Agent → relay → device**
+HMAC-SHA256 over the **exact UTF-8 bytes** `id|ts|op|argsJson`; `sig` is lowercase hex. `args` is a JSON **string**, not a nested object. The following illustrative signature is not a valid signature:
 
 ```json
-{"id":"c-0001","ts":1765700000000,"op":"goto","args":{"url":"https://m.instagram.com"},"sig":"3f9c…"}
+{"id":"c-0001","ts":1765700000000,"op":"goto","args":"{\"url\":\"https://example.org/\"}","sig":"<hex HMAC>"}
 ```
 
-`op` shorthands map to REST routes: `health, tabs, goto, back, forward, reload, stop, click, type, scroll, keyboard, screenshot, snapshot, console, errors, evaluate, media, media_download, screencast, human_click, human_type, human_scroll, clear_intervention, activity_note`.
-
-**Device → relay**
+The reply is not the old documentation's `{ok:...}` envelope. It is:
 
 ```json
-{"id":"c-0001","ts":1765700000000,"ok":true,"result":{"url":"https://m.instagram.com/","status":200,"title":"Instagram"}}
-{"id":"c-0001","ts":1765700000000,"ok":false,"error":{"status":429,"error":"rate_limited","reason":"manual_intervention","detail":"…"}}
+{"type":"response","id":"c-0001","status":200,"result":{"url":"https://example.org/"}}
+{"type":"response","id":"c-0002","status":429,"error":"rate_limited","detail":"...","reason":"manual_intervention","retry_after":5}
 ```
 
-- `ts` older than ±5 min or bad signature → dropped.
-- Heartbeat every 30 s: `{"op":"heartbeat","ts":…,"sig":"…"}`; relay answers `pong`.
-- Reconnect: exponential backoff 1 s → 2 s → 4 s → … capped 60 s; survives WiFi↔data switches.
-- Relay principal: `kind=relay, scope=full` (still bound by checkpoint guard, budget and pause).
+`op` supports existing shorthands including `health`, `tabs`, `snapshot`, `media`, `screenshot`, `goto`, `click`, `type`, `scroll`, `human_click`, `human_type`, `human_scroll`, `evaluate` and `screencast`. The additive names `keyboard`, `media_download`, `clear_intervention` and `activity_note` are mapped explicitly. A complete `METHOD /v1/profiles/default/path` is also accepted. The timestamp must be within ±5 minutes; a bad signature or timestamp receives 401. A signed `pong` is accepted; signed `heartbeat` is emitted every 30 seconds.
+
+**Queue safety:** commands on one connection are bounded and serialized. The nominal queue/execution budget is 30 s (evaluate at most 10 s). Stop preempts queued work. `queue_full_not_started`, `queue_cancelled_not_started`, `queue_expired_not_started`, `queue_stopping_not_started` and `replay_guard_full_not_started` assert that the command did **not** start. `result_unknown` and `duplicate_command` mean it may have run; duplicate IDs are remembered only for a bounded time within a single client instance; never retry automatically. Do not retry 429, 423 or 403. A disconnected or partially executed command can still have changed a page; no exactly-once guarantee is made.
 
 ---
 
@@ -140,10 +138,10 @@ HMAC-SHA256 over `"id|ts|op|argsJson"` — hex digest in `sig`.
 
 | Panel element | Source |
 |---|---|
-| Activity feed row | `ActivityLog.publish(kind, label, detail)` — one row per command, timestamped, filter All/Navigation/Media/Errors |
+| Activity feed row | `ActivityLog.publish(kind, label, detail)` — implemented actions generate timestamped rows; this is not a guarantee that every route produces one |
 | `GF paused by you` | `POST` any route → `423 paused_by_user`; feed row on PAUSE |
 | Daily recap | `ActivityLog.todayRecap()` — actions, navigation, screenshots, media, sites visited |
-| Live view strip | last 3 `screencastFrame()` thumbnails, polled at 1 fps while GF Mode ON |
+| Live view strip | up to 3 thumbnails; attempted on the activity panel every 2 seconds; visible-window PixelCopy may be unavailable while the browser view is hidden |
 | Current state card | `/health` + `/v1/metrics` + battery + RAM + tab count |
 | Agent narration | `POST /activity/note {text}` |
 
@@ -151,7 +149,20 @@ HMAC-SHA256 over `"id|ts|op|argsJson"` — hex digest in `sig`.
 
 ## 5. Persistence & backup format (`.abb`)
 
-Byte-compatible with the Python stack (`src/agent_browser/backup.py`):
+Intended format (byte compatibility with the Python stack and active WebView-profile restoration are not yet verified):
 `MAGIC "AGENT-BROWSER-BACKUP\x01"` + 12-byte nonce + AES-256-GCM ciphertext of a zip
-(`manifest.json` v1 with per-file SHA-256 + size, files). Restore verifies every hash then
-swaps the staging dir atomically. Key: 32 bytes hex, stored in app-private prefs.
+(`agent-browser-manifest.json` v1 with per-file SHA-256 + size, files). Restore verifies every hash then
+swaps the staging dir atomically. Key: 32 bytes hex in Keystore-backed encrypted preferences after verified migration.
+
+
+## 6. v1.2 additions and restrictions
+
+- Relay manual override accepts only valid `wss://` without authority credentials. A separately configured HTTPS bootstrap document contains exactly `{url, ts, sig}` and is verified with HMAC-SHA256 over `bootstrap|ts|relay_url|<exact WSS URL>`. `android/qa/write_bootstrap.py` reads both key and URL from private files. Bootstrap signatures protect integrity, not confidentiality; a public config reveals its relay endpoint. Redirects are disabled; stale timestamps lower than the last accepted one are rejected. GF OFF never opens a WebSocket; one startup HTTPS bootstrap lookup may still occur when auto mode is configured.
+- Existing manual relay configuration wins until the user explicitly activates auto mode. A manual save switches back to manual mode. Raw saved relay/configuration URLs and keys are not repopulated into settings; settings use a secure window.
+- `sitePolicy=off|allowlist` is persisted. In allowlist mode, page-mutating routes, including arbitrary `/evaluate`, require an exact allowed origin and otherwise return 403 `site_not_allowed`. Reads and `/stop` remain available. Origin checks do not constrain redirects, page network traffic or arbitrary JavaScript, and screenshots can expose credentials; this is not a network or confidentiality boundary.
+- GFBridge uses the origin-aware WebMessageListener only, default-empty exact origins, main frame only, known event schemas, 64 KiB maximum and rate limiting; unsupported WebViews fail closed. Page-supplied focus messages never grant authorization. Credential/challenge detection is best-effort and is not a substitute for trusted agents.
+- File references are canonically constrained to the private file directory; empty, `.` and `..` are rejected.
+- A visible WebView is captured using `PixelCopy` from its window. Hidden/background views cannot safely be captured and return an unavailable/error result rather than a blank success. Window copies can still miss separate protected/video surfaces. Screenshot success returns `mime`, `quality`, `max_width`, `bytes`, and `image_b64`; full-page stitching and separate video/protected surfaces have not been verified on a phone.
+- Keyboard uses native Android `KeyEvent` dispatch rather than JavaScript-created `KeyboardEvent`. This is **not CDP Input**. `isTrusted` and contenteditable behavior must be checked on each supported runtime; no physical-device claim is implied.
+- `GET /network` never stores plaintext domains, URLs, paths, query strings, headers or bodies. Hashes are salted per process, are limited to 100 entries and are not persisted.
+- Profiles are not proven isolated; `.abb` verification does not restore an active WebView profile. Avoid uninstalling or clearing app data to test restoration.

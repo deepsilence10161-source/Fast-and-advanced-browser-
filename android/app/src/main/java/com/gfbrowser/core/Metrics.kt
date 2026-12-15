@@ -42,6 +42,11 @@ class MetricsTracker(private val capacity: Int = 2000) {
         actionCount = 0
     }
 
+    fun recentLatencySamples(endpoint: String, limit: Int = 100): List<Double> {
+        val bucket = latencySamples[endpoint] ?: return emptyList()
+        return synchronized(bucket) { bucket.toList().takeLast(limit.coerceIn(0, 200)).map { round3(it) } }
+    }
+
     fun snapshot(): Map<String, Any?> {
         val latency = LinkedHashMap<String, Any?>()
         for ((endpoint, bucket) in latencySamples) {
