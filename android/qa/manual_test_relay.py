@@ -59,6 +59,21 @@ def sample_audio() -> bytes:
 AUDIO = sample_audio()
 
 
+def is_fixture_heartbeat(raw: str, expected_url: str) -> bool:
+    # Do not print or save the heartbeat: on an incorrectly prepared phone it
+    # may already contain sensitive URL/title metadata visible to the relay.
+    try:
+        payload = json.loads(raw)
+        actual, expected = urlsplit(payload["url"]), urlsplit(expected_url)
+        return (actual.scheme == "https" and actual.hostname == expected.hostname
+                and (actual.port or 443) == (expected.port or 443)
+                and actual.username is None and actual.password is None
+                and actual.path == "/fixture" and not actual.query and not actual.fragment
+                and payload.get("title") == "GF isolated fixture")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def write_report(path: Path, report: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -143,8 +158,6 @@ async def run(args):
             mark("signed heartbeat", bool(signed and fresh))
             if not signed or not fresh:
                 return
-            print("फोन पर परीक्षण पृष्ठ दिखाई दे तो यहाँ Enter दबाएँ।", flush=True)
-            await asyncio.to_thread(sys.stdin.readline)
             if not args.relay_url_file:
                 mark("isolated fixture configuration", False, "relay URL file is required for the navigation test")
                 return
@@ -154,11 +167,17 @@ async def run(args):
                 return
             fixture_base = urlunsplit(("https", parsed.netloc, "", "", ""))
             fixture_url = fixture_base + "/fixture"
+            fixture_heartbeat = is_fixture_heartbeat(incoming["args"], fixture_url)
+            mark("heartbeat is isolated fixture", fixture_heartbeat)
+            if not fixture_heartbeat:
+                return
+            print("फोन पर परीक्षण पृष्ठ दिखाई दे तो यहाँ Enter दबाएँ।", flush=True)
+            await asyncio.to_thread(sys.stdin.readline)
             steps = [
                 ("health", {}, "health", 200),
                 # Read-only precondition returning only a boolean, not the active
                 # URL or any page contents. Stop before screenshot/input if wrong.
-                ("evaluate", {"js": "location.href === " + json.dumps(fixture_url)}, "verify isolated fixture", 200),
+                ("evaluate", {"js": "location.href === new URL(" + json.dumps(fixture_url) + ").href"}, "verify isolated fixture", 200),
                 ("screenshot", {"quality": 75, "maxWidth": 720}, "screenshot", 200),
                 ("human_scroll", {"kind": "wheel", "direction": 1}, "human/scroll", 200),
                 ("media", {}, "audio source discovery", 200),
@@ -256,7 +275,7 @@ async def run(args):
                 mark(label, bool(ok), details)
                 if not ok:
                     break
-            report["complete"] = all(step["result"] == "PASS" for step in report["steps"]) and len(report["steps"]) == len(steps) + 1
+            report["complete"] = all(step["result"] == "PASS" for step in report["steps"]) and len(report["steps"]) == len(steps) + 2
             write_report(args.results_file, report)
             print("जाँच समाप्त। GF बंद करके पृथक परीक्षण रिले को रोकें।", flush=True)
         except Exception:

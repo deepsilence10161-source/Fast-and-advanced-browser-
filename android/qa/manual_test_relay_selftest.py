@@ -25,7 +25,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from fake_device_relay_e2e import envelope, sign
-from manual_test_relay import AUDIO, TEST_TEXT
+from manual_test_relay import AUDIO, TEST_TEXT, is_fixture_heartbeat
 
 HERE = Path(__file__).resolve().parent
 
@@ -47,14 +47,15 @@ def wait_server(base: str) -> None:
     raise AssertionError("Isolated fixture server did not start")
 
 
-async def fake_phone(base: str, port: int, key: str, *, wrong_fixture: bool = False) -> None:
+async def fake_phone(base: str, port: int, key: str, *, wrong_fixture: bool = False, wrong_heartbeat: bool = False) -> None:
     jpeg = io.BytesIO()
     Image.new("RGB", (220, 140), (255, 0, 255)).save(jpeg, format="JPEG")
     screenshot = base64.b64encode(jpeg.getvalue()).decode("ascii")
     challenge = False
     operations = []
     async with connect(f"ws://127.0.0.1:{port}/relay", max_size=8 * 1024 * 1024) as peer:
-        await peer.send(json.dumps(envelope(key, "selftest-heartbeat", "heartbeat", {"tabs": 1})))
+        fixture = f"https://localhost:{port}/fixture" if not wrong_heartbeat else "https://wrong.invalid/other"
+        await peer.send(json.dumps(envelope(key, "selftest-heartbeat", "heartbeat", {"url": fixture, "title": "GF isolated fixture", "tabs": 1})))
         while True:
             try:
                 raw = await asyncio.wait_for(peer.recv(), 15)
@@ -94,7 +95,7 @@ async def fake_phone(base: str, port: int, key: str, *, wrong_fixture: bool = Fa
             elif op == "clear_intervention":
                 payload["result"] = {"cleared": not challenge}
             await peer.send(json.dumps(payload))
-    expected = ["health", "evaluate"] if wrong_fixture else [
+    expected = [] if wrong_heartbeat else ["health", "evaluate"] if wrong_fixture else [
         "health", "evaluate", "screenshot", "human_scroll", "media", "media_download",
         "POST /v1/profiles/default/file/pull", "activity_note", "human_type", "keyboard", "evaluate",
         "type", "human_type", "goto", "type", "clear_intervention", "goto", "clear_intervention",
@@ -103,6 +104,13 @@ async def fake_phone(base: str, port: int, key: str, *, wrong_fixture: bool = Fa
 
 
 def main() -> None:
+    expected_url = "https://example.invalid:443/fixture"
+    page = {"url": "https://example.invalid/fixture", "title": "GF isolated fixture"}
+    assert is_fixture_heartbeat(json.dumps(page), expected_url)
+    for bad in ("https://other.invalid/fixture", "https://user@example.invalid/fixture",
+                "https://example.invalid/fixture?private=1", "http://example.invalid/fixture"):
+        assert not is_fixture_heartbeat(json.dumps({**page, "url": bad}), expected_url)
+    assert not is_fixture_heartbeat("not-json", expected_url)
     with tempfile.TemporaryDirectory(prefix="gf-manual-harness-selftest-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)
@@ -134,7 +142,7 @@ def main() -> None:
             asyncio.run(fake_phone(base, port, key))
             result = json.loads((root / "results.json").read_text())
             assert result["complete"] is True
-            assert len(result["steps"]) == 19 and all(item["result"] == "PASS" for item in result["steps"])
+            assert len(result["steps"]) == 20 and all(item["result"] == "PASS" for item in result["steps"])
             assert (root / "results.json").stat().st_mode & 0o077 == 0
             assert key not in json.dumps(result) and relay_url not in json.dumps(result)
             # A new session must erase the prior PASS; on a wrong page it must
@@ -144,10 +152,17 @@ def main() -> None:
             asyncio.run(fake_phone(base, port, key, wrong_fixture=True))
             result = json.loads((root / "results.json").read_text())
             assert result["complete"] is False
-            assert len(result["steps"]) == 3
+            assert len(result["steps"]) == 4
             assert result["steps"][-1]["step"] == "verify isolated fixture"
             assert result["steps"][-1]["result"] == "FAIL"
             assert key not in json.dumps(result) and relay_url not in json.dumps(result)
+            # A heartbeat from a non-fixture page is rejected before any command.
+            asyncio.run(fake_phone(base, port, key, wrong_heartbeat=True))
+            result = json.loads((root / "results.json").read_text())
+            assert result["complete"] is False and len(result["steps"]) == 2
+            assert result["steps"][-1]["step"] == "heartbeat is isolated fixture"
+            assert result["steps"][-1]["result"] == "FAIL"
+            assert "wrong.invalid" not in json.dumps(result)
         finally:
             proc.terminate()
             try:

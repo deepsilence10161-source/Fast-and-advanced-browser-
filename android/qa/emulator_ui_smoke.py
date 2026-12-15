@@ -160,12 +160,22 @@ def scroll_settings_to(name: str) -> ET.Element:
     raise AssertionError("Settings item was not found: " + name)
 
 
+def active_agent_wake_lock_from_dump(dump: str) -> bool:
+    # PowerManager also prints a historical Wake Lock Log. Searching the entire
+    # dump confuses a released lock with a held one, so read only the live list.
+    match = re.search(r"(?ms)^[ \t]*Wake Locks:[ \t]*size=(\d+)[^\n]*\n(.*?)^[ \t]*Suspend Blockers:", dump)
+    if not match:
+        raise AssertionError("Live wake-lock section unavailable; check is inconclusive")
+    count, live_section = int(match.group(1)), match.group(2)
+    entries = re.findall(r"(?m)^[ \t]*[A-Z0-9_]+_WAKE_LOCK[ \t]+'[^']+'[^\n]*", live_section)
+    if len(entries) != count:
+        raise AssertionError("Live wake-lock section is incomplete; check is inconclusive")
+    return any(re.search(r"\bPARTIAL_WAKE_LOCK[ \t]+'gf:agent-session'(?:[ \t]|$)", line) for line in entries)
+
+
 def agent_wake_lock_held() -> bool:
     # Disposable CI emulator only. Never run this on the user's phone.
-    dump = adb("shell", "dumpsys", "power", timeout=20)
-    if "mWakeLocks:" not in dump and "Wake Locks:" not in dump:
-        raise AssertionError("Wake-lock state is unavailable; battery check is inconclusive")
-    return "gf:agent-session" in dump
+    return active_agent_wake_lock_from_dump(adb("shell", "dumpsys", "power", timeout=20))
 
 
 def wait_agent_wake_lock(expected: bool, seconds: int = 6) -> None:
@@ -174,7 +184,7 @@ def wait_agent_wake_lock(expected: bool, seconds: int = 6) -> None:
         if agent_wake_lock_held() is expected:
             return
         time.sleep(0.25)
-    raise AssertionError("Agent wake lock did not reach expected active/idle state")
+    raise AssertionError("Agent wake lock did not reach expected state: " + ("active" if expected else "idle"))
 
 
 def assert_no_devtools_socket(socket_table: str, pid: str) -> None:
