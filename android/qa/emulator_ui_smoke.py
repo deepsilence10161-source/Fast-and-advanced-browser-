@@ -371,6 +371,14 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value"})
         if status != 200 or result.get("result") != "sampletext":
             raise AssertionError("Ordinary input did not reach the WebView")
+        paced_text = "0123456789abcdefghijABCDEFGHIJklmnopqrst"  # 40 harmless fixture characters
+        status, _ = post_profile(token, "human/type", {"selector": "#plain", "text": paced_text, "clear": True})
+        if status != 200:
+            raise AssertionError("Paced typing into the ordinary field was rejected")
+        status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value"})
+        if status != 200 or result.get("result") != paced_text:
+            raise AssertionError("Paced typing did not enter all 40 fixture characters exactly")
+        passed("WebView में सामान्य और गति-नियंत्रित 40 अक्षरों की लिखाई सही पहुँची")
         status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#password').focus(); 'ok'"})
         if status != 200:
             raise AssertionError("Could not focus the local test password field")
@@ -383,7 +391,7 @@ def run(apk: Path, previous_apk: Path | None) -> None:
             status, result = post_profile(token, route, {"selector": selector, "text": "x"})
             if status != 403 or result.get("reason") != "credential_field_focused":
                 raise AssertionError("A targeted credential field was not blocked")
-        passed("वास्तविक WebView में सामान्य लिखाई सफल; पासवर्ड/OTP लक्ष्य और फ़ोकस पर लिखाई रोकी गई")
+        passed("वास्तविक WebView में पासवर्ड/OTP लक्ष्य और फ़ोकस पर एजेंट लिखाई रोकी गई")
         if node_by_id(hierarchy(), "navActivity") is None:
             adb("shell", "input", "keyevent", "4")
         tap_id("navActivity")
