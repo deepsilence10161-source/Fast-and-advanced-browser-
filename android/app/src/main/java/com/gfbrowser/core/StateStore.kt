@@ -117,6 +117,12 @@ data class ActivityEvent(
     val ok: Boolean = true,
 )
 
+/** Never put arbitrary agent-written note text on a lock-screen notification. */
+object ActivityNotificationPolicy {
+    fun label(event: ActivityEvent): String =
+        if (event.kind == ActivityKinds.NOTE) "GF ने एक गतिविधि दर्ज की" else event.label
+}
+
 object ActivityKinds {
     const val NAVIGATION = "navigation"
     const val MEDIA = "media"

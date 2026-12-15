@@ -28,6 +28,11 @@ PACKAGE = "com.gfbrowser"
 RESULTS = Path("android/qa/results")
 REPORT: list[str] = []
 TEST_MASTER: str | None = None
+# Synthetic noncredential markers only; neither represents a real account or token.
+OLD_ACTIVITY_MARKER = "old-activity-migration-fixture"
+NEW_ACTIVITY_MARKER = "new-nonsensitive-activity-fixture"
+OLD_ACTIVITY_BYTES = json.dumps([{"id": 42, "ts": 1000, "kind": "note", "label": OLD_ACTIVITY_MARKER,
+                                  "detail": "", "ok": True}], separators=(",", ":")).encode()
 
 
 def command(*args: str, timeout: int = 30, check: bool = True) -> str:
@@ -158,6 +163,20 @@ def scroll_settings_to(name: str) -> ET.Element:
         x = (x1 + x2) // 2
         adb("shell", "input", "swipe", str(x), str(y1 + (y2 - y1) * 4 // 5), str(x), str(y1 + (y2 - y1) // 4), "400")
     raise AssertionError("Settings item was not found: " + name)
+
+
+def scroll_activity_to_text(text: str) -> None:
+    for _ in range(10):
+        tree = hierarchy()
+        if node_containing(tree, text) is not None:
+            return
+        root = node_by_id(tree, "activityRoot")
+        if root is None:
+            raise AssertionError("Activity panel is not visible")
+        x1, y1, x2, y2 = bounds(root)
+        x = (x1 + x2) // 2
+        adb("shell", "input", "swipe", str(x), str(y1 + (y2 - y1) * 4 // 5), str(x), str(y1 + (y2 - y1) // 4), "400")
+    raise AssertionError("Restored benign activity fixture was not found")
 
 
 def active_agent_wake_lock_from_dump(dump: str) -> bool:
@@ -484,6 +503,24 @@ def get_tabs(token: str) -> dict:
         return json.load(response)
 
 
+def seed_old_activity_fixture() -> None:
+    # The previous *debug* app is used only on a disposable CI emulator.
+    # Preserve this old-file byte-for-byte after the upgrade, while verifying
+    # new activity goes elsewhere and cannot appear in plaintext there.
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", f"run-as {PACKAGE} mkdir -p files/gf")
+    encoded = base64.b64encode(OLD_ACTIVITY_BYTES).decode("ascii")
+    adb("shell", f"run-as {PACKAGE} sh -c 'echo {encoded} | base64 -d > files/gf/activity.json'")
+
+
+def read_test_private_file(path: str) -> bytes:
+    result = subprocess.run(["adb", "exec-out", "run-as", PACKAGE, "cat", path],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False)
+    if result.returncode:
+        raise AssertionError("A test-only app-private fixture file was unavailable")
+    return result.stdout
+
+
 def process_death_session_test(token: str) -> None:
     """Disposable emulator only; no login, real account or production relay."""
     tap_id("navSettings")
@@ -535,6 +572,10 @@ def process_death_session_test(token: str) -> None:
     expected = [(t["id"], t["url"], t["title"]) for t in before["tabs"]]
     if before["active"] != active:
         raise AssertionError("Wrong active tab before process kill")
+    status, _ = post_profile(token, "activity/note", {"text": NEW_ACTIVITY_MARKER})
+    if status != 200:
+        raise AssertionError("Could not create a non-sensitive activity persistence fixture")
+    time.sleep(1.5)  # Allow the asynchronous encrypted journal write to complete.
     tap_id("navSettings")
     tap(wait_id("switchGfMode"))
     health_available(False)
@@ -567,7 +608,10 @@ def process_death_session_test(token: str) -> None:
     tap(wait_id("switchGfMode"))
     health_available(True)
     wait_status(token, 200)
+    tap_id("navActivity")
+    scroll_activity_to_text(NEW_ACTIVITY_MARKER)
     tap_id("navBrowse")
+    wait_url("/history-b")
     restored = get_tabs(token)
     actual = [(t["id"], t["url"], t["title"]) for t in restored["tabs"]]
     if actual != expected or restored["active"] != active:
@@ -580,7 +624,7 @@ def process_death_session_test(token: str) -> None:
         if status != 200:
             raise AssertionError("Restored navigation operation failed")
         wait_url("/history-" + suffix)
-    passed("बैकग्राउंड process kill के बाद पाँच टैब, क्रम, शीर्षक, सक्रिय टैब और back/forward लौटे; dummy HttpOnly cookie बची, form/password नहीं लौटे")
+    passed("बैकग्राउंड process kill के बाद पाँच टैब, क्रम, शीर्षक, सक्रिय टैब, back/forward और benign activity लौटे; dummy HttpOnly cookie बची, form/password नहीं लौटे")
     tap_id("navSettings")
     tap(wait_id("switchGfMode"))
     health_available(False)
@@ -598,6 +642,15 @@ def corrupt_session_ui_test(debug_apk: Path) -> None:
     wait_url("/history-c")
     time.sleep(2)
     adb("shell", "am", "force-stop", PACKAGE)
+    old_activity = read_test_private_file("files/gf/activity.json")
+    encrypted_prefs = read_test_private_file("shared_prefs/gf_secure_secrets.xml")
+    if old_activity != OLD_ACTIVITY_BYTES:
+        raise AssertionError("Pre-upgrade activity data was unexpectedly modified")
+    if len(encrypted_prefs) < 100 or any(marker.encode() in encrypted_prefs for marker in (OLD_ACTIVITY_MARKER, NEW_ACTIVITY_MARKER)):
+        raise AssertionError("Activity fixture appeared in protected preference storage")
+    if NEW_ACTIVITY_MARKER.encode() in old_activity:
+        raise AssertionError("A new activity fixture was appended to the old plaintext file")
+    passed("केवल CI debug emulator: नए activity records encrypted preferences में; पुरानी फ़ाइल अपरिवर्तित रखी गई")
     for file in ("session.v1", "recovery.v1"):
         proc = subprocess.run(["adb", "exec-out", "run-as", PACKAGE, "cat", "files/browser-session/" + file],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
@@ -635,6 +688,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_
         passed("पुराने debug APK पर DevTools probe का positive control मिला; यह केवल अलग CI emulator है")
         # Compare only in memory; neither the token nor its digest is logged or stored.
         TEST_MASTER = legacy_master_token_in_memory()
+        seed_old_activity_fixture()
     adb("install", "-r", str(apk), timeout=120)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1", check=False)

@@ -10,9 +10,9 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
-/** Bounded, persisted activity feed backing the Kartoot Panel. */
-class ActivityLog(private val context: Context) : ActivitySink {
-    private val file = File(context.filesDir, "gf/activity.json")
+/** Bounded activity feed. New persisted rows use Keystore-backed encrypted preferences. */
+class ActivityLog(context: Context, encrypted: SecretStore) : ActivitySink {
+    private val journal = ActivityJournalStore(File(context.filesDir, "gf/activity.json"), encrypted)
     private val events = CopyOnWriteArrayList<ActivityEvent>()
     private val listeners = CopyOnWriteArrayList<(ActivityEvent) -> Unit>()
     private val idGen = AtomicLong(0)
@@ -22,6 +22,9 @@ class ActivityLog(private val context: Context) : ActivitySink {
     init {
         load()
     }
+
+    fun storageWarning(): Boolean = journal.storageWarning
+    fun hasLegacyFile(): Boolean = journal.hasLegacyFile()
 
     fun addListener(listener: (ActivityEvent) -> Unit) {
         listeners.add(listener)
@@ -111,7 +114,6 @@ class ActivityLog(private val context: Context) : ActivitySink {
     @Synchronized
     private fun persist() {
         runCatching {
-            file.parentFile?.mkdirs()
             val array = JSONArray()
             for (event in events.takeLast(400)) {
                 array.put(
@@ -125,14 +127,14 @@ class ActivityLog(private val context: Context) : ActivitySink {
                     }
                 )
             }
-            file.writeText(array.toString())
-        }
+            journal.save(array.toString())
+        }.onFailure { journal.preserveUnreadableData() }
     }
 
     private fun load() {
+        val raw = journal.load() ?: return
         runCatching {
-            if (!file.exists()) return
-            val array = JSONArray(file.readText())
+            val array = JSONArray(raw)
             for (index in 0 until array.length()) {
                 val item = array.getJSONObject(index)
                 events.add(
@@ -147,6 +149,11 @@ class ActivityLog(private val context: Context) : ActivitySink {
                 )
             }
             idGen.set((events.maxOfOrNull { it.id } ?: 0L) + 1)
+        }.onFailure {
+            // Preserve an unreadable old/protected journal rather than replacing
+            // it with a new empty feed on the next event.
+            events.clear()
+            journal.preserveUnreadableData()
         }
     }
 }

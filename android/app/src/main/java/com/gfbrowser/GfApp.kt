@@ -91,7 +91,7 @@ class GfApp : Application() {
             setOf(KEY_MASTER_TOKEN, KEY_BACKUP_KEY, KEY_RELAY_URL, KEY_RELAY_HMAC),
         )
         ensureSecrets()
-        activityLog = ActivityLog(this)
+        activityLog = ActivityLog(this, PreferencesSecretStore(secrets))
         state = AgentState(
             gfMode = prefs.getBoolean(KEY_GF_MODE, false),
             appVersion = BuildConfigVersion.NAME,

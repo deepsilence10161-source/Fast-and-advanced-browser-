@@ -399,7 +399,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnClearLog).setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("गतिविधि सूची साफ़ करें?")
-                .setMessage("सहेजी गई गतिविधि सूची हट जाएगी।")
+                .setMessage(if (app.activityLog.hasLegacyFile())
+                    "मौजूदा सूची साफ़ होगी। सुरक्षा के लिए पुराने संस्करण की फ़ाइल अपने आप नहीं मिटाई जाएगी।"
+                else "सहेजी गई गतिविधि सूची हट जाएगी।")
                 .setPositiveButton("साफ़ करें") { _, _ ->
                     app.activityLog.clear()
                     renderFeed()
@@ -785,9 +787,15 @@ class MainActivity : AppCompatActivity() {
         findViewById<SwitchMaterial>(R.id.switchCdpInput).isChecked = app.cdpInputEnabled()
         findViewById<EditText>(R.id.siteOriginsInput).setText(app.agentSitePolicy().allowedOrigins.sorted().joinToString("\n"))
         findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
-        sessionInfo.text = if (app.engine.sessionStorageWarning())
+        val sessionMessage = if (app.engine.sessionStorageWarning())
             "सत्र का सुरक्षित भंडारण उपलब्ध नहीं है; पुरानी फ़ाइलें नहीं हटाई गईं।"
         else "टैब सूची, शीर्षक और नेविगेशन इसी इंस्टॉल में सुरक्षित किए जाते हैं। कुकी या फ़ॉर्म संग्रहीत नहीं होते।"
+        val activityMessage = when {
+            app.activityLog.storageWarning() -> "\nगतिविधि का सुरक्षित भंडारण उपलब्ध नहीं; पुरानी फ़ाइलें सुरक्षित रखी गई हैं।"
+            app.activityLog.hasLegacyFile() -> "\nपुरानी गतिविधि फ़ाइल अपने आप नहीं मिटाई गई; उसमें पुराना साधारण पाठ हो सकता है।"
+            else -> ""
+        }
+        sessionInfo.text = sessionMessage + activityMessage
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()

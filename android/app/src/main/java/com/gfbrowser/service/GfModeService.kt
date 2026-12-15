@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import com.gfbrowser.GfApp
 import com.gfbrowser.R
 import com.gfbrowser.core.ActivityEvent
+import com.gfbrowser.core.ActivityNotificationPolicy
 import com.gfbrowser.ui.MainActivity
 import com.gfbrowser.ui.SetupActivity
 
@@ -29,7 +30,7 @@ class GfModeService : Service() {
     @Volatile private var shuttingDown = false
     private var observersRegistered = false
     private val workObserver: (Boolean) -> Unit = { active -> updateWorkWakeLock(active) }
-    private val activityObserver: (ActivityEvent) -> Unit = { event -> runCatching { updateNotification(event.label) }; Unit }
+    private val activityObserver: (ActivityEvent) -> Unit = { event -> runCatching { updateNotification(ActivityNotificationPolicy.label(event)) }; Unit }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
