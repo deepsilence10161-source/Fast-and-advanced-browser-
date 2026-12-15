@@ -17,7 +17,7 @@
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="GF मोड" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
             <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/switchGfMode" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="56dp" android:text="एजेंट नियंत्रण" android:textColor="@color/gf_text" android:textSize="15sp" />
-            <TextView android:id="@+id/gfModeHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="बंद रहने पर लोकल कनेक्शन और रिले बंद रहते हैं। चालू करने पर सूचना दिखाई जाती है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <TextView android:id="@+id/gfModeHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="बंद रहने पर लोकल कनेक्शन और रिले बंद रहते हैं। चालू रहने पर विश्वसनीय एजेंट पृष्ठ का डेटा और चित्र देख सकता है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">

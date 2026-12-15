@@ -235,7 +235,7 @@ class CommandLayer(
         }
         if (state.passwordFieldFocused) {
             throw ApiError.forbidden(
-                "A password/OTP field is focused; the agent never receives typed secrets.",
+                "A password/OTP field is focused; this action is blocked.",
                 "credential_field_focused",
             )
         }
@@ -346,7 +346,7 @@ class CommandLayer(
         if (state.intervention) throw ApiError.intervention()
         if (state.passwordFieldFocused) {
             throw ApiError.forbidden(
-                "A password/OTP field is focused; the agent never receives typed secrets.",
+                "A password/OTP field is focused; this action is blocked.",
                 "credential_field_focused",
             )
         }

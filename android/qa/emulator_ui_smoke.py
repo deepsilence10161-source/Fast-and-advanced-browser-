@@ -89,7 +89,24 @@ def wait_for(predicate, description: str, seconds: int = 35) -> ET.Element:
     last_error = None
     while time.monotonic() < deadline:
         try:
-            node = predicate(hierarchy())
+            tree = hierarchy()
+            # An emulator boot can occasionally leave Pixel Launcher stalled on
+            # top of the app. Dismiss only this identified *system launcher* ANR;
+            # never dismiss the browser's own ANR or crash dialog.
+            launcher_anr = any(
+                n.get("resource-id") == "android:id/alertTitle"
+                and n.get("text") == "Pixel Launcher isn't responding"
+                for n in tree.iter("node")
+            )
+            if launcher_anr:
+                close = next((n for n in tree.iter("node") if n.get("resource-id") == "android:id/aerr_close"), None)
+                if close is not None:
+                    tap(close)
+                    print("INFO: dismissed Pixel Launcher ANR (emulator infrastructure)", flush=True)
+                    REPORT.append("INFO: एमुलेटर के Pixel Launcher का अटका संवाद बंद किया; ऐप की त्रुटि नहीं दबाई गई")
+                    time.sleep(1)
+                    continue
+            node = predicate(tree)
             if node is not None and node is not False:
                 return node
         except (ET.ParseError, AssertionError, subprocess.TimeoutExpired) as error:
