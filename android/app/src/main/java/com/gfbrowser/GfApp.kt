@@ -149,6 +149,6 @@ class GfApp : Application() {
 }
 
 object BuildConfigVersion {
-    const val NAME = "1.1-ui"
-    const val VERSION_CODE = 2
+    const val NAME = "1.2"
+    const val VERSION_CODE = 3
 }

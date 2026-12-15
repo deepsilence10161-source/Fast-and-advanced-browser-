@@ -51,6 +51,6 @@
             <com.google.android.material.button.MaterialButton android:id="@+id/btnSetupChecklist" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="तैयारी की सूची खोलें" />
             <com.google.android.material.button.MaterialButton android:id="@+id/btnNativeBrowserSettings" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="ऐप की जानकारी खोलें" />
         </LinearLayout>
-        <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:text="GF Browser · 1.1" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+        <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:text="GF Browser · 1.2" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
     </LinearLayout>
 </ScrollView>

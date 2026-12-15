@@ -1,43 +1,84 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+}
+
+// User-controlled local properties and CI environment are deliberately not checked in.
+val signingProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+fun signingValue(env: String, property: String): String? =
+    System.getenv(env)?.takeIf { it.isNotBlank() }
+        ?: signingProperties.getProperty(property)?.takeIf { it.isNotBlank() }
+
+val releaseStore = signingValue("GF_RELEASE_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = signingValue("GF_RELEASE_STORE_PASSWORD", "storePassword")
+val releaseKeyPassword = signingValue("GF_RELEASE_KEY_PASSWORD", "keyPassword")
+val releaseFields = listOf(releaseStore, releaseStorePassword, releaseKeyPassword)
+if (releaseFields.any { it != null } && releaseFields.any { it == null }) {
+    throw GradleException("Release signing configuration is incomplete; no signing values were displayed.")
+}
+
+val debugStore = System.getenv("GF_DEBUG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val debugStorePassword = System.getenv("GF_DEBUG_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val debugKeyPassword = System.getenv("GF_DEBUG_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val debugFields = listOf(debugStore, debugStorePassword, debugKeyPassword)
+if (debugFields.any { it != null } && debugFields.any { it == null }) {
+    throw GradleException("Debug signing configuration is incomplete; no signing values were displayed.")
 }
 
 android {
     namespace = "com.gfbrowser"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.gfbrowser"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 2
-        versionName = "1.1-ui"
+        targetSdk = 37
+        versionCode = 3
+        versionName = "1.2"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
     signingConfigs {
-        create("releaseLike") {
-            // Debug APK signed with a stable, non-secret in-repo keystore so that
-            // app data (logins/cookies) survives CI rebuilds. Never used for Play.
-            storeFile = file("keystore/gf-debug.jks")
-            storePassword = "gfbrowser"
-            keyAlias = "gf-debug"
-            keyPassword = "gfbrowser"
-            enableV1Signing = true
-            enableV2Signing = true
+        if (releaseFields.all { it != null }) {
+            create("userRelease") {
+                storeFile = file(requireNotNull(releaseStore))
+                storePassword = releaseStorePassword
+                keyAlias = "mab"
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+        if (debugFields.all { it != null }) {
+            create("legacyDebug") {
+                storeFile = file(requireNotNull(debugStore))
+                storePassword = debugStorePassword
+                keyAlias = "gf-debug"
+                keyPassword = debugKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("releaseLike")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Unsigned if absent. A production APK must be signed separately with
+            // the user-supplied key and a verified legacy signing lineage.
+            signingConfig = signingConfigs.findByName("userRelease")
         }
         debug {
-            signingConfig = signingConfigs.getByName("releaseLike")
+            signingConfigs.findByName("legacyDebug")?.let { signingConfig = it }
         }
     }
 
@@ -46,12 +87,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     packaging {
         resources.excludes += setOf("META-INF/*.kotlin_module", "META-INF/DEPENDENCIES")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 
@@ -63,6 +106,7 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.security:security-crypto:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
