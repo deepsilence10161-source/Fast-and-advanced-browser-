@@ -628,7 +628,6 @@ def process_death_session_test(token: str) -> None:
     else:
         raise AssertionError("The restored page did not become ready for cookie control")
     probe = "/cookie-probe-after-restart"
-    Fixture.hits.clear()
     Fixture.cookie_paths.clear()
     status, cookie_js = post_profile(token, "evaluate", {"js": "fetch('/cookie-probe-after-restart',{cache:'no-store'}); !document.cookie.includes('gf_fixture_cookie')"})
     if status != 200 or cookie_js.get("result") is not True:

@@ -789,13 +789,15 @@ class MainActivity : AppCompatActivity() {
         findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
         val sessionMessage = if (app.engine.sessionStorageWarning())
             "सत्र का सुरक्षित भंडारण उपलब्ध नहीं है; पुरानी फ़ाइलें नहीं हटाई गईं।"
-        else "टैब सूची, शीर्षक और नेविगेशन इसी इंस्टॉल में सुरक्षित किए जाते हैं। कुकी या फ़ॉर्म संग्रहीत नहीं होते।"
+        else "टैब सूची, शीर्षक और नेविगेशन इसी इंस्टॉल में सुरक्षित किए जाते हैं। इस सत्र फ़ाइल में कुकी या फ़ॉर्म नहीं लिखे जाते; WebView अपना वेबसाइट भंडार अलग रखता है।"
+        val cookieMessage = if (app.engine.cookieFlushWarning())
+            "\nWebView का कुकी भंडार सुरक्षित करने का पिछला प्रयास विफल रहा; दोबारा लॉगिन की ज़रूरत हो सकती है।" else ""
         val activityMessage = when {
             app.activityLog.storageWarning() -> "\nगतिविधि का सुरक्षित भंडारण उपलब्ध नहीं; पुरानी फ़ाइलें सुरक्षित रखी गई हैं।"
             app.activityLog.hasLegacyFile() -> "\nपुरानी गतिविधि फ़ाइल अपने आप नहीं मिटाई गई; उसमें पुराना साधारण पाठ हो सकता है।"
             else -> ""
         }
-        sessionInfo.text = sessionMessage + activityMessage
+        sessionInfo.text = sessionMessage + cookieMessage + activityMessage
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -825,6 +827,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         if (::app.isInitialized) {
             app.engine.checkpointSession()
+            app.engine.flushWebViewCookiesAsync()
             app.engine.detachCaptureWindow()
             app.engine.detachContainer()
         }

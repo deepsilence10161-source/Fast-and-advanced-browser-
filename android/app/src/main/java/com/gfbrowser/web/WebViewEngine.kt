@@ -17,6 +17,7 @@ import android.view.Window
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.DownloadListener
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -174,6 +175,24 @@ class WebViewEngine(
     private var sessionKeyUnavailable = false
     private var recoveryOffer: List<RecoveryTab>? = null
     @Volatile private var sessionWriteFailed = false
+    @Volatile private var webViewCookieFlushFailed = false
+    private val cookieFlushMutex = Mutex()
+
+    /**
+     * Ask WebView to flush its own cookie store when the Activity backgrounds.
+     * This does not read, copy, log, export, or put any cookie into our session
+     * snapshots. flush() may block on disk I/O, so never call it on the UI thread.
+     * A process killed before the background task finishes can still lose data.
+     */
+    fun flushWebViewCookiesAsync() {
+        sessionScope.launch {
+            cookieFlushMutex.withLock {
+                webViewCookieFlushFailed = runCatching { CookieManager.getInstance().flush() }.isFailure
+            }
+        }
+    }
+
+    fun cookieFlushWarning(): Boolean = webViewCookieFlushFailed
 
     init {
         sessionScope.launch {
