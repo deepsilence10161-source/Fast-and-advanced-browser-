@@ -33,6 +33,23 @@ import kotlin.random.Random
 class CoreLogicTest {
 
     @Test
+    fun jsonRecursivelySerializesObjectsInsideArrays() {
+        val encoded = Json.objOf(mapOf("tabs" to listOf(
+            mapOf("id" to "main", "active" to true, "history" to listOf(mapOf("url" to "about:blank"))),
+            mapOf("id" to "tab-1", "active" to false, "history" to emptyList<Any>()),
+        ), "nullable" to listOf(null, listOf(mapOf("count" to 3))))).toString()
+        val root = JSONObject(encoded)
+        val tabs = root.getJSONArray("tabs")
+        assertEquals(2, tabs.length())
+        assertEquals("main", tabs.getJSONObject(0).getString("id"))
+        assertTrue(tabs.getJSONObject(0).getBoolean("active"))
+        assertEquals("about:blank", tabs.getJSONObject(0).getJSONArray("history").getJSONObject(0).getString("url"))
+        assertEquals("tab-1", tabs.getJSONObject(1).getString("id"))
+        assertTrue(root.getJSONArray("nullable").isNull(0))
+        assertEquals(3, root.getJSONArray("nullable").getJSONArray(1).getJSONObject(0).getInt("count"))
+    }
+
+    @Test
     fun rateLimiterSlidingWindow() {
         val limiter = RateLimiter(limit = 2, windowSeconds = 10.0)
         assertTrue(limiter.check(0).allowed)

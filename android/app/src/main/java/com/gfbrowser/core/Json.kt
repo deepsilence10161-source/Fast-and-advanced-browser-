@@ -11,23 +11,27 @@ object Json {
         return out
     }
 
-    fun put(out: JSONObject, key: String, value: Any?) {
-        when (value) {
-            null -> out.put(key, JSONObject.NULL)
-            is JSONObject, is JSONArray, is Boolean, is Int, is Long, is Double, is String -> out.put(key, value)
-            is Number -> out.put(key, value.toDouble())
-            is Map<*, *> -> {
-                val nested = JSONObject()
-                for ((nestedKey, nestedValue) in value) put(nested, nestedKey.toString(), nestedValue)
-                out.put(key, nested)
-            }
-            is Iterable<*> -> {
-                val array = JSONArray()
-                for (item in value) array.put(item ?: JSONObject.NULL)
-                out.put(key, array)
-            }
-            else -> out.put(key, value.toString())
+    // Android's JSONArray.put(Object) doesn't reliably wrap Map/List values.
+    // Convert every level explicitly, so arrays of tab maps remain objects on
+    // both Android org.json and the host-JVM org.json test implementation.
+    private fun valueOf(value: Any?): Any = when (value) {
+        null -> JSONObject.NULL
+        is JSONObject, is JSONArray, is Boolean, is Int, is Long, is Double, is String -> value
+        is Number -> value.toDouble()
+        is Map<*, *> -> JSONObject().also { nested ->
+            for ((nestedKey, nestedValue) in value) put(nested, nestedKey.toString(), nestedValue)
         }
+        is Iterable<*> -> JSONArray().also { array ->
+            for (item in value) array.put(valueOf(item))
+        }
+        is Array<*> -> JSONArray().also { array ->
+            for (item in value) array.put(valueOf(item))
+        }
+        else -> value.toString()
+    }
+
+    fun put(out: JSONObject, key: String, value: Any?) {
+        out.put(key, valueOf(value))
     }
 
     fun objOf(source: Map<String, Any?>): JSONObject {

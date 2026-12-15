@@ -455,7 +455,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         body = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>{title}</title></head><body style='font:22px sans-serif;padding:24px;background:#fff;color:#222'>
 <h1>{title}</h1><p>Local browser test page.</p>
-<canvas id='gpu' width='160' height='100' style='width:160px;height:100px'></canvas>
+<canvas id='gpu' width='160' height='100' style='width:160px;height:100px;transform:translateZ(0);will-change:transform'></canvas>
 <script>window.webglReady=false; try {{const c=document.querySelector('#gpu'); const gl=c.getContext('webgl', {{preserveDrawingBuffer:true}}); if(gl) {{gl.clearColor(1,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);window.webglReady=true;}}}} catch(e) {{}}</script>
 <a style='display:block;padding:24px;background:#eee' href='/two'>Open second page</a>
 <p><label>Plain <input id='plain' type='text'></label></p>
@@ -538,6 +538,9 @@ def process_death_session_test(token: str) -> None:
     tap_id("navSettings")
     tap(wait_id("switchGfMode"))
     health_available(False)
+    # Save the Browse section, not Settings, as the activity's visible state.
+    tap_id("navBrowse")
+    wait_url("/history-b")
     adb("shell", "input", "keyevent", "3")  # Home: let Android kill a background process, not a force-stop.
     time.sleep(3)
     old_pid = adb("shell", "pidof", PACKAGE, check=False).strip()
@@ -581,6 +584,8 @@ def process_death_session_test(token: str) -> None:
     tap_id("navSettings")
     tap(wait_id("switchGfMode"))
     health_available(False)
+    tap_id("navBrowse")
+    wait_url("/history-c")
     time.sleep(2)
 
 
@@ -733,7 +738,7 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_
         pixels = list(image.resize((image.width // 2, image.height // 2)).getdata())
         if sum(1 for r, g, b in pixels if r > 180 and g < 90 and b > 160) < 100:
             raise AssertionError("PixelCopy did not capture the visible GPU-colored canvas")
-        passed("PixelCopy चित्र में GPU canvas के रंगीन पिक्सेल मिले")
+        passed("PixelCopy चित्र में GPU-transformed WebGL canvas के रंगीन पिक्सेल मिले")
         status, _ = post_profile(token, "human/scroll", {"kind": "reel", "direction": 1, "seed": 5})
         if status != 200:
             raise AssertionError("Humanized swipe was rejected")

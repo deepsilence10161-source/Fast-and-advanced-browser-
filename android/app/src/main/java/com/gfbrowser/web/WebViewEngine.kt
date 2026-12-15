@@ -1267,10 +1267,12 @@ class WebViewEngine(
     override suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray {
         val tab = onMainResult { activeTab() }
         val frames = ArrayList<Bitmap>()
-        val pageInfo = runCatching {
+        // Visible-viewport captures do not need a JavaScript round trip. Only
+        // full-page stitching needs scroll dimensions and original position.
+        val pageInfo = if (fullPage) runCatching {
             val info = runCatching { JSONObject(decodeJsResult(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})"))?.toString() ?: "{}") }.getOrDefault(JSONObject())
             Triple(info.optDouble("h", 0.0), info.optDouble("innerH", 0.0), info.optDouble("y", 0.0))
-        }.getOrDefault(Triple(0.0, 0.0, 0.0))
+        }.getOrDefault(Triple(0.0, 0.0, 0.0)) else Triple(0.0, 0.0, 0.0)
         var scrolled = false
         try {
             frames += captureView(tab.webView)
