@@ -22,7 +22,7 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.TextUtils
-import android.text.method.TransformationMethod
+import android.text.method.PasswordTransformationMethod
 import android.view.WindowManager
 import android.view.Gravity
 import android.view.KeyEvent
@@ -862,7 +862,14 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-private object HiddenTextTransformation : TransformationMethod {
-    override fun getTransformation(source: CharSequence?, view: View?): CharSequence = "•".repeat(source?.length ?: 0)
+/**
+ * TextView requires a live transformation for Editable sources. Returning a
+ * one-time String snapshot makes the displayed length stale as the user types.
+ * Subclass the platform password method so Android recognizes these as password
+ * fields, but never expose a transient last character or source subsequence.
+ */
+private object HiddenTextTransformation : PasswordTransformationMethod() {
+    override fun getTransformation(source: CharSequence?, view: View?): CharSequence = MaskedTextSequence(source ?: "")
     override fun onFocusChanged(view: View?, sourceText: CharSequence?, focused: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) = Unit
+    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
 }

@@ -34,6 +34,25 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertIn('resource-id="fixture:id/field"', output)
         self.assertIn('focused="true"', output)
 
+    def test_crash_summary_never_contains_exception_message_or_private_data(self):
+        logs = ("FATAL EXCEPTION: main\nProcess: com.gfbrowser.cibench, PID: 123\n"
+                "java.lang.IndexOutOfBoundsException: private-value\n"
+                " at android.graphics.Paint.getRunAdvance(Paint.java:123)\n"
+                " at com.gfbrowser.ui.MainActivity.example(MainActivity.kt:8)\n"
+                "FATAL EXCEPTION: other\nProcess: unrelated.app, PID: 4\n"
+                "java.lang.IllegalStateException: private-value")
+        result = batch.summarize_benchmark_crashes(logs)
+        self.assertEqual([{"type": "java.lang.IndexOutOfBoundsException", "frames": [
+            "android.graphics.Paint.getRunAdvance", "com.gfbrowser.ui.MainActivity.example"]}], result)
+        self.assertNotIn("private-value", json.dumps(result))
+
+    def test_accessibility_field_requires_password_flag_and_only_masked_text(self):
+        self.assertEqual("masked", batch.password_accessibility_mask(ET.Element("node", {"password": "true", "text": "•••"})))
+        self.assertEqual("empty", batch.password_accessibility_mask(ET.Element("node", {"password": "true", "text": ""})))
+        for attributes in ({"password": "false", "text": "••"}, {"password": "true", "text": "not-masked"}):
+            with self.assertRaises(AssertionError):
+                batch.password_accessibility_mask(ET.Element("node", attributes))
+
     def test_keyboard_state_requires_an_explicit_visibility_signal(self):
         self.assertEqual((False, None), batch.parse_keyboard_state("mInputShown=false"))
         self.assertEqual((True, True), batch.parse_keyboard_state("mInputShown=true mIsInputViewShown=true"))
@@ -55,7 +74,7 @@ class RelayBatchMathTest(unittest.TestCase):
         batch.STAGES.clear()
         with patch.object(batch.ui, "scroll_settings_to", side_effect=lambda name: calls.append("scroll") or object()), \
              patch.object(batch.ui, "tap", side_effect=lambda node: calls.append("tap")), \
-             patch.object(batch.ui, "wait_for", side_effect=lambda *args: calls.append("wait")), \
+             patch.object(batch.ui, "wait_for", side_effect=lambda *args: calls.append("wait") or ET.Element("node", {"password": "true", "text": "••"})), \
              patch.object(batch.ui, "adb", side_effect=fake_adb), \
              patch.object(batch, "keyboard_state", side_effect=keyboard_states), \
              patch.object(batch.ui, "wait_id", side_effect=lambda *args: calls.append("root")):
@@ -69,15 +88,15 @@ class RelayBatchMathTest(unittest.TestCase):
 
     def test_settings_hidden_keyboard_never_navigates_back(self):
         calls = self.exercise_settings_input([(False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "root"], calls)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "root"], calls)
 
     def test_settings_visible_keyboard_is_dismissed_with_escape_only(self):
         calls = self.exercise_settings_input([(True, True), (False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "key:111", "root"], calls)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111", "root"], calls)
 
     def test_settings_contradictory_visibility_does_not_count_as_hidden(self):
         calls = self.exercise_settings_input([(False, True), (False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "key:111", "root"], calls)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111", "root"], calls)
 
     def test_settings_unknown_keyboard_state_fails_without_key_event(self):
         calls = self.exercise_settings_input([AssertionError("unknown")], expected_error=AssertionError)
@@ -88,7 +107,7 @@ class RelayBatchMathTest(unittest.TestCase):
         # already beyond it. No real sleep or UI retry is needed in this unit test.
         with patch.object(batch.time, "monotonic", side_effect=[10.0, 15.0]):
             calls = self.exercise_settings_input([(True, True)], expected_error=AssertionError)
-        self.assertEqual(["scroll", "tap", "wait", "type", "key:111"], calls)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111"], calls)
 
     def test_missing_or_negative_timing_cannot_be_reported_as_a_pass(self):
         with self.assertRaises(AssertionError):

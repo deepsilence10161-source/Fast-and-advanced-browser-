@@ -102,6 +102,16 @@ def keyboard_state() -> tuple[bool, bool | None]:
     return parse_keyboard_state(ui.adb("shell", "dumpsys", "input_method", timeout=20))
 
 
+def password_accessibility_mask(node: ET.Element) -> str:
+    """Inspect an ephemeral field only in memory; do not record its contents."""
+    if node.get("password") != "true":
+        raise AssertionError("Sensitive test field was not marked as a password")
+    shown = node.get("text") or ""
+    if any(char not in "•●*" for char in shown):
+        raise AssertionError("Sensitive test field accessibility text was not fully masked")
+    return "masked" if shown else "empty"
+
+
 def enter_settings_text(field_id: str, text: str) -> None:
     """Enter only an ephemeral fixture value; hide the IME before scrolling again."""
     stage = {"field": field_id, "input_finished": False}
@@ -116,6 +126,10 @@ def enter_settings_text(field_id: str, text: str) -> None:
     stage.update({"process_alive": alive, "keyboard_shown": shown, "keyboard_view_shown": view_shown})
     if not alive:
         raise AssertionError("Benchmark app process stopped while entering settings")
+    entered = ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, field_id)) is not None and n.get("focused") == "true" else None),
+                          "entered sensitive settings field", 25)
+    stage["accessibility_password_flag"] = entered.get("password") == "true"
+    stage["accessibility_mask"] = password_accessibility_mask(entered)
     if shown or view_shown is True:
         # ESC is non-navigating on this native Settings screen. Never use Back:
         # IME visibility can change between sampling and a key event.
@@ -129,6 +143,18 @@ def enter_settings_text(field_id: str, text: str) -> None:
         if shown or view_shown is True:
             raise AssertionError("The test keyboard remained visible; settings navigation is inconclusive")
     ui.wait_id("settingsRoot", 25)
+
+
+def summarize_benchmark_crashes(logs: str) -> list[dict]:
+    """Exception/Android frame names only, never messages or logcat payloads."""
+    result = []
+    for block in logs.split("FATAL EXCEPTION")[1:]:
+        if "Process: " + PACKAGE + "," not in block:
+            continue
+        exception = re.search(r"\b((?:java|javax|android|kotlin)\.[A-Za-z0-9_.$]+(?:Exception|Error))(?::|\s|$)", block)
+        frames = re.findall(r"\bat ((?:android|java|kotlin|com\.gfbrowser)\.[A-Za-z0-9_.$]+)\(", block)
+        result.append({"type": exception.group(1) if exception else "unknown", "frames": frames[:8]})
+    return result
 
 
 def sanitized_hierarchy(tree: ET.Element) -> ET.Element:
@@ -351,8 +377,9 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         (RESULTS / "relay-failure.txt").write_text("Relay check failed: " + type(error).__name__ + "\n", encoding="utf-8")
         try:
             logs = ui.adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30, check=False)
-            fatal_count = sum("Process: " + PACKAGE + "," in block for block in logs.split("FATAL EXCEPTION")[1:])
-            control = {"stages": STAGES, "benchmark_app_fatal_count": fatal_count,
+            crashes = summarize_benchmark_crashes(logs)
+            control = {"stages": STAGES, "benchmark_app_fatal_count": len(crashes),
+                       "benchmark_crashes": crashes,
                        "benchmark_process_alive": bool(ui.adb("shell", "pidof", PACKAGE, check=False).strip())}
             (RESULTS / "relay-failure-control.json").write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
         except Exception:
