@@ -69,10 +69,10 @@ class GfModeService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "GF Mode",
+                "GF मोड",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Shown while GF Mode agent channels are active."
+                description = "GF मोड के सक्रिय रहने पर यह सूचना दिखाई देती है।"
                 setShowBadge(false)
             }
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
@@ -109,13 +109,13 @@ class GfModeService : Service() {
         )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_gf)
-            .setContentTitle("GF Mode active")
-            .setContentText(latest ?: "Relay: $relay · 127.0.0.1:8787")
+            .setContentTitle("GF मोड चालू है")
+            .setContentText(latest ?: "रिले: $relay · 127.0.0.1:8787")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .addAction(0, "Pause GF", pause)
-            .addAction(0, "Setup", setup)
+            .addAction(0, "GF रोकें", pause)
+            .addAction(0, "तैयारी", setup)
         return builder.build()
     }
 

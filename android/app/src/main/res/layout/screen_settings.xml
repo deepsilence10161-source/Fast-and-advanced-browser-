@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/settingsRoot"
+    android:layout_width="match_parent"
+    android:layout_height="0dp"
+    android:layout_weight="1"
+    android:background="@color/gf_bg"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:scrollbars="none"
+    android:visibility="gone">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingStart="20dp" android:paddingTop="24dp" android:paddingEnd="20dp" android:paddingBottom="30dp">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:letterSpacing="0.10" android:text="YOUR SPACE" android:textColor="@color/gf_pink" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:text="सेटिंग्स" android:textColor="@color/gf_text" android:textSize="28sp" android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_marginBottom="22dp" android:text="अपनी पसंद के अनुसार नियंत्रण रखें।" android:textColor="@color/gf_text_muted" android:textSize="14sp" />
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="GF मोड" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/switchGfMode" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="56dp" android:text="एजेंट नियंत्रण" android:textColor="@color/gf_text" android:textSize="15sp" />
+            <TextView android:id="@+id/gfModeHint" android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="बंद रहने पर लोकल कनेक्शन और रिले बंद रहते हैं। चालू करने पर सूचना दिखाई जाती है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="एजेंट कनेक्शन" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:id="@+id/connectInfo" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:text="लोकल कनेक्शन: बंद" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnCopyToken" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp" android:text="मुख्य टोकन कॉपी करें" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnIssueToken" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="केवल-पढ़ने वाला टोकन बनाएँ" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnViewTokens" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="बनाए गए टोकन देखें" />
+            <TextView android:id="@+id/tokenOutput" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:fontFamily="monospace" android:lineSpacingExtra="3dp" android:textColor="@color/gf_text_muted" android:textIsSelectable="true" android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="रिले कनेक्शन" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:text="वैकल्पिक · केवल सुरक्षित WSS पता" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <EditText android:id="@+id/relayUrlInput" style="@style/GfEditText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp" android:contentDescription="रिले का WSS पता" android:hint="wss://relay.example/device" android:imeOptions="actionNext" android:inputType="textUri" />
+            <EditText android:id="@+id/relayKeyInput" style="@style/GfEditText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:contentDescription="रिले की गुप्त कुंजी" android:hint="HMAC गुप्त कुंजी" android:imeOptions="actionDone" android:importantForAutofill="no" android:inputType="textPassword" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnSaveRelay" style="@style/GfPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="रिले सेटिंग्स सहेजें" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="एन्क्रिप्टेड संग्रह" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:lineSpacingExtra="3dp" android:text="प्रयोगात्मक: संग्रह की जाँच होती है; लॉगिन और ब्राउज़र सत्र की वापसी अभी सत्यापित नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnBackupNow" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="एन्क्रिप्टेड संग्रह बनाएँ" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnRestoreBackup" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="नवीनतम संग्रह की जाँच करें" />
+            <TextView android:id="@+id/backupInfo" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="फ़ोन की तैयारी" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:text="बैटरी और पृष्ठभूमि विकल्प देखें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnSetupChecklist" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="तैयारी की सूची खोलें" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnNativeBrowserSettings" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:text="ऐप की जानकारी खोलें" />
+        </LinearLayout>
+        <TextView android:id="@+id/versionText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="center" android:text="GF Browser · 1.1" android:textColor="@color/gf_text_muted" android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>

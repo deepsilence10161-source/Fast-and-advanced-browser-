@@ -19,6 +19,7 @@ class SetupActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_setup)
+        applyGfWindowInsets(findViewById(R.id.setupRoot))
         findViewById<Button>(R.id.setupBattery).setOnClickListener {
             openSafe(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
@@ -42,14 +43,14 @@ class SetupActivity : AppCompatActivity() {
             }
         }
         findViewById<Button>(R.id.setupRecents).setOnClickListener {
-            Toast.makeText(this, "Recents me app card ko downar karke 🔒 lock karo", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "हाल के ऐप्स खोलें और यदि विकल्प मिले तो इस ऐप को लॉक करें।", Toast.LENGTH_LONG).show()
         }
         findViewById<Button>(R.id.setupDone).setOnClickListener { finish() }
     }
 
     private fun openSafe(intent: Intent) {
         runCatching { startActivity(intent) }.onFailure {
-            Toast.makeText(this, "Ye settings page is device par available nahi hai", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "यह सेटिंग इस फ़ोन पर उपलब्ध नहीं है।", Toast.LENGTH_SHORT).show()
         }
     }
 }

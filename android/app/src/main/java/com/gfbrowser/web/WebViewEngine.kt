@@ -60,7 +60,47 @@ class WebViewEngine(
         var title: String = "",
         var url: String = "about:blank",
         var lastUsedMs: Long = System.currentTimeMillis(),
+        var loading: Boolean = false,
+        var progress: Int = 100,
     )
+
+    /** Small main-thread snapshot for the native browser chrome. */
+    data class BrowserUiState(
+        val url: String,
+        val title: String,
+        val tabCount: Int,
+        val canGoBack: Boolean,
+        val canGoForward: Boolean,
+        val loading: Boolean,
+        val progress: Int,
+    )
+
+    private var browserUiObserver: (() -> Unit)? = null
+
+    fun setBrowserUiObserver(observer: (() -> Unit)?) {
+        browserUiObserver = observer
+        observer?.invoke()
+    }
+
+    fun clearBrowserUiObserver(observer: () -> Unit) {
+        if (browserUiObserver === observer) browserUiObserver = null
+    }
+
+    fun browserUiState(): BrowserUiState {
+        check(Looper.myLooper() == Looper.getMainLooper()) { "Browser UI must be read on the main thread" }
+        val tab = tabs[activeTabId]
+        return BrowserUiState(
+            url = tab?.url ?: "about:blank",
+            title = tab?.title ?: "",
+            tabCount = tabs.size.coerceAtLeast(1),
+            canGoBack = tab?.webView?.canGoBack() ?: false,
+            canGoForward = tab?.webView?.canGoForward() ?: false,
+            loading = tab?.loading ?: false,
+            progress = tab?.progress ?: 100,
+        )
+    }
+
+    private fun notifyBrowserUiChanged() { browserUiObserver?.invoke() }
 
     private val main = Handler(Looper.getMainLooper())
     private val tabs = LinkedHashMap<String, Tab>()
@@ -92,7 +132,7 @@ class WebViewEngine(
     fun attachContainer(frame: FrameLayout) {
         container = frame
         if (tabs.isEmpty()) {
-            createTabInternal("main", "https://www.google.com", "main", loadImmediately = false)
+            createTabInternal("main", "about:blank", "main", loadImmediately = true)
         }
         for ((id, tab) in tabs.toList()) {
             val parent = tab.webView.parent as? ViewGroup
@@ -116,19 +156,32 @@ class WebViewEngine(
     }
 
     private fun ensureActiveTabAttached() {
-        val frame = container ?: return
         val tab = tabs[activeTabId] ?: return
-        if (tab.webView.parent !== frame) {
-            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
-            frame.addView(
-                tab.webView,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                ),
-            )
+        state.url = tab.url
+        state.title = tab.title
+        state.tabCount = tabs.size
+        val frame = container
+        if (frame != null) {
+            // A previously visible WebView must not cover the tab just selected.
+            tabs.forEach { (id, item) ->
+                if (item.webView.parent === frame) {
+                    item.webView.visibility = if (id == activeTabId) View.VISIBLE else View.GONE
+                }
+            }
+            if (tab.webView.parent !== frame) {
+                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                frame.addView(
+                    tab.webView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                    ),
+                )
+            }
+            tab.webView.visibility = View.VISIBLE
+            tab.webView.bringToFront()
         }
-        tab.webView.visibility = View.VISIBLE
+        notifyBrowserUiChanged()
     }
 
     private fun createTabInternal(id: String, url: String, name: String?, loadImmediately: Boolean): Tab {
@@ -188,12 +241,20 @@ class WebViewEngine(
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 val tab = tabs[tabId] ?: return
                 tab.url = url
-                if (tabId == activeTabId) state.url = url
+                tab.loading = true
+                tab.progress = 0
+                if (tabId == activeTabId) {
+                    state.url = url
+                    notifyBrowserUiChanged()
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 val tab = tabs[tabId] ?: return
                 tab.url = url
+                tab.loading = false
+                tab.progress = 100
+                if (tabId == activeTabId) notifyBrowserUiChanged()
                 view.evaluateJavascript("document.title") { title ->
                     val clean = title?.trim('"') ?: ""
                     tab.title = clean
@@ -201,6 +262,7 @@ class WebViewEngine(
                         state.url = url
                         state.title = clean
                         state.tabCount = tabs.size
+                        notifyBrowserUiChanged()
                     }
                 }
                 view.evaluateJavascript(
@@ -225,6 +287,22 @@ class WebViewEngine(
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                val tab = tabs[tabId] ?: return
+                tab.progress = newProgress.coerceIn(0, 100)
+                tab.loading = newProgress < 100
+                if (tabId == activeTabId) notifyBrowserUiChanged()
+            }
+
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                val tab = tabs[tabId] ?: return
+                tab.title = title.orEmpty()
+                if (tabId == activeTabId) {
+                    state.title = tab.title
+                    notifyBrowserUiChanged()
+                }
+            }
+
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
                 consoleLog.addLast(
                     mapOf(
@@ -396,7 +474,11 @@ class WebViewEngine(
 
     override suspend fun stop(): Map<String, Any?> {
         val tab = onMainResult { activeTab() }
-        onMain { tab.webView.stopLoading() }
+        onMain {
+            tab.webView.stopLoading()
+            tab.loading = false
+            if (tab.id == activeTabId) notifyBrowserUiChanged()
+        }
         return currentPageInfo(false)
     }
 
@@ -836,13 +918,12 @@ class WebViewEngine(
     override suspend fun openTab(url: String, name: String?): Map<String, Any?> {
         return onMainResult {
             val id = newTabId()
-            val tab = createTabInternal(id, "about:blank", name, loadImmediately = false)
-            if (url != "about:blank") tab.webView.loadUrl(url)
-            tab.url = url
-            tab.title = name ?: "New tab"
+            val tab = createTabInternal(id, url, name, loadImmediately = false)
+            tab.title = name ?: ""
             activeTabId = id
             state.tabCount = tabs.size
             ensureActiveTabAttached()
+            if (url != "about:blank") tab.webView.loadUrl(url)
             linkedMapOf("id" to id, "name" to name, "url" to url, "title" to tab.title, "active" to true)
         }
     }

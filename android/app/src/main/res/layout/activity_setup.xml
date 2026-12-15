@@ -1,95 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/setupRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/gf_bg">
+    android:background="@color/gf_bg"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:scrollbars="none">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:paddingStart="20dp" android:paddingTop="24dp" android:paddingEnd="20dp" android:paddingBottom="32dp">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:letterSpacing="0.10" android:text="COLOROS" android:textColor="@color/gf_pink" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:text="फ़ोन की तैयारी" android:textColor="@color/gf_text" android:textSize="28sp" android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="5dp" android:layout_marginBottom="22dp" android:lineSpacingExtra="3dp" android:text="पृष्ठभूमि में GF मोड के लिए ये विकल्प जाँचें। नाम फ़ोन के अनुसार बदल सकते हैं; लगातार चलना सुनिश्चित नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="14sp" />
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="16dp">
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="GF Browser ko zinda rakhne ke liye 4 cheezein"
-            android:textColor="@color/gf_pink"
-            android:textSize="18sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="ColorOS 15 background me apps ko aggressively kill karta hai. Ye 4 settings ek baar kar lo — phir GF Mode 24×7 chalega."
-            android:textColor="@color/gf_text_muted"
-            android:textSize="13sp" />
-
-        <TextView
-            style="@style/GfSectionTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="1 · Battery → Unrestricted" />
-
-        <Button
-            android:id="@+id/setupBattery"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_pill"
-            android:text="Open battery optimization settings"
-            android:textColor="@color/gf_text" />
-
-        <TextView
-            style="@style/GfSectionTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="2 · Autostart ON" />
-
-        <Button
-            android:id="@+id/setupAutoStart"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_pill"
-            android:text="Open autostart settings"
-            android:textColor="@color/gf_text" />
-
-        <TextView
-            style="@style/GfSectionTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="3 · Don't optimize (app info)" />
-
-        <Button
-            android:id="@+id/setupAppInfo"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_pill"
-            android:text="Open app info"
-            android:textColor="@color/gf_text" />
-
-        <TextView
-            style="@style/GfSectionTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="4 · Recents me lock karo" />
-
-        <Button
-            android:id="@+id/setupRecents"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:background="@drawable/bg_pill"
-            android:text="How to lock in recents"
-            android:textColor="@color/gf_text" />
-
-        <Button
-            android:id="@+id/setupDone"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="18dp"
-            android:background="@drawable/bg_pink_button"
-            android:text="Done — browser kholo"
-            android:textColor="@color/gf_white"
-            android:textStyle="bold" />
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="01  ·  बैटरी प्रतिबंध" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="ऐप के लिए बैटरी अनुकूलन की सेटिंग देखें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/setupBattery" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="बैटरी सेटिंग्स खोलें" />
+        </LinearLayout>
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="02  ·  अपने-आप शुरू होना" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="यदि उपलब्ध हो, ऐप को अपने-आप शुरू होने की अनुमति दें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/setupAutoStart" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="प्रारंभ सेटिंग्स खोलें" />
+        </LinearLayout>
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="03  ·  ऐप की जानकारी" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="ऐप की पृष्ठभूमि और सूचना अनुमतियाँ जाँचें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/setupAppInfo" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="ऐप की जानकारी खोलें" />
+        </LinearLayout>
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="04  ·  हाल के ऐप्स में लॉक" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="यदि आपके फ़ोन में विकल्प हो तो ऐप को हाल की सूची में लॉक करें।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/setupRecents" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="तरीका देखें" />
+        </LinearLayout>
+        <com.google.android.material.button.MaterialButton android:id="@+id/setupDone" style="@style/GfPrimaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="वापस जाएँ" />
     </LinearLayout>
 </ScrollView>

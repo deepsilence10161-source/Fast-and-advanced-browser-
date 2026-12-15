@@ -214,7 +214,7 @@ class CoreLogicTest {
         val state = AgentState(gfMode = true, batteryPercent = 77, ramUsedMb = 300, tabCount = 3)
         val out = layer(state = state).dispatch("GET", "/health", emptyMap(), null, null)
         assertEquals("ok", out["status"])
-        assertEquals("1.0-mvp", out["app_version"])
+        assertEquals("1.1-ui", out["app_version"])
         assertEquals("webview-cdp", out["engine"])
         assertEquals(77, out["battery_percent"])
         assertEquals(300, out["ram_used_mb"])

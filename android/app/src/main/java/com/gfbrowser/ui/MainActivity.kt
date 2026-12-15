@@ -1,35 +1,46 @@
 package com.gfbrowser.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
-import android.app.ActivityManager
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
-import android.util.Base64
+import android.os.PersistableBundle
+import android.provider.Settings
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.gfbrowser.GfApp
 import com.gfbrowser.R
 import com.gfbrowser.core.AbbBackup
@@ -37,6 +48,9 @@ import com.gfbrowser.core.ActivityEvent
 import com.gfbrowser.core.ActivityKinds
 import com.gfbrowser.core.UrlPolicy
 import com.gfbrowser.service.GfModeService
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -53,10 +67,17 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webContainer: FrameLayout
     private lateinit var browserRoot: View
+    private lateinit var homePage: ScrollView
     private lateinit var activityRoot: ScrollView
     private lateinit var settingsRoot: ScrollView
+    private lateinit var navBar: View
     private lateinit var urlInput: EditText
     private lateinit var tabCountView: TextView
+    private lateinit var pageProgress: ProgressBar
+    private lateinit var btnBack: ImageButton
+    private lateinit var btnForward: ImageButton
+    private lateinit var btnRefresh: ImageButton
+    private lateinit var btnTabs: ImageButton
     private lateinit var stateTitle: TextView
     private lateinit var stateMeta: TextView
     private lateinit var recapText: TextView
@@ -70,19 +91,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var relayKeyInput: EditText
     private lateinit var backupInfo: TextView
     private lateinit var btnPauseGf: Button
-    private lateinit var navBrowse: Button
-    private lateinit var navActivity: Button
-    private lateinit var navSettings: Button
+    private lateinit var navBrowse: TextView
+    private lateinit var navActivity: TextView
+    private lateinit var navSettings: TextView
 
     private var currentFilter: String? = null
     private var currentTab: Int = 0
+    private val browserUiObserver: () -> Unit = { syncBrowserChrome() }
     private val activityListener: (ActivityEvent) -> Unit = {
         handler.post {
             if (currentTab == 1) renderFeed()
             refreshStateCard()
         }
     }
-
     private val uiTick = object : Runnable {
         override fun run() {
             refreshStateCard()
@@ -96,24 +117,35 @@ class MainActivity : AppCompatActivity() {
         app = application as GfApp
         setContentView(R.layout.activity_main)
         bindViews()
-        app.engine.attachContainer(webContainer)
+        applyGfWindowInsets(findViewById(R.id.mainRoot)) { keyboardVisible ->
+            navBar.visibility = if (keyboardVisible) View.GONE else View.VISIBLE
+        }
         wireBrowser()
         wireActivityPanel()
         wireSettings()
+        app.engine.attachContainer(webContainer)
+        app.engine.setBrowserUiObserver(browserUiObserver)
         app.activityLog.addListener(activityListener)
-        showTab(0)
+        currentFilter = savedInstanceState?.getString("filter")
+        showTab(savedInstanceState?.getInt("section", 0) ?: 0)
         refreshStateCard()
         handler.post(uiTick)
-        maybeAskNotificationPermission()
     }
 
     private fun bindViews() {
         webContainer = findViewById(R.id.webContainer)
         browserRoot = findViewById(R.id.browserRoot)
+        homePage = findViewById(R.id.homePage)
         activityRoot = findViewById(R.id.activityRoot)
         settingsRoot = findViewById(R.id.settingsRoot)
+        navBar = findViewById(R.id.navBar)
         urlInput = findViewById(R.id.urlInput)
         tabCountView = findViewById(R.id.tabCount)
+        pageProgress = findViewById(R.id.pageProgress)
+        btnBack = findViewById(R.id.btnBack)
+        btnForward = findViewById(R.id.btnForward)
+        btnRefresh = findViewById(R.id.btnRefresh)
+        btnTabs = findViewById(R.id.btnTabs)
         stateTitle = findViewById(R.id.stateTitle)
         stateMeta = findViewById(R.id.stateMeta)
         recapText = findViewById(R.id.recapText)
@@ -132,7 +164,7 @@ class MainActivity : AppCompatActivity() {
         navSettings = findViewById(R.id.navSettings)
     }
 
-    // ---------------- browser ----------------
+    // ---------------- Browser ----------------
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun wireBrowser() {
@@ -142,200 +174,349 @@ class MainActivity : AppCompatActivity() {
                 true
             } else false
         }
-        findViewById<ImageButton>(R.id.btnBack).setOnClickListener {
-            scope.launch { runCatching { app.engine.back() } }
+        urlInput.setOnFocusChangeListener { _, focused -> if (!focused) syncBrowserChrome() }
+        findViewById<View>(R.id.homeSearch).setOnClickListener {
+            urlInput.requestFocus()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(urlInput, InputMethodManager.SHOW_IMPLICIT)
         }
-        findViewById<ImageButton>(R.id.btnForward).setOnClickListener {
-            scope.launch { runCatching { app.engine.forward() } }
+        val shortcuts = mapOf(
+            R.id.shortcutInstagram to "https://m.instagram.com/",
+            R.id.shortcutYoutube to "https://m.youtube.com/",
+            R.id.shortcutGoogle to "https://www.google.com/",
+            R.id.shortcutMail to "https://mail.google.com/",
+        )
+        shortcuts.forEach { (id, url) -> findViewById<View>(id).setOnClickListener { loadUrl(url) } }
+        findViewById<View>(R.id.homeActivity).setOnClickListener { showTab(1) }
+        btnBack.setOnClickListener { scope.launch { runCatching { app.engine.back() } } }
+        btnForward.setOnClickListener { scope.launch { runCatching { app.engine.forward() } } }
+        btnRefresh.setOnClickListener {
+            scope.launch {
+                runCatching {
+                    if (app.engine.browserUiState().loading) app.engine.stop() else app.engine.reload()
+                }.onFailure { toast("पृष्ठ फिर से नहीं खुल सका।") }
+            }
         }
-        findViewById<ImageButton>(R.id.btnRefresh).setOnClickListener {
-            scope.launch { runCatching { app.engine.reload() } }
-        }
-        findViewById<ImageButton>(R.id.btnTabs).setOnClickListener { showTabSwitcher() }
-        tabCountView.setOnClickListener { showTabSwitcher() }
+        btnTabs.setOnClickListener { showTabSwitcher() }
     }
 
     private fun navigateFromBar() {
         val raw = urlInput.text.toString().trim()
         if (raw.isEmpty()) return
-        val url = UrlPolicy.normalizeInput(raw) ?: return
-        scope.launch {
-            runCatching {
-                app.engine.goto(url, "load", 30_000)
-                syncTabUi()
-            }.onFailure { toast("Load failed: ${it.message?.take(80)}") }
+        val url = UrlPolicy.normalizeInput(raw)
+        if (url == null || !UrlPolicy.isWebUrl(url)) {
+            urlInput.error = "मान्य वेब पता या खोज लिखें"
+            return
         }
-        urlInput.clearFocus()
-        hideKeyboard()
+        loadUrl(url)
     }
 
-    private fun syncTabUi() {
+    private fun loadUrl(url: String) {
+        hideKeyboard()
+        urlInput.clearFocus()
+        showTab(0)
         scope.launch {
-            val tabs = runCatching { app.engine.listTabs() }.getOrNull() ?: return@launch
-            tabCountView.text = tabs.size.toString()
-            if (app.state.url != "about:blank") urlInput.setText(app.state.url)
+            runCatching { app.engine.goto(url, "load", 30_000) }
+                .onFailure { toast("पृष्ठ नहीं खुल सका। पता और नेटवर्क जाँचें।") }
         }
+    }
+
+    private fun syncBrowserChrome() {
+        if (!::app.isInitialized || !::urlInput.isInitialized) return
+        val state = app.engine.browserUiState()
+        val isHome = state.url.isBlank() || state.url == "about:blank"
+        homePage.visibility = if (isHome) View.VISIBLE else View.GONE
+        if (!urlInput.hasFocus()) {
+            val text = if (isHome) "" else state.url
+            if (urlInput.text.toString() != text) urlInput.setText(text)
+        }
+        tabCountView.text = if (state.tabCount > 99) "99+" else state.tabCount.toString()
+        btnTabs.contentDescription = "${state.tabCount} खुले टैब देखें"
+        btnBack.isEnabled = currentTab == 0 && state.canGoBack
+        btnForward.isEnabled = currentTab == 0 && state.canGoForward
+        btnBack.alpha = if (btnBack.isEnabled) 1f else 0.38f
+        btnForward.alpha = if (btnForward.isEnabled) 1f else 0.38f
+        pageProgress.visibility = if (state.loading && !isHome) View.VISIBLE else View.INVISIBLE
+        pageProgress.progress = state.progress
+        btnRefresh.setImageResource(if (state.loading && !isHome) R.drawable.ic_close else R.drawable.ic_refresh)
+        btnRefresh.contentDescription = getString(if (state.loading && !isHome) R.string.stop_description else R.string.refresh_description)
     }
 
     private fun showTabSwitcher() {
         scope.launch {
-            val tabs = runCatching { app.engine.listTabs() }.getOrNull() ?: return@launch
-            val labels = tabs.map { "${if (it["active"] == true) "● " else ""}${it["title"] ?: "Tab"} — ${(it["url"] as? String ?: "").take(40)}" }
-            val builder = AlertDialog.Builder(this@MainActivity)
-                .setTitle("Tabs (${tabs.size})")
-                .setItems(labels.toTypedArray()) { _, index ->
-                    val id = tabs[index]["id"] as String
-                    scope.launch { app.engine.focusTab(id); syncTabUi() }
+            val tabs = runCatching { app.engine.listTabs() }.getOrElse {
+                toast("टैब नहीं खुल सके।")
+                return@launch
+            }
+            val sheet = layoutInflater.inflate(R.layout.sheet_tabs, null)
+            val dialog = BottomSheetDialog(this@MainActivity)
+            dialog.setContentView(sheet)
+            ViewCompat.setOnApplyWindowInsetsListener(sheet) { view, insets ->
+                val bottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, dp(24) + bottom)
+                insets
+            }
+            sheet.findViewById<TextView>(R.id.tabsSheetTitle).text = "आपके टैब · ${tabs.size}"
+            val list = sheet.findViewById<LinearLayout>(R.id.tabList)
+            for (tab in tabs) {
+                val id = tab["id"] as? String ?: continue
+                val active = tab["active"] == true
+                val title = (tab["title"] as? String).orEmpty().let { if (it.isBlank() || it == "New tab") "नया टैब" else it }
+                val url = (tab["url"] as? String).orEmpty().let { if (it == "about:blank") "मुखपृष्ठ" else it }
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(76)
+                    setPadding(dp(15), dp(8), dp(4), dp(8))
+                    setBackgroundResource(R.drawable.bg_url_bar)
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
                 }
-                .setPositiveButton("New tab") { _, _ ->
-                    scope.launch { app.engine.openTab("about:blank", null); syncTabUi() }
+                val labels = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    contentDescription = "$title, $url${if (active) ", वर्तमान टैब" else ""}"
+                    minimumHeight = dp(56)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setOnClickListener {
+                        dialog.dismiss()
+                        scope.launch { runCatching { app.engine.focusTab(id) }.onFailure { toast("टैब नहीं खुल सका।") } }
+                    }
                 }
-            val current = tabs.firstOrNull { it["active"] == true }
-            if (current != null && tabs.size > 1) {
-                builder.setNeutralButton("Close this tab") { _, _ ->
-                    scope.launch { app.engine.closeTab(current["id"] as String); syncTabUi() }
+                labels.addView(TextView(this@MainActivity).apply {
+                    text = if (active) "●  $title" else title
+                    textSize = 15f
+                    setTextColor(getColor(if (active) R.color.gf_pink else R.color.gf_text))
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+                labels.addView(TextView(this@MainActivity).apply {
+                    text = url
+                    textSize = 12f
+                    setTextColor(getColor(R.color.gf_text_muted))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                })
+                row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(ImageButton(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                    setImageResource(R.drawable.ic_close)
+                    setColorFilter(getColor(R.color.gf_text_muted))
+                    setPadding(dp(14), dp(14), dp(14), dp(14))
+                    background = ContextCompat.getDrawable(this@MainActivity, android.R.drawable.list_selector_background)
+                    contentDescription = "$title बंद करें"
+                    setOnClickListener {
+                        dialog.dismiss()
+                        scope.launch {
+                            runCatching { app.engine.closeTab(id) }.onFailure { toast("टैब बंद नहीं हो सका।") }
+                            showTabSwitcher()
+                        }
+                    }
+                })
+                list.addView(row)
+            }
+            sheet.findViewById<ScrollView>(R.id.tabListScroll).apply {
+                layoutParams = layoutParams.apply {
+                    height = minOf(dp((tabs.size * 84).coerceAtLeast(84)), (resources.displayMetrics.heightPixels * 0.45f).toInt())
                 }
             }
-            builder.setNegativeButton("Close", null).show()
+            sheet.findViewById<Button>(R.id.btnNewTab).setOnClickListener {
+                dialog.dismiss()
+                scope.launch {
+                    runCatching { app.engine.openTab("about:blank", null) }
+                        .onFailure { toast("नया टैब नहीं खुल सका।") }
+                }
+            }
+            dialog.setOnShowListener {
+                dialog.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)?.let { bottom ->
+                    bottom.setBackgroundResource(R.drawable.bg_sheet)
+                    BottomSheetBehavior.from(bottom).state = BottomSheetBehavior.STATE_EXPANDED
+                }
+            }
+            dialog.show()
         }
     }
 
-    // ---------------- GF Activity panel ----------------
+    // ---------------- Activity panel ----------------
 
     private fun wireActivityPanel() {
         btnPauseGf.setOnClickListener {
-            app.layer.setPaused(true)
-            renderFeed()
+            if (!app.state.gfMode) return@setOnClickListener
+            app.layer.setPaused(!app.state.paused)
             refreshStateCard()
-            toast("GF paused by you — agent commands halted")
-        }
-        findViewById<Button>(R.id.btnGfOff).setOnClickListener {
-            setGfMode(false)
-        }
-        findViewById<Button>(R.id.btnClearLog).setOnClickListener {
-            app.activityLog.clear()
             renderFeed()
-            toast("Today's log cleared")
+            toast(if (app.state.paused) "GF को रोक दिया गया है।" else "GF फिर चालू है।")
         }
-        val filterButtons = mapOf(
+        findViewById<Button>(R.id.btnGfOff).setOnClickListener { setGfMode(false) }
+        findViewById<Button>(R.id.btnClearLog).setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("गतिविधि सूची साफ़ करें?")
+                .setMessage("सहेजी गई गतिविधि सूची हट जाएगी।")
+                .setPositiveButton("साफ़ करें") { _, _ ->
+                    app.activityLog.clear()
+                    renderFeed()
+                    refreshStateCard()
+                    toast("गतिविधि सूची साफ़ हो गई।")
+                }
+                .setNegativeButton("रहने दें", null)
+                .show()
+        }
+        val filters = mapOf(
             R.id.filterAll to null,
             R.id.filterNav to ActivityKinds.NAVIGATION,
             R.id.filterMedia to ActivityKinds.MEDIA,
             R.id.filterErrors to ActivityKinds.ERROR,
         )
-        for ((id, kind) in filterButtons) {
+        filters.forEach { (id, kind) ->
             findViewById<Button>(id).setOnClickListener {
                 currentFilter = kind
                 renderFeed()
             }
         }
-        navBrowse.setOnClickListener { showTab(0) }
+        navBrowse.setOnClickListener {
+            if (currentTab != 0) showTab(0)
+            else if (app.engine.browserUiState().url != "about:blank") loadUrl("about:blank")
+            else homePage.smoothScrollTo(0, 0)
+        }
         navActivity.setOnClickListener { showTab(1) }
         navSettings.setOnClickListener { showTab(2) }
     }
 
     private fun showTab(index: Int) {
-        currentTab = index
-        browserRoot.visibility = if (index == 0) View.VISIBLE else View.GONE
-        activityRoot.visibility = if (index == 1) View.VISIBLE else View.GONE
-        settingsRoot.visibility = if (index == 2) View.VISIBLE else View.GONE
-        navBrowse.setTextColor(getColor(if (index == 0) R.color.gf_pink else R.color.gf_text_muted))
-        navActivity.setTextColor(getColor(if (index == 1) R.color.gf_pink else R.color.gf_text_muted))
-        navSettings.setTextColor(getColor(if (index == 2) R.color.gf_pink else R.color.gf_text_muted))
-        if (index == 1) {
-            renderFeed()
-            refreshStateCard()
+        currentTab = index.coerceIn(0, 2)
+        browserRoot.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
+        activityRoot.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
+        settingsRoot.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
+        listOf(navBrowse, navActivity, navSettings).forEachIndexed { position, view ->
+            val selected = position == currentTab
+            view.isSelected = selected
+            val color = getColor(if (selected) R.color.gf_pink else R.color.gf_text_muted)
+            view.setTextColor(color)
+            view.compoundDrawableTintList = ColorStateList.valueOf(color)
         }
-        if (index == 2) refreshSettings()
+        if (currentTab != 2) tokenOutput.text = ""
+        when (currentTab) {
+            1 -> { renderFeed(); refreshStateCard() }
+            2 -> refreshSettings()
+        }
+        syncBrowserChrome()
     }
 
     private fun renderFeed() {
-        feedContainer.removeAllViews()
-        val rows = app.activityLog.feedRows(200).filter { row ->
-            if (currentFilter == null) true else row["kind"] == currentFilter
+        val filters = listOf(
+            R.id.filterAll to null,
+            R.id.filterNav to ActivityKinds.NAVIGATION,
+            R.id.filterMedia to ActivityKinds.MEDIA,
+            R.id.filterErrors to ActivityKinds.ERROR,
+        )
+        filters.forEach { (id, kind) ->
+            val selected = kind == currentFilter
+            findViewById<MaterialButton>(id).apply {
+                isSelected = selected
+                backgroundTintList = ColorStateList.valueOf(getColor(if (selected) R.color.gf_pink else R.color.gf_surface_alt))
+                setTextColor(getColor(if (selected) R.color.gf_ink else R.color.gf_text))
+            }
         }
+        feedContainer.removeAllViews()
+        val rows = app.activityLog.feedRows(200).filter { currentFilter == null || it["kind"] == currentFilter }
         if (rows.isEmpty()) {
-            feedContainer.addView(feedRow("😴", "Kuch nahi hua abhi", "GF ke actions yahan live dikhenge.", true))
+            feedContainer.addView(feedRow("✦", "अभी कोई गतिविधि नहीं", "नए कार्य यहाँ दिखाई देंगे।", true))
             return
         }
         for (row in rows) {
             val icon = when (row["kind"]) {
-                ActivityKinds.NAVIGATION -> "🧭"
-                ActivityKinds.MEDIA -> "🎬"
-                ActivityKinds.INPUT -> "✍️"
-                ActivityKinds.PERCEPTION -> "📸"
-                ActivityKinds.ERROR -> "⚠️"
-                ActivityKinds.NOTE -> "💕"
-                else -> "⚙️"
+                ActivityKinds.NAVIGATION -> "↗"
+                ActivityKinds.MEDIA -> "▶"
+                ActivityKinds.INPUT -> "✎"
+                ActivityKinds.PERCEPTION -> "◉"
+                ActivityKinds.ERROR -> "!"
+                ActivityKinds.NOTE -> "✦"
+                else -> "•"
             }
-            feedContainer.addView(feedRow(icon, "${row["time"]}  ${row["label"]}", row["detail"] as? String ?: "", row["ok"] == true))
+            feedContainer.addView(feedRow(icon, "${row["time"]}  ·  ${row["label"]}", row["detail"] as? String ?: "", row["ok"] == true))
         }
     }
 
     private fun feedRow(icon: String, label: String, detail: String, ok: Boolean): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(8, 10, 8, 10)
+            gravity = Gravity.TOP
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             setBackgroundResource(R.drawable.bg_card)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                setMargins(0, 3, 0, 3)
+                bottomMargin = dp(8)
             }
         }
-        val iconView = TextView(this).apply {
+        row.addView(TextView(this).apply {
             text = icon
             textSize = 18f
-            setPadding(0, 0, 10, 0)
-        }
-        row.addView(iconView)
-        val textColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val labelView = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextColor(getColor(if (ok) R.color.gf_pink else R.color.gf_red))
+            setBackgroundResource(R.drawable.bg_pill)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(12) }
+        })
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(TextView(this).apply {
             text = label
             textSize = 13f
             setTextColor(getColor(if (ok) R.color.gf_text else R.color.gf_red))
             maxLines = 4
-        }
-        textColumn.addView(labelView)
-        if (detail.isNotBlank()) {
-            val detailView = TextView(this).apply {
-                text = detail
-                textSize = 11f
-                setTextColor(getColor(R.color.gf_text_muted))
-                maxLines = 3
-            }
-            textColumn.addView(detailView)
-        }
-        row.addView(textColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        })
+        if (detail.isNotBlank()) column.addView(TextView(this).apply {
+            text = detail
+            textSize = 12f
+            setTextColor(getColor(R.color.gf_text_muted))
+            maxLines = 3
+            setPadding(0, dp(3), 0, 0)
+        })
+        row.addView(column, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         return row
     }
 
     private fun refreshStateCard() {
-        app.state.tabCount = app.state.tabCount.coerceAtLeast(1)
-        stateTitle.text = if (app.state.title.isNotBlank()) app.state.title else app.state.url
-        val relay = app.relayStatus()
+        if (!::app.isInitialized || !::stateTitle.isInitialized) return
+        val state = app.engine.browserUiState()
+        val title = state.title.takeUnless { it.isBlank() || it == "New tab" }
+        stateTitle.text = title ?: state.url.takeUnless { it.isBlank() || it == "about:blank" } ?: "अभी कोई पृष्ठ नहीं खुला है"
         val battery = batteryPercent()
+        val processRamMb = (Debug.getPss() / 1024L).toInt()
         app.state.batteryPercent = battery
-        val ram = (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).let { manager ->
-            val info = ActivityManager.MemoryInfo()
-            manager.getMemoryInfo(info)
-            ((info.totalMem - info.availMem) / (1024 * 1024)).toInt()
-        }
-        app.state.ramUsedMb = ram
+        app.state.ramUsedMb = processRamMb
         app.state.relayConnected = app.relayStatus() == "connected"
-        val pausedText = if (app.state.paused) " · ⏸ PAUSED BY YOU" else ""
-        stateMeta.text = "GF Mode: ${if (app.state.gfMode) "ON" else "OFF"}$pausedText · Relay: $relay · " +
-            "API: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "OFF"} · " +
-            "🔋$battery% · RAM ${ram}MB · Tabs ${app.state.tabCount}"
+        val mode = when {
+            !app.state.gfMode -> "बंद"
+            app.state.paused -> "रुका हुआ"
+            else -> "चालू"
+        }
+        val relay = when (app.relayStatus()) {
+            "OFF" -> "बंद"
+            "not configured" -> "तय नहीं"
+            "connected" -> "जुड़ा हुआ"
+            else -> "जुड़ने का प्रयास"
+        }
+        val api = if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"
+        val batteryLabel = if (battery in 0..100) "$battery%" else "उपलब्ध नहीं"
+        stateMeta.text = "GF मोड: $mode  ·  रिले: $relay\nलोकल कनेक्शन: $api\nबैटरी: $batteryLabel  ·  ऐप स्मृति: ${processRamMb} MB  ·  टैब: ${state.tabCount}"
+        val badge = findViewById<TextView>(R.id.activityModeBadge)
+        badge.text = mode
+        badge.setTextColor(getColor(if (app.state.gfMode && !app.state.paused) R.color.gf_green else R.color.gf_text_muted))
+        val homeBadge = findViewById<TextView>(R.id.homeModeStatus)
+        homeBadge.text = "GF $mode"
+        homeBadge.setTextColor(getColor(if (app.state.gfMode && !app.state.paused) R.color.gf_green else R.color.gf_text_muted))
         recapText.text = app.activityLog.todayRecap().let { recap ->
             val sites = (recap["sites"] as? List<*>)?.joinToString(", ")?.take(120)
-            "Actions: ${recap["actions"]} · Navigation: ${recap["navigation"]} · Screenshots: ${recap["screenshots"]} · " +
-                "Media: ${recap["media"]}" + (if (!sites.isNullOrBlank()) "\nSites: $sites" else "")
+            "कार्य: ${recap["actions"]}  ·  पृष्ठ: ${recap["navigation"]}\nझलकियाँ: ${recap["screenshots"]}  ·  मीडिया: ${recap["media"]}" +
+                if (sites.isNullOrBlank()) "" else "\nसाइट: $sites"
         }
-        btnPauseGf.text = if (app.state.paused) "RESUME GF" else "PAUSE GF"
-        btnPauseGf.setOnClickListener {
-            if (app.state.paused) app.layer.setPaused(false) else app.layer.setPaused(true)
-            refreshStateCard()
-            toast(if (app.state.paused) "GF paused by you" else "GF resumed")
-        }
+        btnPauseGf.isEnabled = app.state.gfMode
+        btnPauseGf.text = if (app.state.paused) "GF फिर चलाएँ" else "GF रोकें"
+        findViewById<Button>(R.id.btnGfOff).isEnabled = app.state.gfMode
     }
 
     private fun captureLiveThumbnail() {
@@ -345,8 +526,10 @@ class MainActivity : AppCompatActivity() {
             livePlaceholder.visibility = View.GONE
             val image = ImageView(this@MainActivity).apply {
                 setImageBitmap(bitmap)
-                layoutParams = LinearLayout.LayoutParams(0, 130, 1f).apply { setMargins(0, 0, 8, 0) }
+                layoutParams = LinearLayout.LayoutParams(0, dp(100), 1f).apply { marginEnd = dp(8) }
                 scaleType = ImageView.ScaleType.CENTER_CROP
+                contentDescription = "हाल की झलक बड़ी करके देखें"
+                isFocusable = true
                 setOnClickListener { showFullScreen(bitmap) }
             }
             liveStrip.addView(image, 0)
@@ -360,11 +543,12 @@ class MainActivity : AppCompatActivity() {
             adjustViewBounds = true
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
+            contentDescription = "GF की हाल की झलक"
         }
-        AlertDialog.Builder(this).setView(image).setPositiveButton("Close", null).show()
+        AlertDialog.Builder(this).setView(image).setPositiveButton("बंद करें", null).show()
     }
 
-    // ---------------- settings ----------------
+    // ---------------- Settings ----------------
 
     private fun wireSettings() {
         switchGfMode.setOnCheckedChangeListener { _, checked ->
@@ -372,37 +556,52 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnCopyToken).setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("gf-master-token", app.masterToken()))
-            tokenOutput.text = "Master token clipboard me copy ho gaya (kisi ko dikhana mat!).\n" + mask(app.masterToken())
-            toast("Master token copied")
+            val clip = ClipData.newPlainText("gf-master-token", app.masterToken())
+            if (Build.VERSION.SDK_INT >= 33) {
+                clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+            }
+            clipboard.setPrimaryClip(clip)
+            tokenOutput.text = "मुख्य टोकन कॉपी हुआ। इसे किसी अनजान व्यक्ति से साझा न करें।\n${mask(app.masterToken())}"
+            toast("मुख्य टोकन कॉपी हुआ।")
         }
         findViewById<Button>(R.id.btnIssueToken).setOnClickListener {
             val issued = app.layer.access.issue("device", "read", 24.0)
             app.persistSecrets()
-            tokenOutput.text = "Scoped (read) token — sirf ek baar dikhega:\n${issued.token}\nExpires: ${java.util.Date(issued.expiresAt)}"
-            toast("Scoped token issued (read-only, 24h)")
+            tokenOutput.text = "केवल-पढ़ने वाला टोकन — इसे अभी सुरक्षित रखें:\n${issued.token}\nसमाप्ति: ${java.util.Date(issued.expiresAt)}"
+            toast("24 घंटे के लिए टोकन बना।")
         }
         findViewById<Button>(R.id.btnViewTokens).setOnClickListener {
             val rows = app.layer.access.list()
-            tokenOutput.text = if (rows.isEmpty()) "Koi issued token nahi hai."
-            else rows.joinToString("\n") { "• ${it["label"]} · ${it["scope"]} · prefix ${it["prefix"]} · expired=${it["expired"]}" }
+            tokenOutput.text = if (rows.isEmpty()) "अभी कोई टोकन नहीं बना है।"
+            else rows.joinToString("\n") { "• ${it["label"]} · ${it["scope"]} · ${it["prefix"]} · समाप्त=${it["expired"]}" }
         }
         findViewById<Button>(R.id.btnSaveRelay).setOnClickListener {
             val url = relayUrlInput.text.toString().trim()
             val key = relayKeyInput.text.toString().trim()
+            val uri = runCatching { Uri.parse(url) }.getOrNull()
+            if (url.isNotEmpty() && (uri?.scheme?.lowercase() != "wss" || uri?.host.isNullOrBlank() || uri?.userInfo != null)) {
+                relayUrlInput.error = "मान्य wss:// पता लिखें"
+                return@setOnClickListener
+            }
+            if (url.isNotEmpty() != key.isNotEmpty()) {
+                toast("रिले पता और गुप्त कुंजी दोनों लिखें, या दोनों खाली रखें।")
+                return@setOnClickListener
+            }
             app.prefs.edit()
                 .putString(GfApp.KEY_RELAY_URL, url.ifBlank { null })
                 .putString(GfApp.KEY_RELAY_HMAC, key.ifBlank { null })
                 .apply()
             app.stopRelay()
             app.applyRuntimePreferences()
-            toast("Relay settings saved")
+            hideKeyboard()
+            toast("रिले सेटिंग्स सहेजी गईं।")
             refreshSettings()
         }
         findViewById<Button>(R.id.btnBackupNow).setOnClickListener { runBackup() }
         findViewById<Button>(R.id.btnRestoreBackup).setOnClickListener { runRestore() }
         findViewById<Button>(R.id.btnNativeBrowserSettings).setOnClickListener {
-            startActivity(Intent(this, SetupActivity::class.java))
+            runCatching { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) }
+                .onFailure { toast("ऐप की जानकारी नहीं खुल सकी।") }
         }
         findViewById<Button>(R.id.btnSetupChecklist).setOnClickListener {
             startActivity(Intent(this, SetupActivity::class.java))
@@ -410,34 +609,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setGfMode(enabled: Boolean) {
+        if (enabled && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+        }
         app.setGfModeEnabled(enabled)
         if (enabled) {
-            GfModeService.start(this)
-            app.activityLog.publish(ActivityKinds.SYSTEM, "GF Mode ON — channels up on 127.0.0.1:8787")
+            runCatching { GfModeService.start(this) }.onFailure {
+                app.setGfModeEnabled(false)
+                toast("पृष्ठभूमि सेवा शुरू नहीं हो सकी।")
+            }
+            if (app.state.gfMode) app.activityLog.publish(ActivityKinds.SYSTEM, "GF मोड चालू किया गया")
         } else {
             GfModeService.stop(this)
             app.emergencyStopAgentChannels()
-            app.activityLog.publish(ActivityKinds.SYSTEM, "GF Mode OFF — listener + relay closed")
+            app.activityLog.publish(ActivityKinds.SYSTEM, "GF मोड बंद किया गया")
         }
         refreshSettings()
         refreshStateCard()
-        toast(if (enabled) "GF Mode ON — agent connect kar sakta hai" else "GF Mode OFF — channels dead")
+        toast(if (app.state.gfMode) "GF मोड चालू है।" else "GF मोड बंद है।")
     }
 
     private fun refreshSettings() {
-        switchGfMode.isChecked = app.state.gfMode
-        connectInfo.text = buildString {
-            append("api: ")
-            append(if (app.httpApi.isRunning) "http://127.0.0.1:${app.httpApi.port}" else "OFF")
-            append("  ·  relay: ")
-            append(app.relayStatus())
-            append("  ·  master token: ")
-            append(mask(app.masterToken()))
+        if (switchGfMode.isChecked != app.state.gfMode) switchGfMode.isChecked = app.state.gfMode
+        val relay = when (app.relayStatus()) {
+            "OFF" -> "बंद"
+            "not configured" -> "तय नहीं"
+            "connected" -> "जुड़ा हुआ"
+            else -> "जुड़ने का प्रयास"
         }
+        connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay\nमुख्य टोकन: ${mask(app.masterToken())}"
         relayUrlInput.setText(app.prefs.getString(GfApp.KEY_RELAY_URL, "") ?: "")
         relayKeyInput.setText(app.prefs.getString(GfApp.KEY_RELAY_HMAC, "") ?: "")
         val backups = backupDir().listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
-        backupInfo.text = if (backups.isEmpty()) "Koi backup nahi hai abhi."
+        backupInfo.text = if (backups.isEmpty()) "अभी कोई संग्रह नहीं है।"
         else backups.take(3).joinToString("\n") { "${it.name} · ${it.length() / 1024} KB" }
     }
 
@@ -452,9 +658,10 @@ class MainActivity : AppCompatActivity() {
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess { created ->
-                    toast("Backup ready: ${created.files} files, ${created.bytes / 1024} KB")
-                    app.activityLog.publish(ActivityKinds.SYSTEM, "Backup exported: ${created.files} files")
-                }.onFailure { toast("Backup failed: ${it.message?.take(80)}") }
+                    backupInfo.text = "संग्रह बना: ${created.files} फ़ाइलें, ${created.bytes / 1024} KB। ब्राउज़र सत्र की वापसी सत्यापित नहीं है।"
+                    toast("एन्क्रिप्टेड संग्रह बनाया गया।")
+                    app.activityLog.publish(ActivityKinds.SYSTEM, "संग्रह बनाया: ${created.files} फ़ाइलें")
+                }.onFailure { toast("संग्रह नहीं बन सका।") }
             }
         }
     }
@@ -462,66 +669,61 @@ class MainActivity : AppCompatActivity() {
     private fun runRestore() {
         val latest = backupDir().listFiles()?.sortedByDescending { it.lastModified() }?.firstOrNull()
         if (latest == null) {
-            toast("Pehle backup export karo.")
+            toast("पहले संग्रह बनाएँ।")
             return
         }
         AlertDialog.Builder(this)
-            .setTitle("Restore ${latest.name}?")
-            .setMessage("Ye current browser data replace karega (tabs/cookies/settings) — backup se restore hoga. Continue?")
-            .setPositiveButton("Restore") { _, _ ->
+            .setTitle("नवीनतम संग्रह जाँचें?")
+            .setMessage("फ़ाइलें एक अलग ऐप-निजी फ़ोल्डर में जाँची जाएँगी। वर्तमान ब्राउज़र सत्र या लॉगिन अपने-आप वापस नहीं आएगा।")
+            .setPositiveButton("जाँचें") { _, _ ->
                 scope.launch(Dispatchers.IO) {
                     val result = runCatching {
                         AbbBackup.restore(latest, AbbBackup.decodeKey(app.backupKeyHex()), File(filesDir, "restored-profile"))
                     }
                     withContext(Dispatchers.Main) {
                         result.onSuccess { verify ->
-                            toast("Restored ${verify.files} files (verified sha256)")
-                            backupInfo.text = "Restored ${verify.files} files from ${latest.name} (sha256 verified).\nApp restart karke effect dekho."
-                        }.onFailure { toast("Restore failed: ${it.message?.take(80)}") }
+                            backupInfo.text = "${verify.files} फ़ाइलों की जाँच हुई। सक्रिय ब्राउज़र डेटा नहीं बदला गया।"
+                            toast("संग्रह की जाँच पूरी हुई।")
+                        }.onFailure { toast("संग्रह की जाँच नहीं हो सकी।") }
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton("रहने दें", null)
             .show()
     }
 
     private fun backupDir(): File = File(getExternalFilesDir(null) ?: filesDir, "GF_SHARE/backups").apply { mkdirs() }
-
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-
     private fun mask(token: String): String = if (token.length <= 8) "—" else token.take(4) + "…" + token.takeLast(4)
-
     private fun batteryPercent(): Int = runCatching {
-        val manager = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        (getSystemService(Context.BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
     }.getOrDefault(-1)
-
     private fun hideKeyboard() {
-        val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-        inputMethodManager.hideSoftInputFromWindow(urlInput.windowToken, 0)
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(urlInput.windowToken, 0)
     }
 
-    private fun maybeAskNotificationPermission() {
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            runCatching {
-                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
-            }
-        }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("section", currentTab)
+        outState.putString("filter", currentFilter)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {
         super.onResume()
-        app.engine.attachContainer(webContainer)
-        if (::switchGfMode.isInitialized) refreshStateCard()
+        if (::app.isInitialized && ::webContainer.isInitialized) {
+            app.engine.attachContainer(webContainer)
+            refreshStateCard()
+        }
     }
 
     override fun onPause() {
+        if (::app.isInitialized) app.engine.detachContainer()
         super.onPause()
-        // WebView stays alive (tabs persist); the Activity detaches the container view only.
-        app.engine.detachContainer()
     }
 
     override fun onDestroy() {
+        app.engine.clearBrowserUiObserver(browserUiObserver)
         app.activityLog.removeListener(activityListener)
         handler.removeCallbacks(uiTick)
         scope.cancel()
@@ -532,17 +734,11 @@ class MainActivity : AppCompatActivity() {
     override fun onBackPressed() {
         if (currentTab != 0) {
             showTab(0)
-            return
-        }
-        scope.launch {
-            val canGoBack = runCatching { app.engine.evaluate("history.length") }.getOrNull()
-            val historyLength = (canGoBack as? Number)?.toInt() ?: 1
-            if (historyLength > 1) {
-                runCatching { app.engine.back() }
-            } else {
-                @Suppress("DEPRECATION")
-                super.onBackPressed()
-            }
+        } else if (app.engine.browserUiState().canGoBack) {
+            scope.launch { runCatching { app.engine.back() } }
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
         }
     }
 }
