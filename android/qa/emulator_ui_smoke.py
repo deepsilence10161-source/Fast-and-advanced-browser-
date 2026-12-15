@@ -7,6 +7,7 @@ printed, added to artifacts, or sent anywhere except the emulator's loopback ser
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.server
 import json
 import re
@@ -208,15 +209,30 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(apk: Path) -> None:
+def run(apk: Path, previous_apk: Path | None) -> None:
     if "device" not in adb("get-state"):
         raise AssertionError("No Android emulator is connected")
+    previous_fingerprint = None
+    if previous_apk is not None and previous_apk.is_file():
+        adb("install", "-r", str(previous_apk), timeout=120)
+        adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
+        adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+        wait_id("btnTabs", 60)
+        # Compare only in memory; neither the token nor its digest is logged or stored.
+        previous_fingerprint = hashlib.sha256(master_token_in_memory().encode()).digest()
     adb("install", "-r", str(apk), timeout=120)
     adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
     adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1", check=False)
     adb("logcat", "-c")
     adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
     wait_id("homePage", 60)
+    if previous_fingerprint is not None:
+        after = hashlib.sha256(master_token_in_memory().encode()).digest()
+        if after != previous_fingerprint:
+            raise AssertionError("App-private preferences changed during in-place upgrade")
+        passed("पुराने APK के ऊपर हस्ताक्षर-संगत अद्यतन और ऐप की निजी सेटिंग सुरक्षित")
+    else:
+        REPORT.append("SKIP: पुराने APK का अद्यतन परीक्षण — पिछला निर्माण उपलब्ध नहीं था")
     wait_id("homeSearch")
     assert_touch_targets(["btnTabs", "btnRefresh", "btnBack", "btnForward", "navBrowse", "navActivity", "navSettings"])
     screenshot("01-home")
@@ -309,10 +325,11 @@ def run(apk: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apk", required=True, type=Path)
+    parser.add_argument("--previous-apk", type=Path, default=None)
     args = parser.parse_args()
     RESULTS.mkdir(parents=True, exist_ok=True)
     try:
-        run(args.apk)
+        run(args.apk, args.previous_apk)
     except Exception as error:
         REPORT.append(f"FAIL: {type(error).__name__}: {error}")
         print(REPORT[-1], file=sys.stderr, flush=True)
