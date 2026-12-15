@@ -37,7 +37,7 @@ class CoreLogicTest {
         val encoded = Json.objOf(mapOf("tabs" to listOf(
             mapOf("id" to "main", "active" to true, "history" to listOf(mapOf("url" to "about:blank"))),
             mapOf("id" to "tab-1", "active" to false, "history" to emptyList<Any>()),
-        ), "nullable" to listOf(null, listOf(mapOf("count" to 3))))).toString()
+        ), "nullable" to listOf(null, listOf(mapOf("count" to 3)), JSONObject.NULL))).toString()
         val root = JSONObject(encoded)
         val tabs = root.getJSONArray("tabs")
         assertEquals(2, tabs.length())
@@ -47,6 +47,7 @@ class CoreLogicTest {
         assertEquals("tab-1", tabs.getJSONObject(1).getString("id"))
         assertTrue(root.getJSONArray("nullable").isNull(0))
         assertEquals(3, root.getJSONArray("nullable").getJSONArray(1).getJSONObject(0).getInt("count"))
+        assertTrue(root.getJSONArray("nullable").isNull(2))
     }
 
     @Test

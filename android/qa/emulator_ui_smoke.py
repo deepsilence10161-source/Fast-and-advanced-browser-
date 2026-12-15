@@ -439,6 +439,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         # no actual cookie value or header is written to reports/artifacts.
         if "gf_fixture_cookie=not-a-login" in self.headers.get("Cookie", ""):
             Fixture.cookie_paths.append(self.path)
+        if self.path == "/cookie-probe-after-restart":
+            body = b"non-sensitive cookie persistence control"
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/cookie-seed" or self.path.startswith("/session-tab-") or self.path.startswith("/history-"):
             title = ("Cookie Seed" if self.path == "/cookie-seed" else
                      self.path.strip("/").replace("-", " ").title())
@@ -599,11 +608,9 @@ def process_death_session_test(token: str) -> None:
     new_pid = adb("shell", "pidof", PACKAGE, check=False).strip()
     if not new_pid or new_pid == old_pid:
         raise AssertionError("A new application process was not established")
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and "/history-b" not in Fixture.cookie_paths:
-        time.sleep(0.3)
-    if "/history-b" not in Fixture.cookie_paths:
-        raise AssertionError("Persistent dummy HttpOnly cookie did not survive restart")
+    # A restored page can come from cache. Its absence from the server request
+    # list says nothing about the cookie, so probe an uncached same-origin URL
+    # after the listener is enabled and the restored page is demonstrably ready.
     tap_id("navSettings")
     tap(wait_id("switchGfMode"))
     health_available(True)
@@ -612,6 +619,27 @@ def process_death_session_test(token: str) -> None:
     scroll_activity_to_text(NEW_ACTIVITY_MARKER)
     tap_id("navBrowse")
     wait_url("/history-b")
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        status, ready = post_profile(token, "evaluate", {"js": "document.readyState === 'complete' && location.pathname === '/history-b'"})
+        if status == 200 and ready.get("result") is True:
+            break
+        time.sleep(0.3)
+    else:
+        raise AssertionError("The restored page did not become ready for cookie control")
+    probe = "/cookie-probe-after-restart"
+    Fixture.hits.clear()
+    Fixture.cookie_paths.clear()
+    status, cookie_js = post_profile(token, "evaluate", {"js": "fetch('/cookie-probe-after-restart',{cache:'no-store'}); !document.cookie.includes('gf_fixture_cookie')"})
+    if status != 200 or cookie_js.get("result") is not True:
+        raise AssertionError("The HttpOnly cookie visibility control failed after restart")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and probe not in Fixture.hits:
+        time.sleep(0.2)
+    if probe not in Fixture.hits:
+        raise AssertionError("Cookie control request did not reach the fixture; result is inconclusive")
+    if probe not in Fixture.cookie_paths:
+        raise AssertionError("Persistent dummy HttpOnly cookie was absent from the uncached request")
     restored = get_tabs(token)
     actual = [(t["id"], t["url"], t["title"]) for t in restored["tabs"]]
     if actual != expected or restored["active"] != active:
@@ -1044,6 +1072,12 @@ def main() -> None:
     except Exception as error:
         REPORT.append(f"FAIL: {type(error).__name__}: {error}")
         print(REPORT[-1], file=sys.stderr, flush=True)
+        # Counts and booleans only: never log URLs beyond these fixed inert paths,
+        # request headers, cookies, fixture field contents or credentials.
+        diagnostic = ("CONTROL: initial_fixture_requests=" + str(sum(path == "/one" for path in Fixture.hits)) +
+                      "; post_restart_cookie_probe_seen=" + str("/cookie-probe-after-restart" in Fixture.hits))
+        REPORT.append(diagnostic)
+        print(diagnostic, file=sys.stderr, flush=True)
         try:
             screenshot("failure")
             # The tested screens never reveal a token. The transient credential is not in the hierarchy.

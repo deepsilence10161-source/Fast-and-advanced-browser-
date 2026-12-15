@@ -15,7 +15,7 @@ object Json {
     // Convert every level explicitly, so arrays of tab maps remain objects on
     // both Android org.json and the host-JVM org.json test implementation.
     private fun valueOf(value: Any?): Any = when (value) {
-        null -> JSONObject.NULL
+        null, JSONObject.NULL -> JSONObject.NULL
         is JSONObject, is JSONArray, is Boolean, is Int, is Long, is Double, is String -> value
         is Number -> value.toDouble()
         is Map<*, *> -> JSONObject().also { nested ->

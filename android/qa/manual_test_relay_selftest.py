@@ -79,8 +79,8 @@ async def fake_phone(base: str, port: int, key: str, report_path: Path, *, wrong
     challenge = False
     operations = []
     async with connect(f"ws://127.0.0.1:{port}/relay", max_size=8 * 1024 * 1024) as peer:
-        fixture = f"https://localhost:{port}/fixture" if not wrong_heartbeat else "https://wrong.invalid/other"
-        await peer.send(json.dumps(envelope(key, "selftest-heartbeat", "heartbeat", {"url": fixture, "title": "GF isolated fixture", "tabs": 1})))
+        fixture = f"https://localhost:{port}" if not wrong_heartbeat else "https://wrong.invalid"
+        await peer.send(json.dumps(envelope(key, "selftest-heartbeat", "heartbeat", {"url": fixture, "title": "", "tabs": 1})))
         while True:
             try:
                 raw = await asyncio.wait_for(peer.recv(), 15)
@@ -126,7 +126,7 @@ async def fake_phone(base: str, port: int, key: str, report_path: Path, *, wrong
                 # A completed sequence must preserve its report and keep the
                 # socket open until the device disconnects (no new commands).
                 await asyncio.to_thread(wait_report, report_path, lambda r: r.get("complete") is True)
-                heartbeat = envelope(key, "selftest-heartbeat-2", "heartbeat", {"url": fixture, "title": "GF isolated fixture", "tabs": 1})
+                heartbeat = envelope(key, "selftest-heartbeat-2", "heartbeat", {"url": fixture, "title": "", "tabs": 1})
                 await peer.send(json.dumps(heartbeat))
                 try:
                     await asyncio.wait_for(peer.recv(), 0.3)
@@ -144,13 +144,13 @@ async def fake_phone(base: str, port: int, key: str, report_path: Path, *, wrong
 
 async def fake_monitor_phone(port: int, key: str, report_path: Path, *, bad_later: bool = False) -> None:
     """Observe-only mode must keep a valid connection open and send no commands."""
-    fixture = f"https://localhost:{port}/fixture"
+    fixture = f"https://localhost:{port}"
     async with connect(f"ws://127.0.0.1:{port}/relay") as peer:
-        hb = envelope(key, "monitor-first", "heartbeat", {"url": fixture, "title": "GF isolated fixture", "tabs": 1})
+        hb = envelope(key, "monitor-first", "heartbeat", {"url": fixture, "title": "", "tabs": 1})
         await peer.send(json.dumps(hb))
         await asyncio.to_thread(wait_report, report_path, lambda r: len(r.get("steps", [])) == 2)
         next_url = "https://wrong.invalid/private" if bad_later else fixture
-        hb = envelope(key, "monitor-next", "heartbeat", {"url": next_url, "title": "GF isolated fixture", "tabs": 1})
+        hb = envelope(key, "monitor-next", "heartbeat", {"url": next_url, "title": "", "tabs": 1})
         await peer.send(json.dumps(hb))
         try:
             await asyncio.wait_for(peer.recv(), 1 if bad_later else 0.3)
@@ -165,9 +165,9 @@ async def fake_monitor_phone(port: int, key: str, report_path: Path, *, bad_late
 
 async def disconnect_at_prompt(port: int, key: str, report_path: Path) -> None:
     """Closing before Enter must release the session without a stuck stdin read."""
-    fixture = f"https://localhost:{port}/fixture"
+    fixture = f"https://localhost:{port}"
     async with connect(f"ws://127.0.0.1:{port}/relay") as peer:
-        await peer.send(json.dumps(envelope(key, "prompt-first", "heartbeat", {"url": fixture, "title": "GF isolated fixture", "tabs": 1})))
+        await peer.send(json.dumps(envelope(key, "prompt-first", "heartbeat", {"url": fixture, "title": "", "tabs": 1})))
         await asyncio.to_thread(wait_report, report_path, lambda r: len(r.get("steps", [])) == 2 and all(s["result"] == "PASS" for s in r["steps"]))
 
 
@@ -272,7 +272,7 @@ def main() -> None:
                 proc.stdin.write("\n")
                 proc.stdin.flush()
                 asyncio.run(fake_phone(base, port, key, report_a))
-                wait_log(log_a, "INFO: additional signed fixture heartbeat")
+                wait_log(log_a, "INFO: additional signed heartbeat from isolated origin")
                 wait_log(log_a, "INFO: verified relay WebSocket closed", 1)
                 result = json.loads(report_a.read_text())
                 assert result["complete"] is True
@@ -300,7 +300,7 @@ def main() -> None:
                 result = json.loads(report_a.read_text())
                 assert result["complete"] is False and result["steps"][-1]["step"] == "verify page scrolled"
                 assert result["steps"][-1]["result"] == "FAIL"
-                # A heartbeat from a non-fixture page is rejected before any command.
+                # A heartbeat from a different origin is rejected before any command.
                 asyncio.run(fake_phone(base, port, key, report_a, wrong_heartbeat=True))
                 result = json.loads(report_a.read_text())
                 assert result["complete"] is False and len(result["steps"]) == 2
@@ -315,7 +315,7 @@ def main() -> None:
                 assert json.loads(report_a.read_text())["steps"][-1]["result"] == "FAIL"
 
                 # Synthetic two-server contract: A signs a changed URL to B, and
-                # B accepts only its own fixture. This does not test Android.
+                # B accepts only its own origin. This does not test Android.
                 with socket.socket() as reserve_b:
                     reserve_b.bind(("127.0.0.1", 0))
                     port_b = reserve_b.getsockname()[1]
@@ -337,13 +337,13 @@ def main() -> None:
                         changed = json.loads(read_http(base + "/bootstrap")[0])
                         assert changed["url"] == url_b and changed["sig"] == sign(key, "bootstrap", changed["ts"], "relay_url", url_b)
                         asyncio.run(fake_monitor_phone(port_b, key, report_b))
-                        wait_log(log_b, "INFO: additional signed fixture heartbeat")
+                        wait_log(log_b, "INFO: additional signed heartbeat from isolated origin")
                         wait_log(log_b, "INFO: verified relay WebSocket closed", 1)
                         passive = json.loads(report_b.read_text())
                         assert passive["complete"] is False and len(passive["steps"]) == 2
                         assert all(step["result"] == "PASS" for step in passive["steps"])
                         asyncio.run(fake_monitor_phone(port_b, key, report_b, bad_later=True))
-                        wait_log(log_b, "FAIL: later heartbeat was invalid or not the isolated fixture")
+                        wait_log(log_b, "FAIL: later heartbeat was invalid or not from the isolated origin")
                         wait_log(log_b, "INFO: verified relay WebSocket closed", 2)
                         assert key not in log_b.read_text() and url_b not in log_b.read_text()
                         assert "wrong.invalid" not in log_b.read_text()

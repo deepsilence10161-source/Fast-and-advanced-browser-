@@ -140,9 +140,9 @@ async def monitor_heartbeats(socket, key: str, fixture_url: str) -> None:
                 # unsolicited responses, which may contain sensitive data.
                 continue
             if not valid_heartbeat(message, key) or not is_fixture_heartbeat(message["args"], fixture_url):
-                print("FAIL: later heartbeat was invalid or not the isolated fixture; closing session", flush=True)
+                print("FAIL: later heartbeat was invalid or not from the isolated origin; closing session", flush=True)
                 return
-            print("INFO: additional signed fixture heartbeat", flush=True)
+            print("INFO: additional signed heartbeat from isolated origin", flush=True)
     except ConnectionClosed:
         # Disconnect may be caused by GF OFF, the tunnel, server or network.
         pass
