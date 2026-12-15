@@ -130,19 +130,27 @@ def enter_settings_text(field_id: str, text: str) -> None:
                           "entered sensitive settings field", 25)
     stage["accessibility_password_flag"] = entered.get("password") == "true"
     stage["accessibility_mask"] = password_accessibility_mask(entered)
-    if shown or view_shown is True:
+    if shown:
         # ESC is non-navigating on this native Settings screen. Never use Back:
         # IME visibility can change between sampling and a key event.
         ui.adb("shell", "input", "keyevent", "111")
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             shown, view_shown = keyboard_state()
-            if not shown and view_shown is not True:
+            if not shown:
                 break
             time.sleep(.25)
-        if shown or view_shown is True:
-            raise AssertionError("The test keyboard remained visible; settings navigation is inconclusive")
+    stage["keyboard_input_shown_after"] = shown
+    stage["keyboard_input_view_shown_after"] = view_shown
+    if shown:
+        raise AssertionError("The test keyboard remained visible; settings navigation is inconclusive")
+    # mIsInputViewShown describes an IME's input view and can remain true while
+    # its window is hidden. Independently require this app's Settings root AND
+    # its bottom navigation, which the app hides whenever IME insets are visible.
+    # Missing or conflicting signals fail; they never trigger Back or a re-entry.
     ui.wait_id("settingsRoot", 25)
+    ui.wait_id("navSettings", 25)
+    stage["settings_and_navigation_visible"] = True
 
 
 def summarize_benchmark_crashes(logs: str) -> list[dict]:

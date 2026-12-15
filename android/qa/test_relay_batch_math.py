@@ -61,7 +61,7 @@ class RelayBatchMathTest(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 batch.parse_keyboard_state(dump)
 
-    def exercise_settings_input(self, keyboard_states, *, expected_error=None):
+    def exercise_settings_input(self, keyboard_states, *, expected_error=None, nav_available=True):
         calls = []
         def fake_adb(*args, **kwargs):
             if args[1:3] == ("input", "keyevent"):
@@ -71,13 +71,17 @@ class RelayBatchMathTest(unittest.TestCase):
             elif args[1] == "pidof":
                 return "1234"
             return ""
+        def wait_id(name, *args):
+            calls.append("wait:" + name)
+            if name == "navSettings" and not nav_available:
+                raise AssertionError("app keyboard insets are not confirmed hidden")
         batch.STAGES.clear()
         with patch.object(batch.ui, "scroll_settings_to", side_effect=lambda name: calls.append("scroll") or object()), \
              patch.object(batch.ui, "tap", side_effect=lambda node: calls.append("tap")), \
              patch.object(batch.ui, "wait_for", side_effect=lambda *args: calls.append("wait") or ET.Element("node", {"password": "true", "text": "••"})), \
              patch.object(batch.ui, "adb", side_effect=fake_adb), \
              patch.object(batch, "keyboard_state", side_effect=keyboard_states), \
-             patch.object(batch.ui, "wait_id", side_effect=lambda *args: calls.append("root")):
+             patch.object(batch.ui, "wait_id", side_effect=wait_id):
             if expected_error:
                 with self.assertRaises(expected_error):
                     batch.enter_settings_text("field", "nonsecret-fixture")
@@ -88,15 +92,19 @@ class RelayBatchMathTest(unittest.TestCase):
 
     def test_settings_hidden_keyboard_never_navigates_back(self):
         calls = self.exercise_settings_input([(False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "root"], calls)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "wait:settingsRoot", "wait:navSettings"], calls)
 
     def test_settings_visible_keyboard_is_dismissed_with_escape_only(self):
-        calls = self.exercise_settings_input([(True, True), (False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111", "root"], calls)
+        # The IME service's input-view flag can stay true after its window is
+        # hidden, so app-visible insets/navigation are also required.
+        calls = self.exercise_settings_input([(True, True), (False, True)])
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111", "wait:settingsRoot", "wait:navSettings"], calls)
 
-    def test_settings_contradictory_visibility_does_not_count_as_hidden(self):
-        calls = self.exercise_settings_input([(False, True), (False, False)])
-        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "key:111", "root"], calls)
+    def test_stale_ime_view_flag_requires_app_navigation_to_be_visible(self):
+        calls = self.exercise_settings_input([(False, True)])
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "wait:settingsRoot", "wait:navSettings"], calls)
+        calls = self.exercise_settings_input([(False, True)], nav_available=False, expected_error=AssertionError)
+        self.assertEqual(["scroll", "tap", "wait", "type", "wait", "wait:settingsRoot", "wait:navSettings"], calls)
 
     def test_settings_unknown_keyboard_state_fails_without_key_event(self):
         calls = self.exercise_settings_input([AssertionError("unknown")], expected_error=AssertionError)
