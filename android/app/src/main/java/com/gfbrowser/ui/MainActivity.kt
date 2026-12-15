@@ -51,6 +51,7 @@ import com.gfbrowser.core.ActivityKinds
 import com.gfbrowser.core.UrlPolicy
 import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RelayUrlPolicy
+import com.gfbrowser.core.RelayBootstrap
 import com.gfbrowser.service.GfModeService
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -119,10 +120,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as GfApp
+        app.engine.attachCaptureWindow(window)
         setContentView(R.layout.activity_main)
         bindViews()
         relayUrlInput.transformationMethod = HiddenTextTransformation
         relayKeyInput.transformationMethod = HiddenTextTransformation
+        findViewById<EditText>(R.id.bootstrapUrlInput).transformationMethod = HiddenTextTransformation
+        findViewById<EditText>(R.id.bootstrapKeyInput).transformationMethod = HiddenTextTransformation
         applyGfWindowInsets(findViewById(R.id.mainRoot)) { keyboardVisible ->
             navBar.visibility = if (keyboardVisible) View.GONE else View.VISIBLE
         }
@@ -262,7 +266,7 @@ class MainActivity : AppCompatActivity() {
                 view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, dp(24) + bottom)
                 insets
             }
-            sheet.findViewById<TextView>(R.id.tabsSheetTitle).text = "आपके टैब · ${tabs.size}"
+            sheet.findViewById<TextView>(R.id.tabsSheetTitle).text = "आपके टैब · ${tabs.size}/${app.engine.tabLimit()}"
             val list = sheet.findViewById<LinearLayout>(R.id.tabList)
             for (tab in tabs) {
                 val id = tab["id"] as? String ?: continue
@@ -529,6 +533,12 @@ class MainActivity : AppCompatActivity() {
             "कार्य: ${recap["actions"]}  ·  पृष्ठ: ${recap["navigation"]}\nझलकियाँ: ${recap["screenshots"]}  ·  मीडिया: ${recap["media"]}" +
                 if (sites.isNullOrBlank()) "" else "\nसाइट: $sites"
         }
+        val metrics = app.layer.metrics.snapshot()
+        findViewById<TextView>(R.id.metricPanel).text = "कार्य: ${metrics["action_count"]}  ·  भेजा गया: ${metrics["total_egress_megabytes"]} MB\nयह गणना ऐप चालू रहने तक है।"
+        val downloads = app.state.downloads.takeLast(5).reversed()
+        findViewById<TextView>(R.id.downloadPanel).text = if (downloads.isEmpty()) "अभी कोई डाउनलोड नहीं है।" else downloads.joinToString("\n") { item ->
+            "• ${(item["file_ref"] ?: "मीडिया").toString().take(32)} · ${((item["bytes"] as? Number)?.toLong() ?: 0L) / 1024} KB"
+        }
         btnPauseGf.isEnabled = app.state.gfMode
         btnPauseGf.text = if (app.state.paused) "GF फिर चलाएँ" else "GF रोकें"
         findViewById<Button>(R.id.btnGfOff).isEnabled = app.state.gfMode
@@ -635,6 +645,23 @@ class MainActivity : AppCompatActivity() {
             toast("रिले सेटिंग्स सहेजी गईं।")
             refreshSettings()
         }
+        findViewById<Button>(R.id.btnSaveBootstrap).setOnClickListener {
+            val configUrl = findViewById<EditText>(R.id.bootstrapUrlInput).text.toString().trim()
+            val key = findViewById<EditText>(R.id.bootstrapKeyInput).text.toString().trim()
+            if (!RelayBootstrap.isConfigUrl(configUrl) || key.isBlank()) {
+                toast("मान्य HTTPS कॉन्फ़िगरेशन पता और कुंजी दें।")
+                return@setOnClickListener
+            }
+            if (runCatching { app.saveRelayBootstrap(configUrl, key) }.isFailure) {
+                toast("स्वचालित रिले सेटिंग सुरक्षित रूप से नहीं सहेजी जा सकी।")
+                return@setOnClickListener
+            }
+            app.stopRelay()
+            app.applyRuntimePreferences()
+            hideKeyboard()
+            toast("स्वचालित रिले पता सक्रिय हुआ।")
+            refreshSettings()
+        }
         findViewById<Button>(R.id.btnSaveSitePolicy).setOnClickListener {
             val site = OriginPolicy.parseLines(findViewById<EditText>(R.id.siteOriginsInput).text.toString())
             val bridge = OriginPolicy.parseLines(findViewById<EditText>(R.id.bridgeOriginsInput).text.toString())
@@ -690,11 +717,16 @@ class MainActivity : AppCompatActivity() {
             "connected" -> "जुड़ा हुआ"
             else -> "जुड़ने का प्रयास"
         }
-        connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay\nमुख्य टोकन: डिवाइस पर उपलब्ध"
+        connectInfo.text = "लोकल: ${if (app.httpApi.isRunning) "127.0.0.1:${app.httpApi.port}" else "बंद"}\nरिले: $relay · ${if (app.relayMode() == "auto") "स्वचालित" else "मैनुअल"}\nमुख्य टोकन: डिवाइस पर उपलब्ध"
         // Never render or repopulate saved relay credentials. Blank/blank removes them.
         relayUrlInput.setText("")
         relayKeyInput.setText("")
         relayUrlInput.hint = if (app.relayUrl() == null) "सुरक्षित पता यहाँ लिखें" else "•••••••• (सहेजा गया)"
+        findViewById<EditText>(R.id.bootstrapUrlInput).apply {
+            setText("")
+            hint = if (app.relayBootstrapUrl() == null) "HTTPS कॉन्फ़िगरेशन पता" else "•••••••• (सहेजा गया)"
+        }
+        findViewById<EditText>(R.id.bootstrapKeyInput).setText("")
         findViewById<SwitchMaterial>(R.id.switchSitePolicy).isChecked = app.agentSitePolicy().mode == "allowlist"
         findViewById<EditText>(R.id.siteOriginsInput).setText(app.agentSitePolicy().allowedOrigins.sorted().joinToString("\n"))
         findViewById<EditText>(R.id.bridgeOriginsInput).setText(app.bridgeOrigins().sorted().joinToString("\n"))
@@ -767,13 +799,17 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (::app.isInitialized && ::webContainer.isInitialized) {
+            app.engine.attachCaptureWindow(window)
             app.engine.attachContainer(webContainer)
             refreshStateCard()
         }
     }
 
     override fun onPause() {
-        if (::app.isInitialized) app.engine.detachContainer()
+        if (::app.isInitialized) {
+            app.engine.detachCaptureWindow()
+            app.engine.detachContainer()
+        }
         super.onPause()
     }
 

@@ -146,6 +146,10 @@ jobs:
           path: android/qa/previous
           run-id: 49458360506
           github-token: ${{ github.token }}
+      - name: Install screenshot verification dependency
+        run: |
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-ui-libs" "Pillow==11.3.0"
+          echo "PYTHONPATH=$RUNNER_TEMP/gf-ui-libs" >> "$GITHUB_ENV"
       - name: Enable KVM for the Android emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

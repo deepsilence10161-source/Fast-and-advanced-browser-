@@ -38,6 +38,14 @@
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="स्वचालित रिले पता" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:lineSpacingExtra="3dp" android:text="एक स्थायी HTTPS कॉन्फ़िगरेशन पता दें। हस्ताक्षरित WSS पता शुरू में और सक्रिय होने पर समय-समय पर जाँचा जाएगा। मैनुअल सेटिंग सहेजने पर वही प्राथमिक होगी।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+            <EditText android:id="@+id/bootstrapUrlInput" style="@style/GfEditText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:contentDescription="सुरक्षित कॉन्फ़िगरेशन पता" android:hint="HTTPS कॉन्फ़िगरेशन पता" android:importantForAutofill="no" android:inputType="textPassword" />
+            <EditText android:id="@+id/bootstrapKeyInput" style="@style/GfEditText" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:contentDescription="कॉन्फ़िगरेशन की गुप्त कुंजी" android:hint="रिले HMAC गुप्त कुंजी" android:importantForAutofill="no" android:inputType="textPassword" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnSaveBootstrap" style="@style/GfSecondaryButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="स्वचालित पता सक्रिय करें" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="साइट सुरक्षा" android:textColor="@color/gf_text" android:textSize="18sp" android:textStyle="bold" />
             <com.google.android.material.switchmaterial.SwitchMaterial android:id="@+id/switchSitePolicy" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="56dp" android:text="एजेंट केवल अनुमत साइटों पर बदलाव करे" android:textColor="@color/gf_text" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:lineSpacingExtra="3dp" android:text="हर पंक्ति में एक पूरा origin लिखें; पथ और वाइल्डकार्ड नहीं। केवल देखने वाले अनुरोध प्रभावित नहीं होते।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />

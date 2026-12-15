@@ -7,6 +7,8 @@ printed, added to artifacts, or sent anywhere except the emulator's loopback ser
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import hashlib
 import http.server
 import json
@@ -281,11 +283,15 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         body = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>
 <title>{title}</title></head><body style='font:22px sans-serif;padding:24px;background:#fff;color:#222'>
 <h1>{title}</h1><p>Local browser test page.</p>
+<canvas id='gpu' width='160' height='100' style='width:160px;height:100px'></canvas>
+<script>window.webglReady=false; try {{const c=document.querySelector('#gpu'); const gl=c.getContext('webgl', {{preserveDrawingBuffer:true}}); if(gl) {{gl.clearColor(1,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);window.webglReady=true;}}}} catch(e) {{}}</script>
 <a style='display:block;padding:24px;background:#eee' href='/two'>Open second page</a>
 <p><label>Plain <input id='plain' type='text'></label></p>
 <p><label>Password <input id='password' type='password'></label></p>
 <p><label>Code <input id='otp' type='text' autocomplete='one-time-code'></label></p>
 <button id='clickOnce' onclick='window.gfClicks=(window.gfClicks||0)+1'>Count click</button>
+<div id='editor' contenteditable='true' role='textbox' style='border:1px solid black;min-height:50px'></div>
+<script>window.keyEvidence=[];document.querySelector('#editor').addEventListener('keydown',function(e){{window.keyEvidence.push({{key:e.key,trusted:e.isTrusted}})}});</script>
 </body></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -384,6 +390,18 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         if status != 200 or not media_agents or media_agents[-1] != actual_agent:
             raise AssertionError("Media request did not use the actual WebView user agent")
         passed("ब्राउज़र और स्थानीय मीडिया डाउनलोड में असली WebView पहचान; फ़ोन की नकली पहचान नहीं")
+        status, result = post_profile(token, "evaluate", {"js": "window.webglReady"})
+        if status != 200 or result.get("result") is not True:
+            raise AssertionError("GPU canvas fixture was not available")
+        status, result = post_profile(token, "screenshot", {"quality": 90, "maxWidth": 720})
+        if status != 200:
+            raise AssertionError("PixelCopy screenshot failed")
+        from PIL import Image
+        image = Image.open(io.BytesIO(base64.b64decode(result["image_b64"]))).convert("RGB")
+        pixels = list(image.resize((image.width // 2, image.height // 2)).getdata())
+        if sum(1 for r, g, b in pixels if r > 180 and g < 90 and b > 160) < 100:
+            raise AssertionError("PixelCopy did not capture the visible GPU-colored canvas")
+        passed("PixelCopy चित्र में GPU canvas के रंगीन पिक्सेल मिले")
         status, result = post_profile(token, "type", {"selector": "#plain", "text": "sampletext", "clear": True})
         if status != 200:
             raise AssertionError(f"Ordinary input was rejected: HTTP {status}")
@@ -412,6 +430,20 @@ def run(apk: Path, previous_apk: Path | None) -> None:
         if status != 200 or result.get("result") != paced_text:
             raise AssertionError("Paced typing did not enter all 40 fixture characters exactly")
         passed("WebView में सामान्य और गति-नियंत्रित 40 अक्षरों की लिखाई सही पहुँची")
+        status, _ = post_profile(token, "type", {"selector": "#editor", "text": "editor sample", "clear": True})
+        if status != 200:
+            raise AssertionError("Contenteditable typing failed")
+        status, result = post_profile(token, "evaluate", {"js": "document.querySelector('#editor').innerText"})
+        if status != 200 or result.get("result") != "editor sample":
+            raise AssertionError("Contenteditable text did not arrive exactly")
+        status, _ = post_profile(token, "keyboard", {"key": "Enter"})
+        if status != 200:
+            raise AssertionError("Native Enter injection failed")
+        status, result = post_profile(token, "evaluate", {"js": "JSON.stringify(window.keyEvidence)"})
+        key_evidence = json.loads(result.get("result", "[]")) if status == 200 else []
+        if not any(item.get("key") == "Enter" and item.get("trusted") is True for item in key_evidence):
+            raise AssertionError("WebView did not observe a trusted Enter event")
+        passed("contenteditable में लिखाई और देशी Enter पर isTrusted=true; यह CDP परीक्षण नहीं है")
         status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#password').focus(); 'ok'"})
         if status != 200:
             raise AssertionError("Could not focus the local test password field")

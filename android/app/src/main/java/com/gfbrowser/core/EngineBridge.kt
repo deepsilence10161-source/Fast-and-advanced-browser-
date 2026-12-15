@@ -51,6 +51,8 @@ interface EngineBridge {
     suspend fun mediaList(): List<Map<String, Any?>>
     suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?>
 
+    fun tabLimit(): Int = 8
+    fun networkRoutes(): List<Map<String, Any?>> = emptyList()
     suspend fun listTabs(): List<Map<String, Any?>>
     suspend fun openTab(url: String, name: String?): Map<String, Any?>
     suspend fun closeTab(tabId: String)

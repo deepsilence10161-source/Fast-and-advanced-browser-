@@ -127,7 +127,7 @@ class CommandLayer(
     private fun isReadOnlyEndpoint(endpoint: String): Boolean {
         return endpoint in setOf(
             "tabs_get", "snapshot", "console", "errors", "dialogs", "media", "downloads",
-            "screenshot", "metrics", "access_list",
+            "screenshot", "metrics", "access_list", "network",
         )
     }
 
@@ -214,6 +214,7 @@ class CommandLayer(
             rest == "/errors" && method == "GET" -> mapOf("entries" to state.errors.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/dialogs" && method == "GET" -> mapOf("entries" to state.dialogs.takeLast(query["limit"]?.toIntOrNull() ?: 100))
             rest == "/evaluate" && method == "POST" -> evaluate(body, principal)
+            rest == "/network" && method == "GET" -> network(principal)
             rest == "/media" && method == "GET" -> media(principal)
             rest == "/media/download" && method == "POST" -> mediaDownload(body, principal)
             rest == "/screencast" && method == "POST" -> screencast(body, principal)
@@ -300,7 +301,7 @@ class CommandLayer(
     private suspend fun tabsList(principal: AuthPrincipal?): Map<String, Any?> {
         authorize(principal, "tabs_get")
         val tabs = engine.listTabs()
-        return mapOf("tabs" to tabs, "active" to tabs.firstOrNull { it["active"] == true }?.get("id"))
+        return mapOf("tabs" to tabs, "active" to tabs.firstOrNull { it["active"] == true }?.get("id"), "limit" to engine.tabLimit())
     }
 
     private suspend fun tabsMutate(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
@@ -547,6 +548,11 @@ class CommandLayer(
             throw ApiError.payloadTooLarge("evaluate result exceeded ${config.evalMaxResultBytes} bytes.")
         }
         return mapOf("result" to result)
+    }
+
+    private fun network(principal: AuthPrincipal?): Map<String, Any?> {
+        authorize(principal, "network")
+        return mapOf("routes" to engine.networkRoutes(), "limit" to 100)
     }
 
     // ---------------- routes: media ----------------

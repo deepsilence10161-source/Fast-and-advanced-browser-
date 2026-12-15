@@ -41,6 +41,15 @@
         </LinearLayout>
 
         <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="मापन" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:id="@+id/metricPanel" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:text="मापन अभी उपलब्ध नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+        </LinearLayout>
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="हाल के डाउनलोड" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
+            <TextView android:id="@+id/downloadPanel" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:lineSpacingExtra="3dp" android:text="अभी कोई डाउनलोड नहीं है।" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/GfPanelCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="ताज़ा झलक" android:textColor="@color/gf_text" android:textSize="17sp" android:textStyle="bold" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="सक्रिय होने पर हाल की तीन झलकियाँ" android:textColor="@color/gf_text_muted" android:textSize="13sp" />
             <LinearLayout android:id="@+id/liveStrip" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:orientation="horizontal" />

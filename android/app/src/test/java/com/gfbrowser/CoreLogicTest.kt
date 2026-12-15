@@ -402,4 +402,14 @@ class CoreLogicTest {
         assertNull(AccessStore(persisted).resolve(token))
     }
 
+    @Test fun networkRouteIsAdditiveAndReadOnlyAndTabsExposeLimit() = runBlocking {
+        val l = layer()
+        val read = AuthPrincipal("scoped", "read")
+        val tabs = l.dispatch("GET", "/v1/profiles/default/tabs", emptyMap(), null, read)
+        assertEquals(8, tabs["limit"])
+        val network = l.dispatch("GET", "/v1/profiles/default/network", emptyMap(), null, read)
+        assertEquals(100, network["limit"])
+        assertEquals(emptyList<Any>(), network["routes"])
+    }
+
 }

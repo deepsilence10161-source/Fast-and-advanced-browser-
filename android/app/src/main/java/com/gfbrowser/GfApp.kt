@@ -11,6 +11,7 @@ import com.gfbrowser.core.AgentState
 import com.gfbrowser.core.AgentSitePolicy
 import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RelayUrlPolicy
+import com.gfbrowser.core.RelayBootstrap
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.GfConfig
@@ -20,9 +21,17 @@ import com.gfbrowser.core.RateLimiter
 import com.gfbrowser.core.SecretMigration
 import com.gfbrowser.core.SecretStore
 import com.gfbrowser.net.HttpApi
+import com.gfbrowser.net.BootstrapFetcher
 import com.gfbrowser.net.RelayClient
 import com.gfbrowser.web.WebViewEngine
 import java.security.SecureRandom
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 
 /** Process-wide singleton. Keeps the agent engine alive while any activity or service runs. */
@@ -35,8 +44,13 @@ class GfApp : Application() {
     lateinit var engine: WebViewEngine
     lateinit var layer: CommandLayer
     lateinit var httpApi: HttpApi
-    var relay: RelayClient? = null
+    @Volatile var relay: RelayClient? = null
         private set
+    private val bootstrapScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bootstrapFetcher = BootstrapFetcher()
+    private var bootstrapJob: Job? = null
+    private var relayGeneration = 0L
+    private var activeRelayUrl: String? = null // never displayed or logged
 
     val config: GfConfig get() = GfConfig(
         relayUrl = relayUrl(),
@@ -100,6 +114,8 @@ class GfApp : Application() {
         httpApi = HttpApi(layer) { masterToken() }
         initialised = true
         applyRuntimePreferences()
+        // Startup resolution is allowed with GF OFF, but never opens a WebSocket.
+        if (relayMode() == "auto") ensureBootstrapResolution()
     }
 
     private fun ensureSecrets() {
@@ -144,13 +160,33 @@ class GfApp : Application() {
 
     fun relayHmacKey(): String? = secrets.getString(KEY_RELAY_HMAC, null)?.takeIf { it.isNotBlank() }
 
-    fun saveRelayCredentials(url: String?, key: String?) {
+    fun relayMode(): String = secrets.getString(KEY_RELAY_MODE, "manual") ?: "manual"
+
+    fun relayBootstrapUrl(): String? = secrets.getString(KEY_RELAY_BOOTSTRAP_URL, null)?.takeIf { it.isNotBlank() }
+
+    @Synchronized fun saveRelayCredentials(url: String?, key: String?) {
         require((url == null && key == null) || (RelayUrlPolicy.isAllowed(url) && !key.isNullOrBlank())) {
             "Relay configuration requires WSS without URL credentials."
         }
-        if (!secrets.edit().putString(KEY_RELAY_URL, url).putString(KEY_RELAY_HMAC, key).commit()) {
+        if (!secrets.edit().putString(KEY_RELAY_URL, url).putString(KEY_RELAY_HMAC, key)
+                .putString(KEY_RELAY_MODE, "manual").commit()) {
             throw IllegalStateException("Secure relay settings could not be saved.")
         }
+        relayGeneration++
+        bootstrapJob?.cancel()
+        bootstrapJob = null
+    }
+
+    @Synchronized fun saveRelayBootstrap(configUrl: String, key: String) {
+        require(RelayBootstrap.isConfigUrl(configUrl) && key.isNotBlank()) { "Bootstrap requires an HTTPS URL and a key." }
+        val changed = relayBootstrapUrl() != configUrl || relayHmacKey() != key
+        val editor = secrets.edit().putString(KEY_RELAY_BOOTSTRAP_URL, configUrl)
+            .putString(KEY_RELAY_HMAC, key).putString(KEY_RELAY_MODE, "auto")
+        if (changed) editor.putLong(KEY_RELAY_BOOTSTRAP_TIMESTAMP, 0L)
+        if (!editor.commit()) throw IllegalStateException("Secure bootstrap settings could not be saved.")
+        relayGeneration++
+        bootstrapJob?.cancel()
+        bootstrapJob = null
     }
 
     private fun readOrigins(key: String): Set<String> = runCatching {
@@ -176,45 +212,82 @@ class GfApp : Application() {
         engine.refreshBridgeConfiguration()
     }
 
-    fun setGfModeEnabled(enabled: Boolean) {
+    @Synchronized fun setGfModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_GF_MODE, enabled).apply()
         layer.setGfMode(enabled)
         applyRuntimePreferences()
         persistSecrets()
     }
 
-    fun applyRuntimePreferences() {
+    @Synchronized fun applyRuntimePreferences() {
         if (state.gfMode) {
-            if (!httpApi.isRunning) {
-                runCatching { httpApi.start("127.0.0.1", 8787) }
-            }
-            val relayUrl = relayUrl()
-            val relayKey = relayHmacKey()
-            if (RelayUrlPolicy.isAllowed(relayUrl) && !relayKey.isNullOrBlank() && relay == null) {
-                relay = RelayClient(layer, requireNotNull(relayUrl), relayKey).also { it.start() }
+            if (!httpApi.isRunning) runCatching { httpApi.start("127.0.0.1", 8787) }
+            if (relayMode() == "auto") {
+                ensureBootstrapResolution()
+            } else {
+                val url = relayUrl()
+                val key = relayHmacKey()
+                if (RelayUrlPolicy.isAllowed(url) && !key.isNullOrBlank()) connectRelay(requireNotNull(url), key)
             }
         } else {
             httpApi.stop()
-            relay?.stop()
-            relay = null
+            stopRelay()
+            bootstrapJob?.cancel()
+            bootstrapJob = null
+            relayGeneration++
+        }
+    }
+
+    @Synchronized private fun connectRelay(url: String, key: String) {
+        if (!state.gfMode || !RelayUrlPolicy.isAllowed(url)) return
+        if (relay != null && activeRelayUrl == url) return
+        stopRelay()
+        relay = RelayClient(layer, url, key).also { it.start() }
+        activeRelayUrl = url
+    }
+
+    @Synchronized private fun ensureBootstrapResolution() {
+        if (relayMode() != "auto" || bootstrapJob?.isActive == true) return
+        val configUrl = relayBootstrapUrl() ?: return
+        val key = relayHmacKey() ?: return
+        val generation = relayGeneration
+        bootstrapJob = bootstrapScope.launch {
+            do {
+                val latest = secrets.getLong(KEY_RELAY_BOOTSTRAP_TIMESTAMP, 0L)
+                val found = bootstrapFetcher.fetch(configUrl, key, latest)
+                synchronized(this@GfApp) {
+                    if (generation != relayGeneration || relayMode() != "auto") return@launch
+                    if (found != null && found.timestamp >= secrets.getLong(KEY_RELAY_BOOTSTRAP_TIMESTAMP, 0L)) {
+                        if (secrets.edit().putLong(KEY_RELAY_BOOTSTRAP_TIMESTAMP, found.timestamp).commit() && state.gfMode) {
+                            connectRelay(found.url, key)
+                        }
+                    }
+                }
+                if (!synchronized(this@GfApp) { state.gfMode }) break
+                delay(60_000)
+            } while (isActive)
         }
     }
 
     /** Stops and clears the relay client (used from Settings when relay config changes). */
-    fun stopRelay() {
+    @Synchronized fun stopRelay() {
         relay?.stop()
         relay = null
+        activeRelayUrl = null
     }
 
     /** Hard kill for panic handling: closes listener and relay instantly. */
-    fun emergencyStopAgentChannels() {
+    @Synchronized fun emergencyStopAgentChannels() {
         httpApi.stop()
-        relay?.stop()
-        relay = null
+        stopRelay()
+        bootstrapJob?.cancel()
+        bootstrapJob = null
+        relayGeneration++
     }
 
     fun relayStatus(): String = when {
         !state.gfMode -> "OFF"
+        relay == null && relayMode() == "auto" -> "bootstrap pending"
         relay == null && relayUrl() != null && !RelayUrlPolicy.isAllowed(relayUrl()) -> "invalid secure URL"
         relay == null -> "not configured"
         relay?.isConnected == true -> "connected"
@@ -228,6 +301,9 @@ class GfApp : Application() {
         const val KEY_GF_MODE = "gf_mode"
         const val KEY_RELAY_URL = "relay_url"
         const val KEY_RELAY_HMAC = "relay_hmac"
+        const val KEY_RELAY_MODE = "relay_mode"
+        const val KEY_RELAY_BOOTSTRAP_URL = "relay_bootstrap_url"
+        const val KEY_RELAY_BOOTSTRAP_TIMESTAMP = "relay_bootstrap_timestamp"
         const val KEY_SITE_POLICY = "site_policy"
         const val KEY_SITE_ORIGINS = "site_origins"
         const val KEY_BRIDGE_ORIGINS = "bridge_origins"

@@ -1,13 +1,19 @@
 package com.gfbrowser.web
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
+import android.view.KeyEvent
+import android.view.KeyCharacterMap
+import android.view.PixelCopy
+import android.view.Window
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -25,6 +31,8 @@ import com.gfbrowser.core.AgentState
 import com.gfbrowser.core.BridgeMessagePolicy
 import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RateLimiter
+import com.gfbrowser.core.PrivateNetworkRoutes
+import com.gfbrowser.core.TabBudget
 import com.gfbrowser.core.ApiError
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.FileRefPolicy
@@ -42,6 +50,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -113,11 +122,16 @@ class WebViewEngine(
     private val tabCounter = AtomicInteger(0)
     private var activeTabId: String = "main"
     private var container: FrameLayout? = null
+    private var captureWindow: WeakReference<Window>? = null
+
+    fun attachCaptureWindow(window: Window) { captureWindow = WeakReference(window) }
+    fun detachCaptureWindow() { captureWindow = null }
     private val consoleLog = ArrayDeque<Map<String, Any?>>()
     private val errorLog = ArrayDeque<Map<String, Any?>>()
     private val dialogLog = ArrayDeque<Map<String, Any?>>()
     private val downloads = ArrayDeque<Map<String, Any?>>()
     private val pendingPageLoads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val privateRoutes = PrivateNetworkRoutes(100)
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -244,6 +258,11 @@ class WebViewEngine(
         })
         configureBridge(webView)
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse? {
+                privateRoutes.record(request.url.toString(), request.method, request.isForMainFrame)
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 return uri.scheme != "http" && uri.scheme != "https" && uri.scheme != "about"
@@ -721,19 +740,25 @@ class WebViewEngine(
     }
 
     override suspend fun pressKey(key: String) {
-        evalRaw(activeTab().webView, """
-            (function () {
-              var codes = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
-              var el = document.activeElement || document.body;
-              var code = codes[${SnapshotScripts.jsonString(key)}] || (${SnapshotScripts.jsonString(key)}.length === 1 ? ${SnapshotScripts.jsonString(key)}.toUpperCase().charCodeAt(0) : 0);
-              var keyName = ${SnapshotScripts.jsonString(key)};
-              ['keydown', 'keypress', 'keyup'].forEach(function (type) {
-                el.dispatchEvent(new KeyboardEvent(type, { key: keyName, code: keyName, keyCode: code, which: code, bubbles: true, cancelable: true }));
-              });
-              if (keyName === 'Enter' && el.form) { try { el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); } catch (e) {} }
-              return 'ok';
-            })()
-        """.trimIndent())
+        // Android KeyEvents enter through WebView's native input pipeline, rather than
+        // DOM dispatchEvent. CDP debugging is deliberately not enabled in release.
+        val codes = mapOf(
+            "Enter" to KeyEvent.KEYCODE_ENTER, "Tab" to KeyEvent.KEYCODE_TAB,
+            "Escape" to KeyEvent.KEYCODE_ESCAPE, "Backspace" to KeyEvent.KEYCODE_DEL,
+            "Delete" to KeyEvent.KEYCODE_FORWARD_DEL, "ArrowDown" to KeyEvent.KEYCODE_DPAD_DOWN,
+            "ArrowUp" to KeyEvent.KEYCODE_DPAD_UP, "ArrowLeft" to KeyEvent.KEYCODE_DPAD_LEFT,
+            "ArrowRight" to KeyEvent.KEYCODE_DPAD_RIGHT, " " to KeyEvent.KEYCODE_SPACE,
+        )
+        val now = android.os.SystemClock.uptimeMillis()
+        val events = codes[key]?.let { code ->
+            arrayOf(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0))
+        } ?: if (key.length == 1) KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(key.toCharArray()) else null
+        if (events == null) throw ApiError.badRequest("Unsupported key.")
+        val tab = onMainResult { activeTab() }
+        onMainResult {
+            if (!tab.webView.isShown || !tab.webView.requestFocus()) throw ApiError.unavailable("The browser view is not visible for keyboard input.")
+            events.forEach { tab.webView.dispatchKeyEvent(it) }
+        }
     }
 
     // ---------------- EngineBridge: touch + wheel for humanizer ----------------
@@ -815,31 +840,57 @@ class WebViewEngine(
             val info = runCatching { JSONObject(decodeJsResult(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})"))?.toString() ?: "{}") }.getOrDefault(JSONObject())
             Triple(info.optDouble("h", 0.0), info.optDouble("innerH", 0.0), info.optDouble("y", 0.0))
         }.getOrDefault(Triple(0.0, 0.0, 0.0))
-        val capture = onMainResult { captureView(tab.webView) }
-        if (!fullPage || pageInfo.first <= pageInfo.second * 1.05) {
-            frames += capture
-        } else {
-            frames += capture
-            val originalY = pageInfo.third
-            val steps = ((pageInfo.first / pageInfo.second).toInt() + 1).coerceAtMost(12)
-            val step = (pageInfo.second * 0.95)
-            for (index in 1 until steps) {
-                evalRaw(tab.webView, "window.scrollTo(0, ${originalY + step * index})")
-                kotlinx.coroutines.delay(180)
-                frames += onMainResult { captureView(tab.webView) }
+        var scrolled = false
+        try {
+            frames += captureView(tab.webView)
+            if (fullPage && pageInfo.second > 0 && pageInfo.first > pageInfo.second * 1.05) {
+                val steps = ((pageInfo.first / pageInfo.second).toInt() + 1).coerceAtMost(12)
+                val step = pageInfo.second * 0.95
+                for (index in 1 until steps) {
+                    scrolled = true
+                    evalRaw(tab.webView, "window.scrollTo(0, ${pageInfo.third + step * index})")
+                    kotlinx.coroutines.delay(180)
+                    frames += captureView(tab.webView)
+                }
             }
-            evalRaw(tab.webView, "window.scrollTo(0, $originalY)")
+            return stitchAndEncode(frames, quality, maxWidth)
+        } finally {
+            if (scrolled) withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { withTimeout(1_000) { evalRaw(tab.webView, "window.scrollTo(0, ${pageInfo.third})") } }
+            }
+            frames.forEach { if (!it.isRecycled) it.recycle() }
         }
-        return stitchAndEncode(frames, quality, maxWidth)
     }
 
-    private fun captureView(view: WebView): Bitmap {
-        val width = view.width.coerceAtLeast(1)
-        val height = view.height.coerceAtLeast(1)
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        view.draw(canvas)
-        return bitmap
+    /** Window PixelCopy captures the visible GPU-backed view, not hidden/background content. */
+    private suspend fun captureView(view: WebView): Bitmap {
+        val deferred = CompletableDeferred<Bitmap>()
+        onMain {
+            if (deferred.isCancelled) return@onMain
+            val window = captureWindow?.get()
+            if (window == null || !view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
+                deferred.completeExceptionally(ApiError.unavailable("The browser must be visible for PixelCopy capture."))
+                return@onMain
+            }
+            val location = IntArray(2)
+            view.getLocationInWindow(location)
+            val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            try {
+                PixelCopy.request(window, rect, bitmap, { result ->
+                    if (result == PixelCopy.SUCCESS && !deferred.isCancelled) deferred.complete(bitmap)
+                    else {
+                        bitmap.recycle()
+                        if (!deferred.isCancelled) deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view (code $result)."))
+                    }
+                }, main)
+            } catch (_: Exception) {
+                bitmap.recycle()
+                deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view."))
+            }
+        }
+        return try { withTimeout(5_000) { deferred.await() } }
+        finally { if (!deferred.isCompleted) deferred.cancel() }
     }
 
     private fun stitchAndEncode(frames: List<Bitmap>, quality: Int, maxWidth: Int): ByteArray {
@@ -861,20 +912,26 @@ class WebViewEngine(
         } else combined
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
-        return out.toByteArray()
+        val bytes = out.toByteArray()
+        if (scaled !== combined) scaled.recycle()
+        if (combined !in frames) combined.recycle()
+        return bytes
     }
 
     override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? {
         return runCatching {
             val tab = onMainResult { activeTab() }
-            val bitmap = onMainResult { captureView(tab.webView) }
+            val bitmap = captureView(tab.webView)
             val scaled = if (bitmap.width > maxWidth) {
                 val ratio = maxWidth.toDouble() / bitmap.width
                 Bitmap.createScaledBitmap(bitmap, maxWidth, (bitmap.height * ratio).toInt().coerceAtLeast(1), true)
             } else bitmap
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
-            out.toByteArray()
+            val bytes = out.toByteArray()
+            if (scaled !== bitmap) scaled.recycle()
+            bitmap.recycle()
+            bytes
         }.getOrNull()
     }
 
@@ -980,6 +1037,15 @@ class WebViewEngine(
 
     // ---------------- EngineBridge: tabs ----------------
 
+    override fun tabLimit(): Int {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        return TabBudget.limit(info.totalMem, info.lowMemory)
+    }
+
+    override fun networkRoutes(): List<Map<String, Any?>> = privateRoutes.snapshot()
+
     override suspend fun listTabs(): List<Map<String, Any?>> {
         return onMainResult {
             tabs.values.map { tab ->
@@ -996,6 +1062,8 @@ class WebViewEngine(
 
     override suspend fun openTab(url: String, name: String?): Map<String, Any?> {
         return onMainResult {
+            val limit = tabLimit()
+            if (tabs.size >= limit) throw ApiError(429, "rate_limited", "Tab limit reached.", "tab_limit")
             val id = newTabId()
             val tab = createTabInternal(id, url, name, loadImmediately = false)
             tab.title = name ?: ""
