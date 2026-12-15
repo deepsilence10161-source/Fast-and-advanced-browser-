@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 from fake_device_relay_e2e import envelope, sign
 
@@ -86,6 +87,103 @@ def write_report(path: Path, report: dict) -> None:
     os.chmod(path, 0o600)
 
 
+def valid_type_evidence(raw: object) -> bool:
+    """Allow only line breaks caused by Enter after the exact 40-character input."""
+    try:
+        evidence = json.loads(raw)
+        text, events = evidence.get("text"), evidence.get("keys")
+        return isinstance(text, str) and text.rstrip("\r\n") == TEST_TEXT and isinstance(events, list) and any(
+            isinstance(event, dict) and event.get("key") == "Enter" and event.get("trusted") is True for event in events
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def valid_heartbeat(message: object, key: str) -> bool:
+    """Check freshness and signature without logging heartbeat contents."""
+    try:
+        if not isinstance(message, dict) or message.get("op") != "heartbeat":
+            return False
+        ident, ts, args, signature = (message.get(k) for k in ("id", "ts", "args", "sig"))
+        if not isinstance(ident, str) or type(ts) is not int or not isinstance(args, str) or not isinstance(signature, str):
+            return False
+        return abs(int(time.time() * 1000) - ts) <= 300_000 and hmac.compare_digest(
+            sign(key, ident, ts, "heartbeat", args), signature
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+async def monitor_heartbeats(socket, key: str, fixture_url: str) -> None:
+    """Drain heartbeats until closure; abort on a non-fixture or invalid heartbeat.
+
+    The fixture guard cannot retract metadata already sent or eliminate the race
+    between a heartbeat and a page switch. Never print the received data.
+    """
+    try:
+        async for raw in socket:
+            try:
+                message = json.loads(raw)
+            except (TypeError, ValueError):
+                print("FAIL: invalid relay message; closing test session", flush=True)
+                return
+            if not isinstance(message, dict):
+                print("FAIL: invalid relay message; closing test session", flush=True)
+                return
+            if message.get("op") != "heartbeat":
+                # There are no commands pending during monitoring. Do not print
+                # unsolicited responses, which may contain sensitive data.
+                continue
+            if not valid_heartbeat(message, key) or not is_fixture_heartbeat(message["args"], fixture_url):
+                print("FAIL: later heartbeat was invalid or not the isolated fixture; closing session", flush=True)
+                return
+            print("INFO: additional signed fixture heartbeat", flush=True)
+    except ConnectionClosed:
+        # Disconnect may be caused by GF OFF, the tunnel, server or network.
+        pass
+
+
+async def wait_for_confirmation(socket, key: str, fixture_url: str) -> bool:
+    """Wait for Enter without leaving an uncancellable stdin thread behind.
+
+    The manual guide specifies an interactive Unix-like terminal. Monitoring in
+    parallel lets a disconnect release this session even if Enter is not pressed.
+    """
+    loop = asyncio.get_running_loop()
+    entered = loop.create_future()
+    try:
+        fd = sys.stdin.fileno()
+
+        def on_stdin():
+            if entered.done():
+                return
+            try:
+                char = os.read(fd, 1)
+            except OSError:
+                char = b""
+            if not char:
+                entered.set_result(False)
+            elif char == b"\n":
+                entered.set_result(True)
+
+        loop.add_reader(fd, on_stdin)
+    except (OSError, ValueError, NotImplementedError):
+        print("FAIL: an interactive Unix-like terminal is required", flush=True)
+        return False
+    monitoring = asyncio.create_task(monitor_heartbeats(socket, key, fixture_url))
+    try:
+        done, _ = await asyncio.wait({entered, monitoring}, return_when=asyncio.FIRST_COMPLETED)
+        return entered in done and entered.result() and not monitoring.done()
+    finally:
+        loop.remove_reader(fd)
+        if not monitoring.done():
+            monitoring.cancel()
+        try:
+            await monitoring
+        except asyncio.CancelledError:
+            pass
+
+
 async def run(args):
     key = args.key_file.read_text(encoding="utf-8").strip()
     if len(key) < 32:
@@ -145,6 +243,7 @@ async def run(args):
             await socket.close(code=1013, reason="one test at a time")
             return
         active = True
+        verified = False
         try:
             # Every accepted phone session gets a fresh report; a previous PASS
             # must not carry over to a later incomplete or failed attempt.
@@ -152,11 +251,9 @@ async def run(args):
             report["complete"] = False
             write_report(args.results_file, report)
             incoming = json.loads(await asyncio.wait_for(socket.recv(), 45))
-            signed = isinstance(incoming.get("args"), str) and incoming.get("op") == "heartbeat" and hmac.compare_digest(
-                sign(key, incoming.get("id", ""), incoming.get("ts", 0), incoming.get("op", ""), incoming.get("args", "")), incoming.get("sig", ""))
-            fresh = abs(int(time.time() * 1000) - incoming.get("ts", 0)) <= 300_000
-            mark("signed heartbeat", bool(signed and fresh))
-            if not signed or not fresh:
+            signed = valid_heartbeat(incoming, key)
+            mark("signed heartbeat", signed)
+            if not signed:
                 return
             if not args.relay_url_file:
                 mark("isolated fixture configuration", False, "relay URL file is required for the navigation test")
@@ -171,15 +268,23 @@ async def run(args):
             mark("heartbeat is isolated fixture", fixture_heartbeat)
             if not fixture_heartbeat:
                 return
+            verified = True
+            if args.monitor_only:
+                print("INFO: monitor-only; no test commands will be sent", flush=True)
+                await monitor_heartbeats(socket, key, fixture_url)
+                return
             print("फोन पर परीक्षण पृष्ठ दिखाई दे तो यहाँ Enter दबाएँ।", flush=True)
-            await asyncio.to_thread(sys.stdin.readline)
+            if not await wait_for_confirmation(socket, key, fixture_url):
+                print("INFO: no test sequence started", flush=True)
+                return
             steps = [
                 ("health", {}, "health", 200),
-                # Read-only precondition returning only a boolean, not the active
-                # URL or any page contents. Stop before screenshot/input if wrong.
-                ("evaluate", {"js": "location.href === new URL(" + json.dumps(fixture_url) + ").href"}, "verify isolated fixture", 200),
+                # Read-only precondition returns only a boolean. Requiring the
+                # top of the page also makes the post-scroll check meaningful.
+                ("evaluate", {"js": "location.href === new URL(" + json.dumps(fixture_url) + ").href && Math.abs(window.scrollY) < 1"}, "verify isolated fixture at top", 200),
                 ("screenshot", {"quality": 75, "maxWidth": 720}, "screenshot", 200),
-                ("human_scroll", {"kind": "wheel", "direction": 1}, "human/scroll", 200),
+                ("human_scroll", {"kind": "reel", "direction": 1}, "human/scroll", 200),
+                ("evaluate", {"js": "window.scrollY > 5"}, "verify page scrolled", 200),
                 ("media", {}, "audio source discovery", 200),
                 ("media_download", {"index": 0, "maxBytes": 100_000, "filename": "gf-test-audio.wav"}, "audio download", 200),
                 ("POST /v1/profiles/default/file/pull", {}, "downloaded audio file pull", 200),
@@ -220,7 +325,7 @@ async def run(args):
                     mark(label, False, "no response; result may be unknown; do not automatically retry")
                     break
                 ok = isinstance(result, dict) and result.get("status") == expected_status
-                if ok and label == "verify isolated fixture":
+                if ok and label in ("verify isolated fixture at top", "verify page scrolled"):
                     ok = isinstance(result.get("result"), dict) and result["result"].get("result") is True
                 if ok and op == "screenshot":
                     try:
@@ -256,10 +361,8 @@ async def run(args):
                     ok = backend in ("cdp", "android-keyevent")
                 if ok and label == "text and isTrusted check":
                     try:
-                        evidence = json.loads(result["result"]["result"])
-                        ok = evidence.get("text", "").startswith(TEST_TEXT) and any(
-                            event.get("key") == "Enter" and event.get("trusted") is True for event in evidence.get("keys", []))
-                    except Exception:
+                        ok = valid_type_evidence(result["result"]["result"])
+                    except (KeyError, TypeError):
                         ok = False
                 if ok and expected_status == 403:
                     ok = result.get("reason") == "credential_field_focused"
@@ -277,12 +380,18 @@ async def run(args):
                     break
             report["complete"] = all(step["result"] == "PASS" for step in report["steps"]) and len(report["steps"]) == len(steps) + 2
             write_report(args.results_file, report)
-            print("जाँच समाप्त। GF बंद करके पृथक परीक्षण रिले को रोकें।", flush=True)
+            if report["complete"]:
+                print("INFO: sequence complete; save the report; monitoring until disconnect", flush=True)
+                await monitor_heartbeats(socket, key, fixture_url)
+            else:
+                print("FAIL: sequence incomplete; closing test session", flush=True)
         except Exception:
             mark("relay exchange", False, "connection or protocol error; no response details saved")
         finally:
             active = False
             await socket.close()
+            if verified:
+                print("INFO: verified relay WebSocket closed; check cause separately", flush=True)
 
     async with serve(handle, "127.0.0.1", args.port, process_request=process_request, max_size=8 * 1024 * 1024):
         print("पृथक परीक्षण सर्वर केवल इसी कंप्यूटर के loopback पर तैयार है। उत्पादन रिले का उपयोग नहीं हुआ।", flush=True)
@@ -295,6 +404,7 @@ def main():
     parser.add_argument("--results-file", type=Path, required=True)
     parser.add_argument("--relay-url-file", type=Path)
     parser.add_argument("--port", type=int, default=9881)
+    parser.add_argument("--monitor-only", action="store_true", help="observe fixture heartbeats and disconnect; send no test commands")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
