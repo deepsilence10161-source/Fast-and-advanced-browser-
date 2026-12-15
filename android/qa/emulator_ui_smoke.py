@@ -411,10 +411,29 @@ def assert_contrast() -> None:
 class Fixture(http.server.BaseHTTPRequestHandler):
     hits: list[str] = []
     agents: list[tuple[str, str]] = []
+    cookie_paths: list[str] = []
 
     def do_GET(self) -> None:
         Fixture.hits.append(self.path)
         Fixture.agents.append((self.path, self.headers.get("User-Agent", "")))
+        # A noncredential, HttpOnly fixture cookie is checked in server memory;
+        # no actual cookie value or header is written to reports/artifacts.
+        if "gf_fixture_cookie=not-a-login" in self.headers.get("Cookie", ""):
+            Fixture.cookie_paths.append(self.path)
+        if self.path == "/cookie-seed" or self.path.startswith("/session-tab-") or self.path.startswith("/history-"):
+            title = ("Cookie Seed" if self.path == "/cookie-seed" else
+                     self.path.strip("/").replace("-", " ").title())
+            body = ("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    f"<title>{title}</title></head><body><h1>{title}</h1>"
+                    "<input id='plain' type='text'><input id='password' type='password'></body></html>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            if self.path == "/cookie-seed":
+                self.send_header("Set-Cookie", "gf_fixture_cookie=not-a-login; Max-Age=86400; HttpOnly; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/prosemirror-bundle.js":
             body = Path("android/qa/fixtures/prosemirror-bundle.js").read_bytes()
             self.send_response(200)
@@ -458,7 +477,140 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> None:
+def get_tabs(token: str) -> dict:
+    request = urllib.request.Request("http://127.0.0.1:18787/v1/profiles/default/tabs",
+                                     headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def process_death_session_test(token: str) -> None:
+    """Disposable emulator only; no login, real account or production relay."""
+    tap_id("navSettings")
+    toggle = wait_id("switchGfMode")
+    if toggle.get("checked") != "true":
+        tap(toggle)
+    health_available(True)
+    wait_status(token, 200)
+    tap_id("navBrowse")
+    before = get_tabs(token)
+    active = before["active"]
+    for item in before["tabs"]:
+        if item["id"] != active:
+            status, _ = post_profile(token, "tabs", {"action": "close", "tab_id": item["id"]})
+            if status != 200:
+                raise AssertionError("Could not prepare five-tab session fixture")
+    status, result = post_profile(token, "goto", {"url": "http://127.0.0.1:18765/cookie-seed", "timeoutMs": 10000})
+    if status != 200 or not result.get("loaded"):
+        raise AssertionError("Could not set the persistent dummy cookie")
+    for i in range(1, 5):
+        status, _ = post_profile(token, "tabs", {"action": "open", "url": f"http://127.0.0.1:18765/session-tab-{i}"})
+        if status != 200:
+            raise AssertionError("Could not open five session tabs")
+    status, _ = post_profile(token, "tabs", {"action": "focus", "tab_id": active})
+    if status != 200:
+        raise AssertionError("Could not focus history fixture")
+    for suffix in ("a", "b", "c"):
+        status, result = post_profile(token, "goto", {"url": f"http://127.0.0.1:18765/history-{suffix}", "timeoutMs": 10000})
+        if status != 200 or not result.get("loaded"):
+            raise AssertionError("Could not build navigation order fixture")
+    status, _ = post_profile(token, "back", {})
+    if status != 200:
+        raise AssertionError("Could not move back before process kill")
+    wait_url("/history-b")
+    status, _ = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value='dummy-form-only';document.querySelector('#password').value='dummy-password-only';'ok'"})
+    if status != 200:
+        raise AssertionError("Could not prepare inert form fixture")
+    status, cookie_js = post_profile(token, "evaluate", {"js": "document.cookie.includes('gf_fixture_cookie')"})
+    if status != 200 or cookie_js.get("result") is not False or "/history-b" not in Fixture.cookie_paths:
+        raise AssertionError("Persistent HttpOnly cookie positive control failed")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        before = get_tabs(token)
+        if len(before["tabs"]) == 5 and all(t.get("title") and t.get("title") != "New tab" for t in before["tabs"]):
+            break
+        time.sleep(0.3)
+    else:
+        raise AssertionError("Five titled tabs did not settle before process kill")
+    expected = [(t["id"], t["url"], t["title"]) for t in before["tabs"]]
+    if before["active"] != active:
+        raise AssertionError("Wrong active tab before process kill")
+    tap_id("navSettings")
+    tap(wait_id("switchGfMode"))
+    health_available(False)
+    adb("shell", "input", "keyevent", "3")  # Home: let Android kill a background process, not a force-stop.
+    time.sleep(3)
+    old_pid = adb("shell", "pidof", PACKAGE, check=False).strip()
+    if not old_pid:
+        raise AssertionError("Process disappeared before the controlled kill")
+    Fixture.cookie_paths.clear()
+    adb("shell", "am", "kill", PACKAGE)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and adb("shell", "pidof", PACKAGE, check=False).strip():
+        time.sleep(0.3)
+    if adb("shell", "pidof", PACKAGE, check=False).strip():
+        raise AssertionError("Android did not kill the background process; restoration is unverified")
+    adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+    wait_url("/history-b")
+    new_pid = adb("shell", "pidof", PACKAGE, check=False).strip()
+    if not new_pid or new_pid == old_pid:
+        raise AssertionError("A new application process was not established")
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and "/history-b" not in Fixture.cookie_paths:
+        time.sleep(0.3)
+    if "/history-b" not in Fixture.cookie_paths:
+        raise AssertionError("Persistent dummy HttpOnly cookie did not survive restart")
+    tap_id("navSettings")
+    tap(wait_id("switchGfMode"))
+    health_available(True)
+    wait_status(token, 200)
+    tap_id("navBrowse")
+    restored = get_tabs(token)
+    actual = [(t["id"], t["url"], t["title"]) for t in restored["tabs"]]
+    if actual != expected or restored["active"] != active:
+        raise AssertionError("Five tab IDs, URLs, titles, order or active tab did not restore")
+    status, fields = post_profile(token, "evaluate", {"js": "document.querySelector('#plain').value+'|'+document.querySelector('#password').value"})
+    if status != 200 or fields.get("result") != "|":
+        raise AssertionError("A form draft or password was unexpectedly restored")
+    for route, suffix in (("back", "a"), ("forward", "b"), ("forward", "c")):
+        status, _ = post_profile(token, route, {})
+        if status != 200:
+            raise AssertionError("Restored navigation operation failed")
+        wait_url("/history-" + suffix)
+    passed("बैकग्राउंड process kill के बाद पाँच टैब, क्रम, शीर्षक, सक्रिय टैब और back/forward लौटे; dummy HttpOnly cookie बची, form/password नहीं लौटे")
+    tap_id("navSettings")
+    tap(wait_id("switchGfMode"))
+    health_available(False)
+    time.sleep(2)
+
+
+def corrupt_session_ui_test(debug_apk: Path) -> None:
+    """Switch to a public-test-key debug APK only on the throwaway CI emulator."""
+    if not debug_apk.is_file():
+        raise AssertionError("Signed CI debug APK required for corruption fixture")
+    adb("install", "-r", str(debug_apk), timeout=120)
+    adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+    wait_url("/history-c")
+    time.sleep(2)
+    adb("shell", "am", "force-stop", PACKAGE)
+    for file in ("session.v1", "recovery.v1"):
+        proc = subprocess.run(["adb", "exec-out", "run-as", PACKAGE, "cat", "files/browser-session/" + file],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+        if proc.returncode or len(proc.stdout) < 32:
+            raise AssertionError("Encrypted session fixture was not readable by test-only run-as")
+        if any(value in proc.stdout for value in (b"History C", b"dummy-form-only", b"dummy-password-only", b"not-a-login")):
+            raise AssertionError("A fixture title, form value, password or cookie appeared in session ciphertext")
+    # Overwrite only the disposable app's primary session, never its rescue file.
+    adb("shell", f"run-as {PACKAGE} sh -c 'printf broken > files/browser-session/session.v1'")
+    adb("shell", "am", "start", "-n", f"{PACKAGE}/.ui.MainActivity")
+    wait_for(lambda tree: node_containing(tree, "सत्र क्षतिग्रस्त है"), "session recovery dialog", 50)
+    wait_for(lambda tree: node_containing(tree, "127.0.0.1:18765"), "offered previous tab addresses", 30)
+    tap(wait_for(lambda tree: node_containing(tree, "नया खाली सत्र"), "start fresh"))
+    wait_id("homePage", 30)
+    passed("केवल CI debug emulator: मुख्य सत्र बिगाड़ने पर पुरानी URL सूची दिखाई दी और नया खाली सत्र खुला; फ़ाइलों में fixture values plaintext नहीं मिलीं")
+
+
+def run(apk: Path, previous_apk: Path | None, release_like: bool = False, debug_apk: Path | None = None) -> None:
     global TEST_MASTER
     if "device" not in adb("get-state"):
         raise AssertionError("No Android emulator is connected")
@@ -802,6 +954,13 @@ def run(apk: Path, previous_apk: Path | None, release_like: bool = False) -> Non
         screenshot("07-oppo-sized-emulator")
         passed("720 × 1570 आकार के एमुलेटर पर मुखपृष्ठ और त्वरित नियंत्रण")
 
+        # Exercise real process death and corrupt-file recovery in this disposable emulator.
+        process_death_session_test(master_token_in_memory())
+        if debug_apk is not None:
+            corrupt_session_ui_test(debug_apk)
+        else:
+            raise AssertionError("Corrupt-session UI fixture requires the signed debug test APK")
+
         logs = adb("logcat", "-d", "-s", "AndroidRuntime:E", timeout=45, check=False)
         blocks = logs.split("FATAL EXCEPTION")
         if any("Process: com.gfbrowser" in block for block in blocks[1:]):
@@ -818,10 +977,11 @@ def main() -> None:
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--previous-apk", type=Path, default=None)
     parser.add_argument("--release-like", action="store_true", help="CI-only, non-debuggable APK on a user image")
+    parser.add_argument("--debug-apk", type=Path, help="CI-only signed debug APK for corruption fixture")
     args = parser.parse_args()
     RESULTS.mkdir(parents=True, exist_ok=True)
     try:
-        run(args.apk, args.previous_apk, args.release_like)
+        run(args.apk, args.previous_apk, args.release_like, args.debug_apk)
     except Exception as error:
         REPORT.append(f"FAIL: {type(error).__name__}: {error}")
         print(REPORT[-1], file=sys.stderr, flush=True)

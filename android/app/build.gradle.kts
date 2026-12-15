@@ -80,6 +80,15 @@ android {
         debug {
             signingConfigs.findByName("legacyDebug")?.let { signingConfig = it }
         }
+        // Isolated, non-production benchmark build. It trusts a per-run local
+        // test CA only for localhost and has a separate application ID.
+        create("ciBenchmark") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".cibench"
+            isDebuggable = false
+            signingConfig = signingConfigs.findByName("legacyDebug") ?: signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
     }
 
     compileOptions {

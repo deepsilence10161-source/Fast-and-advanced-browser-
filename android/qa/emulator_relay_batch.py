@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""30-command signed WSS batch against the real Android RelayClient on a CI emulator.
+
+CI-only APK has a separate application ID and trusts a one-run CA only for
+localhost. Both web fixture and WSS server bind to the runner's loopback, and
+adb reverse connects the disposable emulator to them. This is NOT a real relay
+or a phone test. No production endpoint, user data or user credential is used.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import http.server
+import json
+import math
+import queue
+import secrets
+import ssl
+import statistics
+import threading
+import time
+from pathlib import Path
+
+import emulator_ui_smoke as ui
+
+PACKAGE = "com.gfbrowser.cibench"
+RESULTS = Path("android/qa/results")
+OPS = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+
+
+def args_for(op: str) -> dict:
+    if op == "evaluate":
+        return {"js": "1+1"}
+    if op == "screenshot":
+        return {"quality": 45, "maxWidth": 320, "fullPage": False}
+    return {}
+
+
+def envelope(key: str, identifier: str, op: str, args: dict) -> str:
+    ts = int(time.time() * 1000)
+    arg_string = json.dumps(args, separators=(",", ":"), ensure_ascii=False)
+    payload = f"{identifier}|{ts}|{op}|{arg_string}".encode()
+    sig = hmac.new(key.encode(), payload, hashlib.sha256).hexdigest()
+    return json.dumps({"id": identifier, "ts": ts, "op": op, "args": arg_string, "sig": sig}, separators=(",", ":"))
+
+
+def stats(values: list[float]) -> dict:
+    if not values:
+        raise ValueError("No samples")
+    ordered = sorted(values)
+    return {"n": len(ordered), "p50_ms": round(statistics.median(ordered), 3),
+            "p95_ms": round(ordered[math.ceil(len(ordered) * .95) - 1], 3),
+            "max_ms": round(ordered[-1], 3)}
+
+
+def recv_response(connection, pending: set[str], timeout: float = 30) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        text = connection.recv(timeout=max(0.1, deadline - time.monotonic()))
+        message = json.loads(text)
+        if message.get("type") == "response" and message.get("id") in pending:
+            return message
+    raise AssertionError("A batch response was not received")
+
+
+def check_response(response: dict) -> tuple[float, float]:
+    if response.get("status") != 200:
+        raise AssertionError("A loopback relay operation was rejected (HTTP %s)" % response.get("status"))
+    timing = response.get("timing")
+    if not isinstance(timing, dict) or timing.get("clock") != "monotonic_on_device":
+        raise AssertionError("On-device timing fields were not returned")
+    dispatch = timing.get("received_to_operation_start_ms")
+    execution = timing.get("operation_execution_ms")
+    if not isinstance(dispatch, (int, float)) or not isinstance(execution, (int, float)) or dispatch < 0 or execution < 0:
+        raise AssertionError("Invalid on-device timing")
+    return float(dispatch), float(execution)
+
+
+def run(apk: Path, cert: Path, key_file: Path) -> None:
+    from websockets.sync.server import serve
+    if not apk.is_file() or not cert.is_file() or not key_file.is_file():
+        raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
+    if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
+        raise AssertionError("Benchmark requires the same Android user emulator class")
+    ui.PACKAGE = PACKAGE
+    ephemeral_hmac = secrets.token_hex(32)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(str(cert), str(key_file))
+    accepted: queue.Queue = queue.Queue()
+    finished = threading.Event()
+
+    def handler(connection):
+        accepted.put(connection)
+        finished.wait(240)
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ui.Fixture)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    socket_server = serve(handler, "127.0.0.1", 0, ssl=tls, ping_interval=None, max_size=8 * 1024 * 1024)
+    threading.Thread(target=socket_server.serve_forever, daemon=True).start()
+    try:
+        ui.adb("reverse", "tcp:18765", f"tcp:{web.server_port}")
+        ui.adb("reverse", "tcp:18999", f"tcp:{socket_server.socket.getsockname()[1]}")
+        # Both test APKs are signed; this build never reaches a user's device.
+        ui.adb("install", "-r", str(apk), timeout=120)
+        ui.adb("shell", "pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS", check=False)
+        ui.adb("shell", "am", "start", "-n", f"{PACKAGE}/com.gfbrowser.ui.MainActivity")
+        ui.wait_id("homePage", 60)
+        ui.enter_address("http://127.0.0.1:18765/one")
+        ui.wait_url("/one")
+        ui.wait_for(lambda tree: ui.node_containing(tree, "Fixture One"), "benchmark web fixture", 50)
+        ui.tap_id("navSettings")
+        ui.tap(ui.wait_id("switchGfMode"))
+        ui.wait_for(lambda tree: (n if (n := ui.node_by_id(tree, "switchGfMode")) is not None and n.get("checked") == "true" else None), "benchmark GF mode")
+        ui.tap(ui.scroll_settings_to("relayUrlInput"))
+        ui.adb("shell", "input", "text", "wss://localhost:18999/device")
+        ui.tap(ui.scroll_settings_to("relayKeyInput"))
+        ui.adb("shell", "input", "text", ephemeral_hmac)
+        ui.adb("shell", "input", "keyevent", "4")  # Hide IME, not an app back navigation.
+        ui.tap(ui.scroll_settings_to("btnSaveRelay"))
+        try:
+            connection = accepted.get(timeout=45)
+        except queue.Empty:
+            raise AssertionError("Isolated WSS relay did not connect") from None
+        heartbeat = json.loads(connection.recv(timeout=20))
+        if heartbeat.get("op") != "heartbeat":
+            raise AssertionError("Isolated relay heartbeat missing")
+        hb_payload = f"{heartbeat['id']}|{heartbeat['ts']}|heartbeat|{heartbeat['args']}".encode()
+        if not hmac.compare_digest(heartbeat.get("sig", ""), hmac.new(ephemeral_hmac.encode(), hb_payload, hashlib.sha256).hexdigest()):
+            raise AssertionError("Isolated relay heartbeat signature mismatch")
+        # PixelCopy requires the browser viewport to be attached and visible.
+        if ui.node_by_id(ui.hierarchy(), "navBrowse") is None:
+            ui.adb("shell", "input", "keyevent", "4")
+        ui.tap_id("navBrowse")
+        ui.wait_url("/one")
+        time.sleep(1)
+        for i, op in enumerate(("health", "tabs", "evaluate", "screenshot")):
+            ident = "warm-" + str(i)
+            connection.send(envelope(ephemeral_hmac, ident, op, args_for(op)))
+            check_response(recv_response(connection, {ident}))
+
+        # Burst all 30 on ONE persistent WSS connection, before awaiting replies.
+        outstanding: dict[str, str] = {}
+        start = time.perf_counter_ns()
+        for i, op in enumerate(OPS):
+            ident = "batch-" + str(i)
+            outstanding[ident] = op
+            connection.send(envelope(ephemeral_hmac, ident, op, args_for(op)))
+        samples: list[dict] = []
+        while outstanding:
+            response = recv_response(connection, set(outstanding))
+            ident = response["id"]
+            dispatch, execution = check_response(response)
+            samples.append({"op": outstanding.pop(ident), "dispatch_ms": dispatch, "execution_ms": execution})
+        total = (time.perf_counter_ns() - start) / 1_000_000.0
+        per_op = {}
+        for op in ("health", "tabs", "evaluate", "screenshot"):
+            filtered = [sample for sample in samples if sample["op"] == op]
+            per_op[op] = {"dispatch": stats([x["dispatch_ms"] for x in filtered]),
+                          "execution": stats([x["execution_ms"] for x in filtered])}
+
+        # Also measure one-at-a-time screenshot round trips on the isolated local
+        # connection; this is NOT the real-relay E2E screenshot target.
+        screenshot_e2e = []
+        for i in range(10):
+            ident = "shot-" + str(i)
+            before = time.perf_counter_ns()
+            connection.send(envelope(ephemeral_hmac, ident, "screenshot", args_for("screenshot")))
+            check_response(recv_response(connection, {ident}))
+            screenshot_e2e.append((time.perf_counter_ns() - before) / 1_000_000.0)
+        report = {
+            "scope": "isolated Android user emulator; signed non-debug CI-only localhost-CA APK, one loopback WSS connection",
+            "not_measured": ["production relay", "real network", "physical phone", "real-relay screenshot E2E"],
+            "dispatch_definition": "OkHttp onMessage callback entry (complete text message) to intended operation/engine invocation; includes signature, parsing, routing and serial queue wait; excludes network",
+            "execution_definition": "operation/engine invocation to its return, on the device monotonic clock",
+            "batch_definition": "host first send to final response for 30 messages sent without awaiting replies; includes local transfer and execution",
+            "sample_count": len(samples), "batch_total_ms": round(total, 3),
+            "target_all_dispatch_below_60_ms": all(x["dispatch_ms"] < 60 for x in samples),
+            "per_op": per_op, "local_screenshot_e2e": stats(screenshot_e2e), "samples": samples,
+            "real_relay": "PENDING (user-run)",
+        }
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        (RESULTS / "relay-batch.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print("PASS: authenticated 30-command real-Android WSS batch timing collected; 60 ms target all samples:",
+              report["target_all_dispatch_below_60_ms"], "(emulator loopback only)", flush=True)
+        print("MEASURE: batch total %.3f ms; per-op dispatch statistics in relay-batch.json" % total, flush=True)
+    finally:
+        finished.set()
+        socket_server.shutdown()
+        web.shutdown()
+        ui.adb("reverse", "--remove", "tcp:18765", check=False)
+        ui.adb("reverse", "--remove", "tcp:18999", check=False)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--apk", required=True, type=Path)
+    parser.add_argument("--cert", required=True, type=Path)
+    parser.add_argument("--key", required=True, type=Path)
+    args = parser.parse_args()
+    run(args.apk, args.cert, args.key)
+
+
+if __name__ == "__main__":
+    main()

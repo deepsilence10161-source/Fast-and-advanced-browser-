@@ -80,11 +80,43 @@ jobs:
           echo "GF_DEBUG_KEYSTORE_PATH=$RUNNER_TEMP/gf-debug-test.jks" >> "$GITHUB_ENV"
           echo "ready=true" >> "$GITHUB_OUTPUT"
 
+      - name: Create one-run loopback TLS fixture for CI-only benchmark APK
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gf-ci-loopback" app/src/ciBenchmark/res/raw
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
+            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -keyout "$RUNNER_TEMP/gf-ci-loopback/key.pem" -out "$RUNNER_TEMP/gf-ci-loopback/cert.pem" > /dev/null 2>&1
+          cp "$RUNNER_TEMP/gf-ci-loopback/cert.pem" app/src/ciBenchmark/res/raw/ci_localhost_ca.crt
+
+      - name: Upload ephemeral CI-only loopback fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-ci-only-ephemeral-loopback-tls
+          path: ${{ runner.temp }}/gf-ci-loopback/
+          retention-days: 1
+          if-no-files-found: error
+
       - name: JVM tests and debug APK
         env:
           GF_DEBUG_STORE_PASSWORD: ${{ secrets.GF_LEGACY_DEBUG_STORE_PASS }}
           GF_DEBUG_KEY_PASSWORD: ${{ secrets.GF_LEGACY_DEBUG_KEY_PASS }}
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug --console=plain
+
+      - name: Build isolated signed benchmark APK
+        env:
+          GF_DEBUG_STORE_PASSWORD: ${{ secrets.GF_LEGACY_DEBUG_STORE_PASS }}
+          GF_DEBUG_KEY_PASSWORD: ${{ secrets.GF_LEGACY_DEBUG_KEY_PASS }}
+        run: gradle --no-daemon :app:assembleCiBenchmark --console=plain
+
+      - name: Upload CI-only benchmark APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-ci-only-loopback-benchmark-apk
+          path: android/app/build/outputs/apk/ciBenchmark/*.apk
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Build optimized unsigned release candidate
         env:
@@ -166,6 +198,21 @@ jobs:
         with:
           name: internal-CI-only-release-like-public-test-key
           path: android/qa/apk
+      - name: Download CI-only benchmark APK
+        uses: actions/download-artifact@v4
+        with:
+          name: internal-ci-only-loopback-benchmark-apk
+          path: android/qa/bench-apk
+      - name: Download one-run loopback TLS fixture
+        uses: actions/download-artifact@v4
+        with:
+          name: internal-ci-only-ephemeral-loopback-tls
+          path: ${{ runner.temp }}/gf-ci-loopback
+      - name: Download current signed CI debug APK for corruption test only
+        uses: actions/download-artifact@v4
+        with:
+          name: gf-browser-debug-apk
+          path: android/qa/debug
       - name: Download v1.1 APK for an in-place upgrade check
         if: needs.build.outputs.legacy_debug_signing == 'true'
         continue-on-error: true
@@ -177,7 +224,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Install screenshot verification dependency
         run: |
-          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-ui-libs" "Pillow==11.3.0"
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-ui-libs" "Pillow==11.3.0" "websockets==15.0.1"
           echo "PYTHONPATH=$RUNNER_TEMP/gf-ui-libs" >> "$GITHUB_ENV"
       - name: Enable KVM for the Android emulator
         run: |
@@ -198,7 +245,10 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: python3 android/qa/emulator_ui_smoke.py --release-like --apk android/qa/apk/gf-release-like-ci.apk --previous-apk android/qa/previous/app-debug.apk
+          script: |
+            set -e
+            python3 android/qa/emulator_ui_smoke.py --release-like --apk android/qa/apk/gf-release-like-ci.apk --previous-apk android/qa/previous/app-debug.apk --debug-apk android/qa/debug/app-debug.apk
+            python3 android/qa/emulator_relay_batch.py --apk "$(find android/qa/bench-apk -name '*.apk' -print -quit)" --cert "$RUNNER_TEMP/gf-ci-loopback/cert.pem" --key "$RUNNER_TEMP/gf-ci-loopback/key.pem"
       - name: Upload emulator evidence
         if: always()
         uses: actions/upload-artifact@v4
