@@ -42,6 +42,27 @@ jobs:
           "$SDKM" "build-tools;36.0.0" "platform-tools" > /dev/null
           # AGP resolves API 37 on the runner; Gradle must fail if resolution fails.
 
+      - name: Isolated TLS relay and fake-device contract
+        env:
+          GF_CI_RELAY_HMAC: ${{ secrets.GF_CI_RELAY_HMAC }}
+        run: |
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-relay-libs" "websockets==15.0.1"
+          if [ -z "$GF_CI_RELAY_HMAC" ]; then
+            umask 077
+            python3 -c 'import secrets; print(secrets.token_hex(32),end="")' > "$RUNNER_TEMP/gf-relay-test-key"
+            export GF_CI_RELAY_KEY_FILE="$RUNNER_TEMP/gf-relay-test-key"
+          fi
+          PYTHONPATH="$RUNNER_TEMP/gf-relay-libs" python3 qa/fake_device_relay_e2e.py
+          rm -f "$RUNNER_TEMP/gf-relay-test-key"
+
+      - name: Upload isolated relay evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fake-device-relay-evidence
+          path: android/qa/relay-results/
+          if-no-files-found: warn
+
       - name: Stage legacy debug signer outside the checkout
         id: stage_debug
         env:

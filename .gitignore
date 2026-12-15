@@ -25,3 +25,7 @@ htmlcov/
 *.p12
 *.pfx
 keystore.properties
+
+# Generated test evidence remains in CI artifacts.
+android/qa/relay-results/
+android/qa/results/
