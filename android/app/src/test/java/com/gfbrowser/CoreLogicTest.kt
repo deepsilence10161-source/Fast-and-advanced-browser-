@@ -326,6 +326,35 @@ class CoreLogicTest {
     }
 
     @Test
+    fun cachedHealthDoesNotBypassChallengeDetectionBeforeInput() = runBlocking {
+        val engine = FakeEngine()
+        val l = layer(engine, AgentState(gfMode = true))
+        // The page changes independently of an agent navigation or health poll.
+        engine.body = "Please solve the captcha to continue"
+        l.dispatch("GET", "/health", emptyMap(), null, null)
+        val blocked = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals("manual_intervention", blocked.reason)
+        assertTrue(engine.clicks.isEmpty())
+    }
+
+    @Test
+    fun failedChallengeReadDoesNotBecomeACleanPage() = runBlocking {
+        val delegate = FakeEngine()
+        val engine = object : EngineBridge by delegate {
+            override suspend fun interventionVerdict(): com.gfbrowser.core.Verdict =
+                throw ApiError(503, "unavailable", "Cannot check page.", "page_safety_unavailable")
+        }
+        val l = CommandLayer(GfConfig(), engine, AgentState(gfMode = true), sleeper = {})
+        val blocked = runCatching {
+            l.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "#x"), master)
+        }.exceptionOrNull() as ApiError
+        assertEquals("page_safety_unavailable", blocked.reason)
+        assertTrue(delegate.clicks.isEmpty())
+    }
+
+    @Test
     fun actionBudgetReturns429WithRetryAfter() = runBlocking {
         val l = layer()
         l.rate.limit = 3

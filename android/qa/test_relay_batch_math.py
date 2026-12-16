@@ -9,10 +9,13 @@ import emulator_relay_batch as batch
 
 
 class RelayBatchMathTest(unittest.TestCase):
-    def test_batch_has_thirty_mixed_operations(self):
-        self.assertEqual(len(batch.OPS), 30)
-        self.assertEqual({op: batch.OPS.count(op) for op in set(batch.OPS)},
-                         {"health": 8, "tabs": 8, "evaluate": 7, "screenshot": 7})
+    def test_idle_and_mixed_have_the_required_operation_counts(self):
+        self.assertEqual(len(batch.FAST_OPS), 30)
+        self.assertNotIn("screenshot", batch.FAST_OPS)
+        self.assertEqual(len(batch.MIXED_OPS), 30)
+        self.assertEqual(batch.MIXED_OPS.count("screenshot"), 6)
+        self.assertEqual(len([op for op in batch.MIXED_OPS if op != "screenshot"]), 24)
+        self.assertEqual(set(batch.FAST_OPS), {"health", "tabs", "evaluate", "type", "click"})
 
     def test_nearest_rank_and_even_median(self):
         self.assertEqual(batch.stats([4.0, 1.0, 3.0, 2.0]),
@@ -21,7 +24,7 @@ class RelayBatchMathTest(unittest.TestCase):
             batch.stats([])
 
     def test_five_warmups_are_fixed_and_separate_from_the_burst(self):
-        self.assertEqual(batch.WARMUPS, ["health", "tabs", "evaluate", "screenshot", "health"])
+        self.assertEqual(batch.WARMUPS, ["health", "tabs", "evaluate", "type", "click"])
         seen = []
         with patch.object(batch, "send_one", side_effect=lambda conn, key, ident, op: seen.append((ident, op)) or {"op": op}):
             samples = batch.warmup(None, "synthetic", "idle")
@@ -35,7 +38,10 @@ class RelayBatchMathTest(unittest.TestCase):
                 "processing_start_to_accepted_ms": b, "received_to_accepted_ms": a + b,
                 "accepted_to_dequeued_ms": queue, "dequeued_to_operation_start_ms": after,
                 "accepted_to_operation_start_ms": queue + after,
-                "received_to_operation_start_ms": a + b + queue + after, "operation_execution_ms": 6.0,
+                "received_to_operation_start_ms": a + b + queue + after,
+                "scheduler_queue_wait_ms": queue, "snapshot_barrier_wait_ms": 0.0,
+                "received_to_operation_start_excluding_barrier_ms": a + b + queue + after,
+                "operation_execution_ms": 6.0,
                 "receive_callback_on_main_thread": False, "acceptance_worker_on_main_thread": False}
 
     def test_split_timing_must_be_additive_off_main_and_all_fields_valid(self):
@@ -55,36 +61,144 @@ class RelayBatchMathTest(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 batch.check_response({"status": 200, "timing": invalid})
 
+    def test_manual_timing_allows_legacy_fields_but_rejects_partial_new_fields(self):
+        legacy = self.timing_wire()
+        for key in ("scheduler_queue_wait_ms", "snapshot_barrier_wait_ms", "received_to_operation_start_excluding_barrier_ms"):
+            legacy.pop(key)
+        checked = batch.check_response({"status": 200, "timing": legacy}, require_scheduler_fields=False)
+        self.assertNotIn("snapshot_barrier_wait_ms", checked)
+        with self.assertRaises(AssertionError):
+            batch.check_response({"status": 200, "timing": legacy})
+        legacy["snapshot_barrier_wait_ms"] = 0
+        with self.assertRaises(AssertionError):
+            batch.check_response({"status": 200, "timing": legacy}, require_scheduler_fields=False)
+
     def test_all_boundary_targets_and_spike_segments_are_truthful_and_unrounded(self):
         base = batch.check_response({"status": 200, "timing": self.timing_wire(a=.5, b=.5, queue=2., after=1.)})
-        samples = [{"index": i, "op": op, **base} for i, op in enumerate(batch.OPS)]
-        result = batch.burst_summary(samples, 12.0)
+        samples = [{"index": i, "op": op, **base} for i, op in enumerate(batch.FAST_OPS)]
+        result = batch.burst_summary(samples, 12.0, batch.FAST_OPS)
         self.assertTrue(result["target_receive_to_accepted_all_below_10_ms"])
-        self.assertTrue(result["target_all_dispatch_below_60_ms"])
-        self.assertTrue(result["target_dispatch_p95_below_40_ms"])
-        self.assertEqual(result["per_op"]["screenshot"]["dispatch_ms"]["n"], 7)
-        samples[-1] = {"index": 29, "op": batch.OPS[29], **batch.check_response(
+        self.assertTrue(result["target_all_adjusted_dispatch_below_60_ms"])
+        self.assertTrue(result["target_adjusted_dispatch_p95_below_40_ms"])
+        self.assertEqual(result["per_op"]["type"]["dispatch_ms"]["n"], 6)
+        samples[-1] = {"index": 29, "op": batch.FAST_OPS[29], **batch.check_response(
             {"status": 200, "timing": self.timing_wire(a=5., b=5., queue=46., after=4.)})}
-        result = batch.burst_summary(samples, 12.0)
+        result = batch.burst_summary(samples, 12.0, batch.FAST_OPS)
         self.assertFalse(result["target_receive_to_accepted_all_below_10_ms"])
-        self.assertFalse(result["target_all_dispatch_below_60_ms"])
-        self.assertEqual(result["dispatch_at_or_above_60_count"], 1)
-        self.assertEqual(result["spikes_at_40_dispatch_or_10_acceptance"][0]["largest_observed_segment"], "accepted_to_dequeue_ms")
+        self.assertFalse(result["target_all_adjusted_dispatch_below_60_ms"])
+        self.assertEqual(result["adjusted_dispatch_at_or_above_60_count"], 1)
+        self.assertEqual(result["spikes_at_40_adjusted_or_10_acceptance"][0]["largest_observed_segment"], "accepted_to_dequeue_ms")
         # 29th sorted sample is p95 for n=30; a rounded 40.000 must not make
         # an actual 39.9996 look like a missed threshold (or vice versa).
         for i in (27, 28, 29):
-            samples[i] = {"index": i, "op": batch.OPS[i], **batch.check_response(
+            samples[i] = {"index": i, "op": batch.FAST_OPS[i], **batch.check_response(
                 {"status": 200, "timing": self.timing_wire(a=1., b=1., queue=36.9996, after=1.)})}
-        result = batch.burst_summary(samples, 12.0)
-        self.assertEqual(result["overall"]["dispatch_ms"]["p95_ms"], 40.0)
-        self.assertTrue(result["target_dispatch_p95_below_40_ms"])
+        result = batch.burst_summary(samples, 12.0, batch.FAST_OPS)
+        self.assertEqual(result["fast_overall"]["dispatch_excluding_barrier_ms"]["p95_ms"], 40.0)
+        self.assertTrue(result["target_adjusted_dispatch_p95_below_40_ms"])
         samples[0]["index"] = 5
         with self.assertRaises(AssertionError):
-            batch.burst_summary(samples, 12.0)
+            batch.burst_summary(samples, 12.0, batch.FAST_OPS)
+
+    def test_raw_threshold_miss_is_not_hidden_by_barrier_adjustment(self):
+        timing = self.timing_wire(a=1, b=1, queue=65, after=1)
+        timing["snapshot_barrier_wait_ms"] = 60.0
+        timing["received_to_operation_start_excluding_barrier_ms"] -= 60.0
+        base = batch.check_response({"status": 200, "timing": timing})
+        samples = [{"index": i, "op": op, **base} for i, op in enumerate(batch.FAST_OPS)]
+        report = batch.burst_summary(samples, 100, batch.FAST_OPS)
+        self.assertFalse(report["target_all_raw_dispatch_below_60_ms"])
+        self.assertFalse(report["target_raw_dispatch_p95_below_40_ms"])
+        self.assertTrue(report["target_all_adjusted_dispatch_below_60_ms"])
+        self.assertTrue(report["target_adjusted_dispatch_p95_below_40_ms"])
+        self.assertEqual(len(report["spikes_at_40_raw_or_10_acceptance"]), 30)
+        self.assertEqual(len(report["spikes_at_40_adjusted_or_10_acceptance"]), 0)
+
+    def test_mixed_summary_reports_fast_targets_and_screenshot_e2e_separately(self):
+        base = batch.check_response({"status": 200, "timing": self.timing_wire()})
+        samples = []
+        for index, op in enumerate(batch.MIXED_OPS):
+            sample = {"index": index, "op": op, **base}
+            if op == "screenshot":
+                sample.update(local_e2e_ms=125.0, screenshot_jpeg_encode_ms=12.0, screenshot_coalesced=False)
+            samples.append(sample)
+        report = batch.burst_summary(samples, 500.0, batch.MIXED_OPS)
+        self.assertEqual((report["fast_count"], report["screenshot_count"]), (24, 6))
+        self.assertEqual(report["fast_overall"]["dispatch_ms"]["n"], 24)
+        self.assertEqual(report["local_mixed_screenshot_e2e"]["n"], 6)
+        self.assertEqual(report["mean_observed_jpeg_encoding_ms"], 12.0)
+        self.assertEqual(report["mean_fast_barrier_credit_ms"], 0.0)
+        # A slow screenshot cannot be hidden by a fast-only target summary.
+        shot_index = batch.MIXED_OPS.index("screenshot")
+        slow_shot = batch.check_response({"status": 200, "timing": self.timing_wire(a=5., b=5., queue=65., after=1.)})
+        samples[shot_index].update(slow_shot)
+        report = batch.burst_summary(samples, 500.0, batch.MIXED_OPS)
+        self.assertTrue(report["target_all_raw_dispatch_below_60_ms"])
+        self.assertFalse(report["target_all_commands_raw_dispatch_below_60_ms"])
+        self.assertFalse(report["target_all_commands_receive_to_accepted_below_10_ms"])
+        self.assertEqual(report["all_commands_overall"]["dispatch_ms"]["n"], 30)
+        self.assertEqual(report["all_command_spikes_at_40_raw_or_10_acceptance"][0]["op"], "screenshot")
+
+    def test_semantics_probe_requires_observed_device_timestamp_overlap(self):
+        class FakeConnection:
+            def __init__(self, cross_start, read_start=510, scroll_after=300):
+                self.items = []
+                self.cross_start = cross_start
+                self.read_start = read_start
+                self.scroll_after = scroll_after
+            def send(self, text):
+                ident = json.loads(text)["id"]
+                result, timing = {}, {}
+                if ident == "sem-tabs": result = {"active": "a"}
+                elif ident == "sem-open": result = {"tab": {"id": "b"}}
+                elif ident.startswith("sem-ready-"): result = {"result": "complete"}
+                elif ident == "sem-scroll": result = {"result": 300}
+                elif ident == "sem-shot":
+                    result = {"image_b64": "/9j/fixture"}
+                    timing = {"operation_start_process_offset_ms": 100, "screenshot_pixels_process_offset_ms": 500,
+                              "screenshot_capture_to_pixels_ms": 400, "screenshot_jpeg_encode_ms": 12}
+                elif ident == "sem-read":
+                    result = {"result": self.scroll_after}
+                    timing = {"receive_process_offset_ms": 200, "operation_start_process_offset_ms": self.read_start, "snapshot_barrier_wait_ms": 300}
+                elif ident == "sem-write":
+                    result = {"result": True}
+                    timing = {"receive_process_offset_ms": 210, "operation_start_process_offset_ms": 520}
+                elif ident == "sem-cross":
+                    result = {"result": 2}
+                    timing = {"operation_start_process_offset_ms": self.cross_start}
+                elif ident == "sem-health":
+                    result = {"status": "ok"}
+                    timing = {"operation_start_process_offset_ms": 350}
+                self.items.append(json.dumps({"type": "response", "id": ident, "status": 200, "result": result, "timing": timing}))
+            def recv(self, timeout):
+                return self.items.pop(0)
+        with patch.object(batch.time, "sleep"):
+            good = batch.semantics_probe(FakeConnection(300), "nonsecret")
+            missed = batch.semantics_probe(FakeConnection(550), "nonsecret")
+            unsafe = batch.semantics_probe(FakeConnection(300, read_start=400, scroll_after=500), "nonsecret")
+        for key in ("same_tab_read_waits", "same_tab_write_waits", "cross_tab_execution_during_capture",
+                    "global_health_during_capture", "full_page_scroll_restored", "fixture_tab_cleanup"):
+            self.assertEqual(good[key], "PASS")
+        self.assertEqual(missed["cross_tab_execution_during_capture"], "NOT VERIFIED")
+        self.assertEqual(unsafe["same_tab_read_waits"], "FAIL")
+        self.assertEqual(unsafe["full_page_scroll_restored"], "FAIL")
+
+    def test_barrier_credit_is_subtracted_only_once_and_must_fit_actual_wait(self):
+        timing = self.timing_wire(a=1, b=2, queue=12, after=4)
+        timing["snapshot_barrier_wait_ms"] = 7.0
+        timing["received_to_operation_start_excluding_barrier_ms"] -= 7.0
+        checked = batch.check_response({"status": 200, "timing": timing})
+        self.assertEqual(checked["dispatch_ms"], 19.0)
+        self.assertEqual(checked["dispatch_excluding_barrier_ms"], 12.0)
+        timing["snapshot_barrier_wait_ms"] = 17.0
+        timing["received_to_operation_start_excluding_barrier_ms"] = 2.0
+        with self.assertRaises(AssertionError):
+            batch.check_response({"status": 200, "timing": timing})
 
     def test_fixture_results_are_checked_without_storing_screenshots(self):
         valid = {"health": {"status": "ok"}, "tabs": {"tabs": []},
-                 "evaluate": {"result": 2}, "screenshot": {"image_b64": "/9j/fixture"}}
+                 "evaluate": {"result": 2}, "type": {"ok": True}, "click": {"ok": True},
+                 "screenshot": {"image_b64": "/9j/fixture"}}
         for op, payload in valid.items():
             batch.validate_result(op, {"result": payload})
             with self.assertRaises(AssertionError):

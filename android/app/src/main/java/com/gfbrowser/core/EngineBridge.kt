@@ -8,7 +8,25 @@ import org.json.JSONObject
  * touching the command layer or the HTTP API.
  */
 interface EngineBridge {
-    /** Evaluate `expression` in the active page. Returns a JSON-serializable value. */
+    /** A cheap, nonblocking snapshot used to bind a relay command to a tab. */
+    fun activeTabIdSnapshot(): String = "main"
+
+    /** Best-effort visible-page revision used only to avoid stale capture sharing. */
+    fun captureRevisionSnapshot(): Long = 0L
+
+    /**
+     * Bind the following suspend calls to one tab without globally focusing it.
+     * Engines without explicit tab support fail closed instead of acting on the
+     * wrong page. Existing calls that omit a target retain active-tab behavior.
+     */
+    suspend fun <T> withTargetTab(tabId: String?, block: suspend () -> T): T {
+        if (tabId != null && tabId != activeTabIdSnapshot()) {
+            throw ApiError(409, "conflict", "This engine cannot target that tab.", "tab_target_unsupported")
+        }
+        return block()
+    }
+
+    /** Evaluate `expression` in the active or explicitly bound page. */
     suspend fun evaluate(expression: String): Any?
 
     /** Load a URL in the active tab. `waitFor`: "commit" | "load" | "networkidle". */
@@ -45,11 +63,35 @@ interface EngineBridge {
     suspend fun currentTitle(): String
     suspend fun pageText(): String
 
+    /** A bound-page challenge check; implementations must not turn read errors into a clean result. */
+    suspend fun interventionVerdict(): Verdict = Intervention.detect(currentUrl(), currentTitle(), pageText())
+
     /** Synchronous focus check before agent input; implementations should fail closed. */
     suspend fun credentialFieldFocused(): Boolean = false
 
     suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray
+
+    /**
+     * Signal only after pixels are secured and any full-page scroll is restored.
+     * The conservative default cannot split capture and encoding, so it releases
+     * after the whole call. A full-page implementation must bracket any scroll
+     * mutation with the last two hooks and confirm restoration before release.
+     */
+    suspend fun screenshotJpegWithBarrier(
+        quality: Int, maxWidth: Int, fullPage: Boolean, pixelsSecured: () -> Unit,
+        encodingNanos: (Long) -> Unit = {}, captureStarted: () -> Unit = {},
+        captureMutationStarted: () -> Unit = {}, captureMutationRestored: () -> Unit = {},
+    ): ByteArray = try {
+        captureStarted()
+        if (fullPage) captureMutationStarted()
+        val bytes = screenshotJpeg(quality, maxWidth, fullPage)
+        if (fullPage) captureMutationRestored()
+        bytes
+    } finally { pixelsSecured() }
+
     suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray?
+    suspend fun screencastFrameWithBarrier(quality: Int, maxWidth: Int, pixelsSecured: () -> Unit, captureStarted: () -> Unit = {}): ByteArray? =
+        try { captureStarted(); screencastFrame(quality, maxWidth) } finally { pixelsSecured() }
 
     suspend fun mediaList(): List<Map<String, Any?>>
     suspend fun downloadMedia(url: String, maxBytes: Long, filename: String?): Map<String, Any?>

@@ -12,7 +12,7 @@ import java.util.Base64
  */
 class AccessStore(initialJson: String? = null) {
     private val random = SecureRandom()
-    val entries = mutableListOf<AccessEntry>()
+    private val entries = mutableListOf<AccessEntry>()
 
     init {
         if (!initialJson.isNullOrBlank()) {
@@ -33,7 +33,7 @@ class AccessStore(initialJson: String? = null) {
         }
     }
 
-    fun serialize(): String {
+    @Synchronized fun serialize(): String {
         val array = JSONArray()
         for (entry in entries) {
             array.put(
@@ -50,7 +50,7 @@ class AccessStore(initialJson: String? = null) {
         return array.toString()
     }
 
-    fun issue(label: String, scope: String, ttlHours: Double, nowMs: Long = System.currentTimeMillis()): IssuedToken {
+    @Synchronized fun issue(label: String, scope: String, ttlHours: Double, nowMs: Long = System.currentTimeMillis()): IssuedToken {
         require(scope == "full" || scope == "read") { "scope must be 'full' or 'read'" }
         require(ttlHours > 0) { "ttlHours must be positive" }
         val bytes = ByteArray(32)
@@ -68,12 +68,12 @@ class AccessStore(initialJson: String? = null) {
         return IssuedToken(raw, label, scope, nowMs, nowMs + (ttlHours * 3_600_000.0).toLong())
     }
 
-    fun revoke(raw: String): Boolean {
+    @Synchronized fun revoke(raw: String): Boolean {
         val target = fingerprint(raw)
         return entries.removeAll { constantTimeEquals(it.fingerprint, target) }
     }
 
-    fun list(nowMs: Long = System.currentTimeMillis()): List<Map<String, Any?>> =
+    @Synchronized fun list(nowMs: Long = System.currentTimeMillis()): List<Map<String, Any?>> =
         entries.map {
             linkedMapOf(
                 "label" to it.label,
@@ -85,7 +85,7 @@ class AccessStore(initialJson: String? = null) {
             )
         }
 
-    fun resolve(raw: String, nowMs: Long = System.currentTimeMillis()): AccessEntry? {
+    @Synchronized fun resolve(raw: String, nowMs: Long = System.currentTimeMillis()): AccessEntry? {
         if (!raw.startsWith("abp_")) return null
         val target = fingerprint(raw)
         return entries.firstOrNull { constantTimeEquals(it.fingerprint, target) && it.expiresAt > nowMs }

@@ -5,6 +5,8 @@ import com.gfbrowser.core.ApiError
 import com.gfbrowser.core.AuthPrincipal
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.Json
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -155,7 +157,29 @@ class HttpApi(
             val error = ApiError.badRequest("Request body must be a JSON object.")
             return HttpResponse(error.status, error.toJsonObject(), "application/json")
         }
-        val result = runBlocking { layer.dispatch(request.method, request.path, request.query, body, principal) }
+        val coordinator = layer.coordinator
+        val result = runBlocking {
+            if (coordinator.isStop(request.method, request.path)) {
+                layer.validateStopAdmission(request.path, principal)
+                coordinator.beginStop()
+                try { layer.dispatch(request.method, request.path, request.query, body, principal) }
+                finally { coordinator.endStop() }
+            } else {
+                val command = coordinator.submit(request.method, request.path, request.query, body, principal)
+                try { command.ticket.result.await() }
+                catch (_: RelayCaptureTimedOut) {
+                    throw ApiError(504, "timeout", "Screenshot capture timed out.", "screenshot_timeout")
+                } catch (cancelled: RelayWorkCancelled) {
+                    throw if (cancelled.started) ApiError(503, "unavailable", "The command may have started; do not retry automatically.", "result_unknown")
+                    else ApiError(503, "unavailable", "The command was not started.", "queue_cancelled_not_started")
+                } catch (_: TimeoutCancellationException) {
+                    throw ApiError(503, "unavailable", "The command may have started; do not retry automatically.", "result_unknown")
+                } catch (cancelled: CancellationException) {
+                    command.ticket.cancel()
+                    throw cancelled
+                }
+            }
+        }
         val json = Json.objOf(result).toString()
         return HttpResponse(200, json, "application/json; charset=utf-8")
     }
@@ -203,6 +227,7 @@ class HttpApi(
         429 -> "Too Many Requests"
         502 -> "Bad Gateway"
         503 -> "Service Unavailable"
+        504 -> "Gateway Timeout"
         else -> "Status"
     }
 

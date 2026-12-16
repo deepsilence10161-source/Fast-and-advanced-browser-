@@ -43,6 +43,8 @@ import com.gfbrowser.core.ApiError
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.FileRefPolicy
 import com.gfbrowser.core.GfConfig
+import com.gfbrowser.core.Intervention
+import com.gfbrowser.core.Verdict
 import com.gfbrowser.core.SnapshotScripts
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +72,8 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * WebViewEngine — MVP engine strategy (spec §7): android.webkit.WebView with
@@ -150,17 +154,39 @@ class WebViewEngine(
     private val main = Handler(Looper.getMainLooper())
     private val tabs = LinkedHashMap<String, Tab>()
     private val tabCounter = AtomicInteger(0)
-    private var activeTabId: String = "main"
+    // Main-thread capture epoch invalidates pixels if the visible tab/section
+    // changes while PixelCopy is in flight.
+    @Volatile private var captureEpoch = 0L
+    // Excludes our own scroll events; changes on user touch/navigation/window changes.
+    @Volatile private var captureContextEpoch = 0L
+    // Main-thread writes, with a nonblocking relay admission snapshot.
+    @Volatile private var activeTabId: String = "main"
+        set(value) {
+            if (field != value) { field = value; captureEpoch++; captureContextEpoch++ }
+        }
+
+    private class TargetTab(val id: String, val modeGeneration: Long) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<TargetTab>
+    }
+
+    override fun activeTabIdSnapshot(): String = activeTabId
+    override fun captureRevisionSnapshot(): Long = captureEpoch
+
+    override suspend fun <T> withTargetTab(tabId: String?, block: suspend () -> T): T =
+        if (tabId == null) block() else withContext(TargetTab(tabId, state.modeGeneration.get())) { block() }
     private var container: FrameLayout? = null
     private var captureWindow: WeakReference<Window>? = null
 
-    fun attachCaptureWindow(window: Window) { captureWindow = WeakReference(window) }
-    fun detachCaptureWindow() { captureWindow = null }
+    fun attachCaptureWindow(window: Window) { captureEpoch++; captureContextEpoch++; captureWindow = WeakReference(window) }
+    fun detachCaptureWindow() { captureEpoch++; captureContextEpoch++; captureWindow = null }
+
+    /** Called on the main thread when the native browser section changes. */
+    fun invalidateVisibleCapture() { captureEpoch++; captureContextEpoch++ }
     private val consoleLog = ArrayDeque<Map<String, Any?>>()
     private val errorLog = ArrayDeque<Map<String, Any?>>()
     private val dialogLog = ArrayDeque<Map<String, Any?>>()
     private val downloads = ArrayDeque<Map<String, Any?>>()
-    private val pendingPageLoads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val pendingPageLoads = ConcurrentHashMap<Pair<String, String>, CompletableDeferred<Boolean>>()
     private val privateRoutes = PrivateNetworkRoutes(100)
     private val cdpTransport = CdpInputTransport()
     private val cdpMutex = Mutex()
@@ -451,6 +477,11 @@ class WebViewEngine(
             textZoom = 100
         }
         webViewUserAgent = webView.settings.userAgentString
+        webView.setOnScrollChangeListener { _, _, _, _, _ -> if (tabId == activeTabId) captureEpoch++ }
+        webView.setOnTouchListener { _, event ->
+            if (tabId == activeTabId && event.actionMasked == MotionEvent.ACTION_DOWN) { captureEpoch++; captureContextEpoch++ }
+            false
+        }
         webView.setBackgroundColor(Color.WHITE)
         webView.setDownloadListener(DownloadListener { url, _, contentDisposition, mimetype, _ ->
             runCatching {
@@ -474,12 +505,16 @@ class WebViewEngine(
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 val tab = tabs[tabId] ?: return
+                if (tabId == activeTabId && tab.url != url) { captureEpoch++; captureContextEpoch++ }
+                tab.url = url
+                if (tabId == activeTabId) state.url = url
                 recordRestoredVisit(tab, url, isReload)
                 checkpointSession()
                 if (tabId == activeTabId) notifyBrowserUiChanged()
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (tabId == activeTabId) { captureEpoch++; captureContextEpoch++ }
                 val tab = tabs[tabId] ?: return
                 tab.url = url
                 tab.loading = true
@@ -511,7 +546,7 @@ class WebViewEngine(
                         notifyBrowserUiChanged()
                     }
                 }
-                pendingPageLoads.remove(url)?.complete(true)
+                pendingPageLoads.remove(tabId to url)?.complete(true)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
@@ -593,6 +628,18 @@ class WebViewEngine(
         val current = tabs[activeTabId] ?: createTabInternal("main", "about:blank", "main", true)
         if (current.lazyRestoredLoad) ensureActiveTabAttached()
         return current
+    }
+
+    /** Resolve a bound tab on the WebView thread; never fall back to another tab. */
+    private suspend fun selectedTab(): Tab {
+        val target = currentCoroutineContext()[TargetTab]?.id
+        return onMainResult {
+            if (target == null || target == activeTabId) return@onMainResult activeTab()
+            initializeTabsIfNeeded()
+            val tab = tabs[target] ?: throw ApiError.notFound("Target tab not found.", "tab_not_found")
+            if (tab.lazyRestoredLoad) throw ApiError(409, "conflict", "The background tab must be opened before use.", "tab_not_loaded")
+            tab
+        }
     }
 
     // Rechecked immediately before every agent insertion, not only at page load.
@@ -677,7 +724,7 @@ class WebViewEngine(
     // ---------------- EngineBridge: evaluate ----------------
 
     override suspend fun evaluate(expression: String): Any? {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         return decodeJsResult(evalRaw(tab.webView, expression))
     }
 
@@ -686,13 +733,29 @@ class WebViewEngine(
     /** Check pause/GF mode on the WebView thread immediately before each input script. */
     private suspend fun evalAgentInput(webView: WebView, expression: String): String? = awaitWebViewScript(webView, expression, true)
 
-    private suspend fun awaitWebViewScript(webView: WebView, expression: String, agentInput: Boolean): String? {
+    /** Do not post a capture scroll after a mode or visible-view change. */
+    private suspend fun evalCaptureMutation(webView: WebView, expression: String, contextEpoch: Long, restoration: Boolean = false): String? {
+        // Restoration is allowed after PAUSE/OFF, but an additional scroll is not.
+        val modeGuard = if (restoration) null else currentCoroutineContext()[TargetTab]?.modeGeneration
+        return awaitWebViewScript(webView, expression, false, contextEpoch, modeGuard)
+    }
+
+    private suspend fun awaitWebViewScript(webView: WebView, expression: String, agentInput: Boolean,
+        captureGuard: Long? = null, captureModeGuard: Long? = null): String? {
+        currentCoroutineContext().ensureActive()
+        val inputGeneration = if (agentInput) currentCoroutineContext()[TargetTab]?.modeGeneration else null
         try {
             return withTimeout(config.evalTimeoutMs) {
                 val deferred = CompletableDeferred<String?>()
                 onMain {
                     if (!deferred.isActive) return@onMain
                     when {
+                        captureGuard != null && (captureContextEpoch != captureGuard || tabs[activeTabId]?.webView !== webView ||
+                            !webView.isShown || !webView.isAttachedToWindow ||
+                            (captureModeGuard != null && state.modeGeneration.get() != captureModeGuard)) -> deferred.completeExceptionally(
+                                ApiError(503, "unavailable", "The visible browser or agent mode changed during capture.", "screenshot_interrupted"))
+                        agentInput && inputGeneration != null && state.modeGeneration.get() != inputGeneration -> deferred.completeExceptionally(
+                            ApiError.unavailable("Agent mode changed; input stopped."))
                         agentInput && !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
                         agentInput && state.paused -> deferred.completeExceptionally(ApiError.paused())
                         agentInput && tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
@@ -727,11 +790,14 @@ class WebViewEngine(
     // ---------------- EngineBridge: navigation ----------------
 
     override suspend fun goto(url: String, waitFor: String, timeoutMs: Int): Map<String, Any?> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val deferred = CompletableDeferred<Boolean>()
-        pendingPageLoads[url] = deferred
-        onMain { tab.webView.loadUrl(url) }
-        val loaded = runCatching { withTimeout(timeoutMs.toLong()) { deferred.await() } }.getOrDefault(false)
+        val pendingKey = tab.id to url
+        pendingPageLoads[pendingKey] = deferred
+        onMain { if (deferred.isActive) tab.webView.loadUrl(url) }
+        val loaded = try { withTimeout(timeoutMs.toLong()) { deferred.await() } }
+        catch (timeout: TimeoutCancellationException) { currentCoroutineContext().ensureActive(); false }
+        finally { pendingPageLoads.remove(pendingKey, deferred); if (!deferred.isCompleted) deferred.cancel() }
         if (waitFor == "networkidle") {
             // Best-effort settle: wait for document.readyState === 'complete' a couple times.
             repeat(4) {
@@ -742,15 +808,17 @@ class WebViewEngine(
         }
         val title = runCatching { evaluate("document.title") }.getOrNull()?.toString() ?: ""
         val finalUrl = runCatching { evaluate("location.href") }.getOrNull()?.toString() ?: url
-        tab.url = finalUrl
-        tab.title = title
-        state.url = finalUrl
-        state.title = title
+        currentCoroutineContext().ensureActive()
+        onMainResult {
+            tab.url = finalUrl
+            tab.title = title
+            if (tab.id == activeTabId) { state.url = finalUrl; state.title = title }
+        }
         return linkedMapOf("url" to finalUrl, "status" to if (loaded) 200 else 0, "title" to title, "loaded" to loaded)
     }
 
     override suspend fun back(): Map<String, Any?> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val moved = onMainResult {
             if (tab.restoredHistory != null) navigateRestored(tab, -1)
             else if (tab.webView.canGoBack()) {
@@ -763,7 +831,7 @@ class WebViewEngine(
     }
 
     override suspend fun forward(): Map<String, Any?> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val moved = onMainResult {
             if (tab.restoredHistory != null) navigateRestored(tab, 1)
             else if (tab.webView.canGoForward()) {
@@ -776,14 +844,14 @@ class WebViewEngine(
     }
 
     override suspend fun reload(): Map<String, Any?> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         onMain { tab.webView.reload() }
         kotlinx.coroutines.delay(350)
         return currentPageInfo(true)
     }
 
     override suspend fun stop(): Map<String, Any?> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         onMain {
             tab.webView.stopLoading()
             tab.loading = false
@@ -793,10 +861,11 @@ class WebViewEngine(
     }
 
     private suspend fun currentPageInfo(moved: Boolean): Map<String, Any?> {
-        val url = runCatching { evaluate("location.href") }.getOrNull()?.toString() ?: state.url
-        val title = runCatching { evaluate("document.title") }.getOrNull()?.toString() ?: state.title
-        state.url = url
-        state.title = title
+        val tab = selectedTab()
+        val url = runCatching { evaluate("location.href") }.getOrNull()?.toString() ?: tab.url
+        val title = runCatching { evaluate("document.title") }.getOrNull()?.toString() ?: tab.title
+        currentCoroutineContext().ensureActive()
+        onMainResult { if (tab.id == activeTabId) { state.url = url; state.title = title } }
         return linkedMapOf("url" to url, "status" to if (moved) 200 else 0, "title" to title)
     }
 
@@ -804,7 +873,7 @@ class WebViewEngine(
 
     override suspend fun click(selector: String?, x: Double?, y: Double?, frame: String?) {
         if (selector != null) {
-            val raw = evalAgentInput(onMainResult { activeTab().webView }, SnapshotScripts.clickSelector(selector))
+            val raw = evalAgentInput(selectedTab().webView, SnapshotScripts.clickSelector(selector))
             val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
             if (!json.optBoolean("ok", false)) {
                 // Fallback: scroll into view then tap the centre via real touch events.
@@ -824,7 +893,7 @@ class WebViewEngine(
     }
 
     private suspend fun tap(deviceX: Double, deviceY: Double) {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val gesture = onMainResult {
             requireTouchAvailable(tab.webView)
             cancelTouchOnMain()
@@ -858,7 +927,7 @@ class WebViewEngine(
     }
 
     override suspend fun typeText(selector: String, text: String, perKeyDelayMs: Long, clear: Boolean) {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val focusScript = """
             (function () {
               ${credentialDetectorJs}
@@ -932,7 +1001,7 @@ class WebViewEngine(
     """.trimIndent()
 
     override suspend fun select(selector: String, values: List<String>): List<String> {
-        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
+        val raw = evalAgentInput(selectedTab().webView, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return JSON.stringify({ error: 'not_found' });
@@ -959,7 +1028,7 @@ class WebViewEngine(
     }
 
     override suspend fun check(selector: String, checked: Boolean) {
-        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
+        val raw = evalAgentInput(selectedTab().webView, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return 'missing';
@@ -973,7 +1042,7 @@ class WebViewEngine(
     }
 
     override suspend fun hover(selector: String) {
-        val raw = evalAgentInput(onMainResult { activeTab().webView }, """
+        val raw = evalAgentInput(selectedTab().webView, """
             (function () {
               var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
               if (!el) return 'missing';
@@ -988,13 +1057,13 @@ class WebViewEngine(
 
     override suspend fun scroll(dy: Double, dx: Double, smooth: Boolean): Map<String, Any?> {
         val body = SnapshotScripts.scrollBy()
-        val raw = evalAgentInput(onMainResult { activeTab().webView }, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
+        val raw = evalAgentInput(selectedTab().webView, "($body)($dy, $dx, ${if (smooth) "true" else "false"})")
         val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         return linkedMapOf("x" to json.optDouble("x", 0.0), "y" to json.optDouble("y", 0.0))
     }
 
     override suspend fun pressKey(key: String): String {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val app = context.applicationContext as? GfApp
         if (app?.cdpInputEnabled() == true) {
             pressKeyCdp(tab.webView, key)
@@ -1162,7 +1231,7 @@ class WebViewEngine(
     // ---------------- EngineBridge: touch + wheel for humanizer ----------------
 
     override suspend fun touchDown(x: Double, y: Double) {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val page = viewport()
         onMainResult {
             requireTouchAvailable(tab.webView)
@@ -1242,7 +1311,7 @@ class WebViewEngine(
 
     /** CSS px → device px using the WebView's scale + density. */
     private suspend fun cssToDevicePoint(cssX: Double, cssY: Double, viewport: Map<String, Double>): Pair<Double, Double> {
-        val tab = onMainResult { activeTab() }
+        val tab = selectedTab()
         val density = context.resources.displayMetrics.density.toDouble()
         val cssWidth = viewport["width"]?.takeIf { it > 0 } ?: 390.0
         val factor = if (tab.webView.width > 0) tab.webView.width / cssWidth else density
@@ -1250,7 +1319,7 @@ class WebViewEngine(
     }
 
     override suspend fun elementBox(selector: String): Map<String, Double>? {
-        val raw = evalRaw(activeTab().webView, SnapshotScripts.locate(selector))
+        val raw = evalRaw(selectedTab().webView, SnapshotScripts.locate(selector))
         if (raw == null || raw == "null") return null
         val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrNull() ?: return null
         return linkedMapOf(
@@ -1262,18 +1331,48 @@ class WebViewEngine(
     }
 
     override suspend fun viewport(): Map<String, Double> {
-        val raw = evalRaw(activeTab().webView, "JSON.stringify({width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1})")
+        val raw = evalRaw(selectedTab().webView, "JSON.stringify({width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1})")
         val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrDefault(JSONObject())
         val width = json.optDouble("width", 390.0).takeIf { it > 0 } ?: 390.0
         val height = json.optDouble("height", 780.0).takeIf { it > 0 } ?: 780.0
         return linkedMapOf("width" to width, "height" to height, "dpr" to json.optDouble("dpr", 2.0))
     }
 
-    override suspend fun currentUrl(): String = tabs[activeTabId]?.url ?: state.url
+    override suspend fun currentUrl(): String {
+        val tab = selectedTab()
+        return onMainResult {
+            if (tabs[tab.id] !== tab) throw ApiError.notFound("Target tab not found.", "tab_not_found")
+            tab.url
+        }
+    }
 
-    override suspend fun currentTitle(): String = tabs[activeTabId]?.title ?: state.title
+    override suspend fun currentTitle(): String {
+        val tab = selectedTab()
+        return onMainResult {
+            if (tabs[tab.id] !== tab) throw ApiError.notFound("Target tab not found.", "tab_not_found")
+            tab.title
+        }
+    }
 
-    override suspend fun pageText(): String = runCatching { evalRaw(activeTab().webView, SnapshotScripts.bodyText())?.let { unquote(it) } ?: "" }.getOrDefault("")
+    override suspend fun pageText(): String {
+        val raw = evalRaw(selectedTab().webView, SnapshotScripts.bodyText())
+        if (raw == null || raw == "null") {
+            throw ApiError(503, "unavailable", "The page could not be checked for an intervention.", "page_safety_unavailable")
+        }
+        return unquote(raw)
+    }
+
+    override suspend fun interventionVerdict(): Verdict {
+        // One WebView round trip reads a coherent document rather than separately
+        // hopping for URL, title and text before every guarded input operation.
+        val script = "(function(){return JSON.stringify({url:String(location.href),title:String(document.title),text:document.body ? document.body.innerText.slice(0,20000) : ''});})()"
+        val raw = evalRaw(selectedTab().webView, script)
+        val json = runCatching { JSONObject(decodeJsResult(raw) as? String ?: "") }.getOrNull()
+        if (json == null || json.opt("url") !is String || json.opt("title") !is String || json.opt("text") !is String) {
+            throw ApiError(503, "unavailable", "The page could not be checked for an intervention.", "page_safety_unavailable")
+        }
+        return Intervention.detect(json.getString("url"), json.getString("title"), json.getString("text"))
+    }
 
     private fun unquote(value: String): String {
         val trimmed = value.trim()
@@ -1283,51 +1382,132 @@ class WebViewEngine(
 
     // ---------------- EngineBridge: screenshots ----------------
 
-    override suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray {
-        val tab = onMainResult { activeTab() }
+    override suspend fun screenshotJpeg(quality: Int, maxWidth: Int, fullPage: Boolean): ByteArray =
+        screenshotJpegWithBarrier(quality, maxWidth, fullPage, {})
+
+    override suspend fun screenshotJpegWithBarrier(
+        quality: Int, maxWidth: Int, fullPage: Boolean, pixelsSecured: () -> Unit,
+        encodingNanos: (Long) -> Unit, captureStarted: () -> Unit,
+        captureMutationStarted: () -> Unit, captureMutationRestored: () -> Unit,
+    ): ByteArray {
+        val tab = selectedTab()
+        val contextEpoch = captureContextEpoch
         val frames = ArrayList<Bitmap>()
-        // Visible-viewport captures do not need a JavaScript round trip. Only
-        // full-page stitching needs scroll dimensions and original position.
-        val pageInfo = if (fullPage) runCatching {
-            val info = runCatching { JSONObject(decodeJsResult(evalRaw(tab.webView, "JSON.stringify({h: document.documentElement.scrollHeight, innerH: window.innerHeight, y: window.scrollY})"))?.toString() ?: "{}") }.getOrDefault(JSONObject())
-            Triple(info.optDouble("h", 0.0), info.optDouble("innerH", 0.0), info.optDouble("y", 0.0))
-        }.getOrDefault(Triple(0.0, 0.0, 0.0)) else Triple(0.0, 0.0, 0.0)
+        // A navigation replaces window and drops this one-use marker; never
+        // scroll or restore a different document after a capture was interrupted.
+        val marker = if (fullPage) SnapshotScripts.jsonString("__gf_capture_" + UUID.randomUUID().toString().replace("-", "")) else null
         var scrolled = false
+        var originalX = 0.0
+        var originalY = 0.0
         try {
-            // PixelCopy can scale into its destination directly. For a single
-            // visible frame, avoid first allocating/copying the full viewport
-            // and then scaling it on the CPU. Keep multi-frame behavior intact.
-            frames += captureView(tab.webView, if (fullPage) null else maxWidth)
-            if (fullPage && pageInfo.second > 0 && pageInfo.first > pageInfo.second * 1.05) {
-                val steps = ((pageInfo.first / pageInfo.second).toInt() + 1).coerceAtMost(12)
-                val step = pageInfo.second * 0.95
-                for (index in 1 until steps) {
-                    scrolled = true
-                    evalRaw(tab.webView, "window.scrollTo(0, ${pageInfo.third + step * index})")
-                    kotlinx.coroutines.delay(180)
-                    frames += captureView(tab.webView)
+            try {
+                // Leave time within the 2 s outer barrier deadline to restore
+                // the original scroll on full-page success or failure.
+                withTimeout(if (fullPage) 1_450 else 1_850) {
+                    var pageHeight = 0.0
+                    var viewportHeight = 0.0
+                    if (fullPage) {
+                        val raw = evalRaw(tab.webView, "(function(){window[$marker]=true;return JSON.stringify({h:document.documentElement.scrollHeight,innerH:window.innerHeight,x:window.scrollX,y:window.scrollY});})()")
+                        val info = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "") }.getOrNull()
+                            ?: throw ApiError.upstream("Could not read page dimensions for screenshot.")
+                        pageHeight = info.optDouble("h", 0.0)
+                        viewportHeight = info.optDouble("innerH", 0.0)
+                        originalX = info.optDouble("x", 0.0)
+                        originalY = info.optDouble("y", 0.0)
+                        if (pageHeight <= 0.0 || viewportHeight <= 0.0 || !originalX.isFinite() || !originalY.isFinite()) {
+                            throw ApiError.upstream("Invalid page dimensions for screenshot.")
+                        }
+                    }
+                    // Scale each viewport at PixelCopy time to bound full-page bitmap memory too.
+                    frames += captureView(tab.webView, maxWidth, captureStarted, contextEpoch)
+                    if (fullPage && pageHeight > viewportHeight * 1.05) {
+                        val steps = ((pageHeight / viewportHeight).toInt() + 1).coerceAtMost(12)
+                        val step = viewportHeight * 0.95
+                        for (index in 1 until steps) {
+                            // Atomically mark the tab dirty before a scroll can be posted.
+                            val hadScrolled = scrolled
+                            captureMutationStarted()
+                            scrolled = true
+                            val moved = try {
+                                decodeJsResult(evalCaptureMutation(tab.webView,
+                                    "(function(){if(window[$marker]!==true)return false;window.scrollTo($originalX, ${originalY + step * index});return true;})()", contextEpoch))
+                            } catch (error: ApiError) {
+                                // The native guard rejects before posting JS. With no prior
+                                // capture scroll there is nothing to restore or quarantine.
+                                if (!hadScrolled && error.reason == "screenshot_interrupted") {
+                                    scrolled = false
+                                    captureMutationRestored()
+                                }
+                                throw error
+                            }
+                            if (moved != true) throw ApiError(503, "unavailable", "The page changed during capture.", "screenshot_interrupted")
+                            kotlinx.coroutines.delay(180)
+                            frames += captureView(tab.webView, maxWidth, requiredContextEpoch = contextEpoch)
+                        }
+                    }
                 }
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw ApiError(504, "timeout", "Screenshot capture timed out.", "screenshot_timeout")
             }
-            return stitchAndEncode(frames, quality, maxWidth)
+            if (scrolled) {
+                val restored = restoreCaptureScroll(tab.webView, originalX, originalY, requireNotNull(marker), contextEpoch)
+                scrolled = false // do not issue a late second restoration after the deadline
+                if (!restored) throw ApiError(503, "unavailable", "Screenshot scroll restoration could not be confirmed.", "screenshot_restore_failed")
+                captureMutationRestored()
+            }
+            // Page reads and writes may resume before CPU encoding and Base64.
+            pixelsSecured()
+            return withContext(Dispatchers.Default) {
+                val started = System.nanoTime()
+                val bytes = stitchAndEncode(frames, quality, maxWidth)
+                encodingNanos(System.nanoTime() - started)
+                bytes
+            }
         } finally {
-            if (scrolled) withContext(kotlinx.coroutines.NonCancellable) {
-                runCatching { withTimeout(1_000) { evalRaw(tab.webView, "window.scrollTo(0, ${pageInfo.third})") } }
-            }
+            if (scrolled && restoreCaptureScroll(tab.webView, originalX, originalY, requireNotNull(marker), contextEpoch)) captureMutationRestored()
+            if (marker != null) clearCaptureMarker(tab.webView, marker)
             frames.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
 
+    private suspend fun restoreCaptureScroll(webView: WebView, x: Double, y: Double, marker: String, contextEpoch: Long): Boolean = withContext(NonCancellable) {
+        try {
+            withTimeout(350) {
+                // Invalidate the marker in the same JS turn as successful restoration.
+                // Any older delayed scroll script then fails its marker check.
+                val raw = evalCaptureMutation(webView, "(function(){if(window[$marker]!==true)return false;window.scrollTo($x,$y);var ok=Math.abs(window.scrollX-$x)<2 && Math.abs(window.scrollY-$y)<2;if(ok)window[$marker]=false;return ok;})()", contextEpoch, restoration = true)
+                decodeJsResult(raw) == true
+            }
+        } catch (_: Exception) { false }
+    }
+
+    private suspend fun clearCaptureMarker(webView: WebView, marker: String) = withContext(NonCancellable) {
+        runCatching { withTimeout(200) { evalRaw(webView, "delete window[$marker]") } }
+        Unit
+    }
+
     /** Window PixelCopy captures the visible GPU-backed view, not hidden/background content. */
-    private suspend fun captureView(view: WebView, maxWidth: Int? = null): Bitmap {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun captureView(view: WebView, maxWidth: Int? = null, onRequested: () -> Unit = {}, requiredContextEpoch: Long? = null): Bitmap {
         require(maxWidth == null || maxWidth > 0)
+        val targetContext = currentCoroutineContext()[TargetTab]
+        val target = targetContext?.id
+        val modeGeneration = targetContext?.modeGeneration ?: state.modeGeneration.get()
         val deferred = CompletableDeferred<Bitmap>()
+        // Called only on the main thread, including the PixelCopy callback.
+        fun allowed(): Boolean = tabs[activeTabId]?.webView === view &&
+            (requiredContextEpoch == null || captureContextEpoch == requiredContextEpoch) &&
+            (target == null || (target == activeTabId && state.gfMode && !state.paused &&
+                state.modeGeneration.get() == modeGeneration))
         onMain {
             if (deferred.isCancelled) return@onMain
             val window = captureWindow?.get()
-            if (window == null || !view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
+            if (window == null || !allowed() || !view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
                 deferred.completeExceptionally(ApiError.unavailable("The browser must be visible for PixelCopy capture."))
                 return@onMain
             }
+            val epoch = captureEpoch
             val location = IntArray(2)
             view.getLocationInWindow(location)
             val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
@@ -1335,11 +1515,21 @@ class WebViewEngine(
                 ?: (view.width to view.height)
             val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
             try {
+                onRequested()
                 PixelCopy.request(window, rect, bitmap, { result ->
-                    if (result == PixelCopy.SUCCESS && !deferred.isCancelled) deferred.complete(bitmap)
-                    else {
+                    val currentLocation = IntArray(2)
+                    view.getLocationInWindow(currentLocation)
+                    val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
+                        view.width == rect.width() && view.height == rect.height()
+                    if (result == PixelCopy.SUCCESS && epoch == captureEpoch && captureWindow?.get() === window && sameGeometry &&
+                        allowed() && view.isShown && view.isAttachedToWindow) {
+                        // Cancellation can win between the callback and completion.
+                        if (!deferred.complete(bitmap)) bitmap.recycle()
+                    } else {
                         bitmap.recycle()
-                        if (!deferred.isCancelled) deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view (code $result)."))
+                        val error = if (result == PixelCopy.SUCCESS) ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
+                            else ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                        deferred.completeExceptionally(error)
                     }
                 }, main)
             } catch (_: Exception) {
@@ -1348,7 +1538,15 @@ class WebViewEngine(
             }
         }
         return try { withTimeout(5_000) { deferred.await() } }
-        finally { if (!deferred.isCompleted) deferred.cancel() }
+        catch (error: Throwable) {
+            // If completion beat cancellation but the awaiting caller never got
+            // the bitmap, reclaim it here. Otherwise the callback reclaims it.
+            deferred.cancel()
+            if (deferred.isCompleted && !deferred.isCancelled) {
+                runCatching { deferred.getCompleted() }.getOrNull()?.let { if (!it.isRecycled) it.recycle() }
+            }
+            throw error
+        }
     }
 
     private fun stitchAndEncode(frames: List<Bitmap>, quality: Int, maxWidth: Int): ByteArray {
@@ -1376,27 +1574,32 @@ class WebViewEngine(
         return bytes
     }
 
-    override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? {
-        return runCatching {
-            val tab = onMainResult { activeTab() }
-            val bitmap = captureView(tab.webView)
-            val scaled = if (bitmap.width > maxWidth) {
-                val ratio = maxWidth.toDouble() / bitmap.width
-                Bitmap.createScaledBitmap(bitmap, maxWidth, (bitmap.height * ratio).toInt().coerceAtLeast(1), true)
-            } else bitmap
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
-            val bytes = out.toByteArray()
-            if (scaled !== bitmap) scaled.recycle()
-            bitmap.recycle()
-            bytes
-        }.getOrNull()
+    override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? =
+        screencastFrameWithBarrier(quality, maxWidth, {})
+
+    override suspend fun screencastFrameWithBarrier(
+        quality: Int, maxWidth: Int, pixelsSecured: () -> Unit, captureStarted: () -> Unit,
+    ): ByteArray? {
+        var bitmap: Bitmap? = null
+        return try {
+            val tab = selectedTab()
+            val frame = captureView(tab.webView, maxWidth, captureStarted)
+            bitmap = frame
+            pixelsSecured()
+            withContext(Dispatchers.Default) { stitchAndEncode(listOf(frame), quality, maxWidth) }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // Frames are best-effort; do not fabricate one on capture failure.
+        } finally {
+            bitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
     }
 
     // ---------------- EngineBridge: media ----------------
 
     override suspend fun mediaList(): List<Map<String, Any?>> {
-        val raw = evalRaw(activeTab().webView, SnapshotScripts.mediaList())
+        val raw = evalRaw(selectedTab().webView, SnapshotScripts.mediaList())
         val items = runCatching { JSONArray(unquote(raw ?: "[]")) }.getOrElse { JSONArray() }
         val out = ArrayList<Map<String, Any?>>()
         for (index in 0 until items.length()) {

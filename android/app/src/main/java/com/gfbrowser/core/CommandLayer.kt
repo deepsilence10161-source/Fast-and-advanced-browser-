@@ -2,7 +2,11 @@ package com.gfbrowser.core
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
+import com.gfbrowser.net.AgentCommandCoordinator
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
@@ -17,6 +21,18 @@ interface ActivitySink {
 object NullActivitySink : ActivitySink {
     override fun publish(kind: String, label: String, detail: String, ok: Boolean) = Unit
 }
+
+internal typealias FrameCapture = suspend (pixelsSecured: () -> Unit, captureStarted: () -> Unit) -> ByteArray?
+internal typealias FrameScheduler = suspend (capture: FrameCapture) -> ByteArray?
+internal data class AgentExecutionHooks(
+    val pixelsSecured: (() -> Unit)? = null,
+    val captureStarted: (() -> Unit)? = null,
+    val captureMutationStarted: (() -> Unit)? = null,
+    val captureMutationRestored: (() -> Unit)? = null,
+    val jpegEncodingNanos: ((Long) -> Unit)? = null,
+    val sharedSnapshot: (suspend () -> Map<String, Any?>)? = null,
+    val scheduleFrame: FrameScheduler? = null,
+)
 
 data class AuthPrincipal(
     val kind: String, // "master" | "scoped" | "relay"
@@ -47,6 +63,40 @@ class CommandLayer(
     // A single WebView touch stream cannot safely interleave multiple gestures.
     private val gestureMutex = Mutex()
     val workTracker = AgentWorkTracker()
+    private val coordinatorLazy = lazy { AgentCommandCoordinator(this) }
+    internal val coordinator: AgentCommandCoordinator get() = coordinatorLazy.value
+
+    private class CommandTarget(val id: String?) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<CommandTarget>
+    }
+
+    internal fun activeTabIdSnapshot(): String = engine.activeTabIdSnapshot()
+    internal fun captureRevisionSnapshot(): Long = engine.captureRevisionSnapshot()
+
+    /** Cheap checks before a request consumes bounded shared scheduler capacity. */
+    internal fun validateAdmission(rawPath: String, principal: AuthPrincipal?) {
+        requireAuth(rawPath.trimEnd('/').ifEmpty { "/" }, principal)
+        checkMode()
+    }
+
+    internal fun validateStopAdmission(rawPath: String, principal: AuthPrincipal?) {
+        validateAdmission(rawPath, principal)
+        authorize(principal, "stop")
+    }
+
+    internal suspend fun <T> withTarget(tabId: String?, block: suspend () -> T): T = withContext(CommandTarget(tabId)) {
+        engine.withTargetTab(tabId) { block() }
+    }
+
+    internal suspend fun dispatchCoordinated(
+        method: String, rawPath: String, query: Map<String, String>, body: JSONObject?,
+        principal: AuthPrincipal?, trace: RelayOperationTrace?, tabId: String?, hooks: AgentExecutionHooks,
+    ): Map<String, Any?> = withTarget(tabId) { dispatchImpl(method, rawPath, query, body, principal, trace, hooks) }
+
+    private suspend fun targetIsActive(): Boolean {
+        val target = currentCoroutineContext()[CommandTarget]?.id ?: return true
+        return target == engine.activeTabIdSnapshot()
+    }
 
     fun newRunId(prefix: String): String = prefix + "-" + idCounter.incrementAndGet().toString().padStart(4, '0')
 
@@ -55,7 +105,10 @@ class CommandLayer(
     @Suppress("unused")
     val commandLogSize: Int get() = synchronized(commandLog) { commandLog.size }
 
-    suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace? = null): Map<String, Any?> {
+    suspend fun dispatch(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace? = null): Map<String, Any?> =
+        dispatchImpl(method, rawPath, query, body, principal, trace, null)
+
+    private suspend fun dispatchImpl(method: String, rawPath: String, query: Map<String, String>, body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?, hooks: AgentExecutionHooks?): Map<String, Any?> {
         val started = System.nanoTime()
         val path = rawPath.trimEnd('/').ifEmpty { "/" }
         val endpoint = MetricsTracker.endpointLabel("$method $path")
@@ -68,7 +121,7 @@ class CommandLayer(
                 tracking = true
             }
             enforceSitePolicy(method, path, body, principal)
-            val result = route(method, path, query, body, principal, trace)
+            val result = route(method, path, query, body, principal, trace, hooks)
             finish(endpoint, started)
             return result
         } catch (error: ApiError) {
@@ -155,6 +208,7 @@ class CommandLayer(
         body: JSONObject?,
         principal: AuthPrincipal?,
         trace: RelayOperationTrace?,
+        hooks: AgentExecutionHooks?,
     ): Map<String, Any?> {
         // Health has no engine call; handler entry is its operation start.
         if (path == "/health" && method == "GET") {
@@ -210,7 +264,7 @@ class CommandLayer(
         val rest = path.removePrefix(prefix).ifEmpty { "/" }
 
         return when {
-            rest == "/health" && method == "GET" -> health(principal)
+            rest == "/health" && method == "GET" -> health(principal, trace)
             rest == "/tabs" && method == "GET" -> tabsList(principal, trace)
             rest == "/tabs" && method == "POST" -> tabsMutate(body, principal)
             rest == "/goto" && method == "POST" -> goto(body, principal)
@@ -218,8 +272,8 @@ class CommandLayer(
             rest == "/forward" && method == "POST" -> navAction(principal, "forward") { engine.forward() }
             rest == "/reload" && method == "POST" -> navAction(principal, "reload") { engine.reload() }
             rest == "/stop" && method == "POST" -> navAction(principal, "stop") { engine.stop() }
-            rest == "/click" && method == "POST" -> gestureMutex.withLock { checkMode(); click(body, principal) }
-            rest == "/type" && method == "POST" -> type(body, principal)
+            rest == "/click" && method == "POST" -> gestureMutex.withLock { checkMode(); click(body, principal, trace) }
+            rest == "/type" && method == "POST" -> type(body, principal, trace)
             rest == "/scroll" && method == "POST" -> scroll(body, principal)
             rest == "/keyboard" && method == "POST" -> keyboard(body, principal)
             rest == "/select" && method == "POST" -> select(body, principal)
@@ -228,7 +282,10 @@ class CommandLayer(
             rest == "/human/click" && method == "POST" -> gestureMutex.withLock { checkMode(); humanClick(body, principal) }
             rest == "/human/type" && method == "POST" -> humanType(body, principal)
             rest == "/human/scroll" && method == "POST" -> gestureMutex.withLock { checkMode(); humanScroll(body, principal) }
-            rest == "/screenshot" && method == "POST" -> screenshot(body, principal, trace)
+            rest == "/screenshot" && method == "POST" -> if (hooks?.sharedSnapshot != null) {
+                authorize(principal, "screenshot")
+                measuredOperation(trace) { hooks.sharedSnapshot.invoke() }
+            } else screenshot(body, principal, trace, hooks)
             rest == "/snapshot" && method == "GET" -> snapshot(principal, query)
             rest == "/console" && method == "GET" -> mapOf("entries" to state.consoleLog.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/errors" && method == "GET" -> mapOf("entries" to state.errors.takeLast(query["limit"]?.toIntOrNull() ?: 200))
@@ -237,7 +294,7 @@ class CommandLayer(
             rest == "/network" && method == "GET" -> network(principal)
             rest == "/media" && method == "GET" -> media(principal)
             rest == "/media/download" && method == "POST" -> mediaDownload(body, principal)
-            rest == "/screencast" && method == "POST" -> screencast(body, principal)
+            rest == "/screencast" && method == "POST" -> screencast(body, principal, hooks)
             rest == "/downloads" && method == "GET" -> mapOf("downloads" to state.downloads)
             rest == "/file/push" && method == "POST" -> filePush(body, principal)
             rest == "/file/pull" && method == "POST" -> filePull(body, principal)
@@ -252,13 +309,19 @@ class CommandLayer(
     // ---------------- control (gf mode / pause) ----------------
 
     fun setGfMode(enabled: Boolean) {
+        state.modeGeneration.incrementAndGet()
         state.gfMode = enabled
-        if (!enabled) state.paused = false
+        if (!enabled) {
+            state.paused = false
+            if (coordinatorLazy.isInitialized()) coordinator.cancelAll()
+        }
         activity.publish(ActivityKinds.SYSTEM, if (enabled) "GF Mode ON" else "GF Mode OFF")
     }
 
     fun setPaused(paused: Boolean) {
+        state.modeGeneration.incrementAndGet()
         state.paused = paused
+        if (paused && coordinatorLazy.isInitialized()) coordinator.cancelAll()
         activity.publish(
             ActivityKinds.SYSTEM,
             if (paused) "GF paused by you" else "GF resumed",
@@ -292,27 +355,43 @@ class CommandLayer(
                 "credential_field_focused",
             )
         }
+        // Global health is deliberately cached so it can bypass a snapshot.
+        // Re-check the actual bound page before input rather than relying on a
+        // health poll to have noticed a user-initiated navigation or challenge.
+        // A failed page read propagates instead of being treated as clean.
+        if (targetIntervention().required) throw ApiError.intervention()
     }
 
-    private suspend fun refreshInterventionFromPage() {
-        val verdict = Intervention.detect(state.url, state.title, runCatching { engine.pageText() }.getOrDefault(""))
-        state.intervention = verdict.required
-        state.interventionMarkers = verdict.markers
+    private suspend fun targetIntervention(): Verdict = engine.interventionVerdict()
+
+    private suspend fun refreshInterventionFromPage(): Verdict {
+        val target = currentCoroutineContext()[CommandTarget]?.id ?: engine.activeTabIdSnapshot()
+        val wasActive = target == engine.activeTabIdSnapshot()
+        val revision = engine.captureRevisionSnapshot()
+        val verdict = targetIntervention()
+        // A background-tab read must not clear or overwrite the visible tab's
+        // safety state. A tab switch/navigation during the read invalidates it.
+        if (wasActive && target == engine.activeTabIdSnapshot() && revision == engine.captureRevisionSnapshot()) {
+            state.interventionMarkers = verdict.markers
+            state.intervention = verdict.required
+        }
+        return verdict
     }
 
     // ---------------- routes: profiles ----------------
 
-    private suspend fun health(principal: AuthPrincipal?): Map<String, Any?> {
-        refreshInterventionFromPage()
-        return linkedMapOf(
+    private suspend fun health(principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> = measuredOperation(trace) {
+        // A global health read must not enter a page snapshot barrier. These
+        // are cached active-tab values, not a fresh DOM/intervention scan.
+        linkedMapOf(
             "profile" to config.defaultProfile,
             "app_version" to config.versionName,
             "engine" to config.engine,
             "gf_mode" to state.gfMode,
             "paused" to state.paused,
-            "url" to engine.currentUrl(),
-            "title" to engine.currentTitle(),
-            "tabs" to engine.listTabs().size,
+            "url" to state.url,
+            "title" to state.title,
+            "tabs" to state.tabCount,
             "battery_percent" to state.batteryPercent,
             "ram_used_mb" to state.ramUsedMb,
         )
@@ -365,41 +444,47 @@ class CommandLayer(
         val wait = Json.str(body, "wait", "load") ?: "load"
         val timeout = Json.int(body, "timeoutMs", 30_000)
         val result = engine.goto(candidate, wait, timeout)
-        state.url = (result["url"] as? String) ?: candidate
-        state.title = (result["title"] as? String) ?: ""
-        refreshInterventionFromPage()
-        activity.publish(ActivityKinds.NAVIGATION, "GF opened a page", OriginPolicy.originOf(state.url) ?: "")
+        if (targetIsActive()) {
+            state.url = (result["url"] as? String) ?: candidate
+            state.title = (result["title"] as? String) ?: ""
+            refreshInterventionFromPage()
+        }
+        activity.publish(ActivityKinds.NAVIGATION, "GF opened a page", OriginPolicy.originOf((result["url"] as? String) ?: candidate) ?: "")
         return result
     }
 
     private suspend fun navAction(principal: AuthPrincipal?, name: String, block: suspend () -> Map<String, Any?>): Map<String, Any?> {
-        authorizeAndBudget(principal, name)
+        // An authorized stop must remain usable even when the action budget is exhausted.
+        if (name == "stop") { authorize(principal, name); metrics.countAction() }
+        else authorizeAndBudget(principal, name)
         val result = block()
-        state.url = (result["url"] as? String) ?: state.url
-        refreshInterventionFromPage()
+        if (targetIsActive()) {
+            state.url = (result["url"] as? String) ?: state.url
+            refreshInterventionFromPage()
+        }
         activity.publish(ActivityKinds.NAVIGATION, "GF did $name")
         return result
     }
 
     // ---------------- routes: input ----------------
 
-    private suspend fun click(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun click(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
         requireClean(principal, "click")
         val selector = Json.str(body, "selector")
         val x = if (Json.exists(body, "x")) Json.double(body, "x", 0.0) else null
         val y = if (Json.exists(body, "y")) Json.double(body, "y", 0.0) else null
         if (selector == null && (x == null || y == null)) throw ApiError.badRequest("selector or x/y is required")
-        engine.click(selector, x, y)
+        measuredOperation(trace) { engine.click(selector, x, y) }
         activity.publish(ActivityKinds.INPUT, "GF clicked ${if (selector != null) "an element" else "a point"}")
         return Responses.ok()
     }
 
-    private suspend fun type(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun type(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
         requireClean(principal, "type")
         val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
         val text = Json.str(body, "text") ?: ""
         val delayMs = Json.long(body, "perKeyDelayMs", 0L)
-        engine.typeText(selector, text, delayMs, Json.bool(body, "clear", true))
+        measuredOperation(trace) { engine.typeText(selector, text, delayMs, Json.bool(body, "clear", true)) }
         activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars")
         return Responses.ok()
     }
@@ -550,12 +635,22 @@ class CommandLayer(
 
     // ---------------- routes: perception ----------------
 
-    private suspend fun screenshot(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
+    private suspend fun screenshot(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?, hooks: AgentExecutionHooks?): Map<String, Any?> {
         authorize(principal, "screenshot")
         val quality = Json.int(body, "quality", config.screenshotDefaultQuality).coerceIn(10, 100)
         val maxWidth = Json.int(body, "maxWidth", config.screenshotDefaultMaxWidth).coerceIn(160, 2048)
         val fullPage = Json.bool(body, "fullPage", false)
-        val bytes = measuredOperation(trace) { engine.screenshotJpeg(quality, maxWidth, fullPage) }
+        val bytes = measuredOperation(trace) {
+            engine.screenshotJpegWithBarrier(quality, maxWidth, fullPage, pixelsSecured = {
+                trace?.recordPixelsSecured()
+                hooks?.pixelsSecured?.invoke()
+            }, encodingNanos = { duration ->
+                trace?.recordJpegEncoding(duration)
+                hooks?.jpegEncodingNanos?.invoke(duration)
+            }, captureStarted = { hooks?.captureStarted?.invoke() },
+                captureMutationStarted = { hooks?.captureMutationStarted?.invoke() },
+                captureMutationRestored = { hooks?.captureMutationRestored?.invoke() })
+        }
         activity.publish(ActivityKinds.PERCEPTION, "GF took a screenshot", "${bytes.size / 1024} KB, q$quality, ≤${maxWidth}px")
         return linkedMapOf(
             "mime" to "image/jpeg",
@@ -572,9 +667,16 @@ class CommandLayer(
         val raw = engine.evaluate(SnapshotScripts.snapshot(limit)) ?: "{}"
         val parsed = runCatching { JSONObject(raw.toString()) }.getOrElse { JSONObject() }
         val result: MutableMap<String, Any?> = Responses.from(parsed).toMutableMap()
-        result["url"] = state.url
-        result["title"] = state.title
-        result["intervention"] = linkedMapOf("required" to state.intervention, "markers" to state.interventionMarkers)
+        val url = engine.currentUrl()
+        val title = engine.currentTitle()
+        val verdict = Intervention.detect(url, title, engine.pageText())
+        val visibleGuard = targetIsActive() && state.intervention
+        result["url"] = url
+        result["title"] = title
+        result["intervention"] = linkedMapOf(
+            "required" to (verdict.required || visibleGuard),
+            "markers" to (verdict.markers + if (visibleGuard) state.interventionMarkers else emptyList()).distinct(),
+        )
         return result
     }
 
@@ -629,7 +731,7 @@ class CommandLayer(
 
     // ---------------- routes: screencast ----------------
 
-    private suspend fun screencast(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
+    private suspend fun screencast(body: JSONObject?, principal: AuthPrincipal?, hooks: AgentExecutionHooks?): Map<String, Any?> {
         authorize(principal, "screencast")
         val durationMs = Json.int(body, "durationMs", 3000).coerceIn(100, 30_000)
         val fps = Json.double(body, "fps", 1.0).coerceIn(0.1, 2.0)
@@ -641,7 +743,10 @@ class CommandLayer(
         val started = clock()
         while (frames.size < config.screencastMaxFrames) {
             checkMode()
-            val frame = engine.screencastFrame(quality, maxWidth) ?: break
+            val frame = if (hooks?.scheduleFrame != null) {
+                hooks.scheduleFrame.invoke { secured, started -> engine.screencastFrameWithBarrier(quality, maxWidth, secured, started) }
+            } else engine.screencastFrame(quality, maxWidth)
+            if (frame == null) break
             checkMode()
             frames += linkedMapOf(
                 "at_ms" to (clock() - started),
@@ -684,17 +789,17 @@ class CommandLayer(
 
     private suspend fun interventionGet(principal: AuthPrincipal?): Map<String, Any?> {
         authorize(principal, "intervention")
-        refreshInterventionFromPage()
-        return linkedMapOf("required" to state.intervention, "markers" to state.interventionMarkers)
+        val verdict = refreshInterventionFromPage()
+        return linkedMapOf("required" to verdict.required, "markers" to verdict.markers)
     }
 
     private suspend fun clearIntervention(principal: AuthPrincipal?): Map<String, Any?> {
         authorizeAndBudget(principal, "clear_intervention")
-        refreshInterventionFromPage()
-        if (state.intervention) {
-            return linkedMapOf("cleared" to false, "markers" to state.interventionMarkers)
+        val verdict = refreshInterventionFromPage()
+        if (verdict.required) {
+            return linkedMapOf("cleared" to false, "markers" to verdict.markers)
         }
-        state.passwordFieldFocused = false
+        if (targetIsActive()) state.passwordFieldFocused = false
         activity.publish(ActivityKinds.SYSTEM, "Intervention cleared — page is clean")
         return linkedMapOf("cleared" to true, "markers" to emptyList<String>())
     }

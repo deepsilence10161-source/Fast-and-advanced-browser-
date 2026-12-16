@@ -2,28 +2,32 @@ package com.gfbrowser.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 /** Shared state snapshot persisted by the app and evaluated by the pure command layer. */
 data class AgentState(
     @Volatile var gfMode: Boolean = false,
     @Volatile var paused: Boolean = false,
     @Volatile var intervention: Boolean = false,
-    var interventionMarkers: List<String> = emptyList(),
-    var url: String = "about:blank",
-    var title: String = "",
-    var tabCount: Int = 1,
-    var batteryPercent: Int = -1,
-    var ramUsedMb: Int = -1,
+    @Volatile var interventionMarkers: List<String> = emptyList(),
+    @Volatile var url: String = "about:blank",
+    @Volatile var title: String = "",
+    @Volatile var tabCount: Int = 1,
+    @Volatile var batteryPercent: Int = -1,
+    @Volatile var ramUsedMb: Int = -1,
     var appVersion: String = "1.2.1",
     var engine: String = "webview",
-    var consoleLog: List<Map<String, Any?>> = emptyList(),
-    var errors: List<Map<String, Any?>> = emptyList(),
-    var dialogs: List<Map<String, Any?>> = emptyList(),
+    @Volatile var consoleLog: List<Map<String, Any?>> = emptyList(),
+    @Volatile var errors: List<Map<String, Any?>> = emptyList(),
+    @Volatile var dialogs: List<Map<String, Any?>> = emptyList(),
     @Volatile var passwordFieldFocused: Boolean = false,
     @Volatile var downloads: List<Map<String, Any?>> = emptyList(),
-    var relayConnected: Boolean = false,
-    var lastHeartbeatMs: Long = 0L,
-)
+    @Volatile var relayConnected: Boolean = false,
+    @Volatile var lastHeartbeatMs: Long = 0L,
+) {
+    // Invalidates in-flight agent captures across OFF/pause even after a quick resume.
+    internal val modeGeneration = AtomicLong()
+}
 
 /** Persisted little key-value settings (SharedPreferences-backed on device). */
 interface KeyValueStore {

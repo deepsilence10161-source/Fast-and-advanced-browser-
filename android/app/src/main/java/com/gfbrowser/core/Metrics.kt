@@ -11,6 +11,9 @@ class MetricsTracker(private val capacity: Int = 2000) {
     private val relayWaitSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayQueueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayPostDequeueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relaySchedulerQueueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayBarrierSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayAdjustedDispatchSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayExecutionSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val egressByEndpoint = LinkedHashMap<String, Long>()
     private val callsByEndpoint = LinkedHashMap<String, Long>()
@@ -29,8 +32,11 @@ class MetricsTracker(private val capacity: Int = 2000) {
     fun recordRelayTiming(endpoint: String, sample: RelayTimingSample) = synchronized(lock) {
         val label = endpointLabel(endpoint)
         val components = listOf(sample.receiveToProcessingMs, sample.processingToAcceptedMs,
-            sample.acceptedToDequeueMs, sample.dequeuedToStartMs, sample.executionMs)
-        if (label == "OTHER" || components.any { it < 0 || !it.isFinite() }) return@synchronized
+            sample.acceptedToDequeueMs, sample.dequeuedToStartMs, sample.executionMs,
+            sample.schedulerQueueWaitMs, sample.snapshotBarrierWaitMs)
+        if (label == "OTHER" || components.any { it < 0 || !it.isFinite() } ||
+            sample.schedulerQueueWaitMs > sample.acceptedToStartMs ||
+            sample.snapshotBarrierWaitMs > sample.acceptedToStartMs) return@synchronized
         fun add(map: MutableMap<String, ArrayDeque<Double>>, value: Double) {
             val bucket = map.getOrPut(label) { ArrayDeque() }
             bucket.addLast(value)
@@ -41,6 +47,9 @@ class MetricsTracker(private val capacity: Int = 2000) {
         add(relayWaitSamples, sample.acceptedToStartMs)
         add(relayQueueSamples, sample.acceptedToDequeueMs)
         add(relayPostDequeueSamples, sample.dequeuedToStartMs)
+        add(relaySchedulerQueueSamples, sample.schedulerQueueWaitMs)
+        add(relayBarrierSamples, sample.snapshotBarrierWaitMs)
+        add(relayAdjustedDispatchSamples, sample.dispatchExcludingBarrierMs)
         add(relayExecutionSamples, sample.executionMs)
     }
 
@@ -62,6 +71,9 @@ class MetricsTracker(private val capacity: Int = 2000) {
         relayWaitSamples.clear()
         relayQueueSamples.clear()
         relayPostDequeueSamples.clear()
+        relaySchedulerQueueSamples.clear()
+        relayBarrierSamples.clear()
+        relayAdjustedDispatchSamples.clear()
         relayExecutionSamples.clear()
         egressByEndpoint.clear()
         callsByEndpoint.clear()
@@ -80,7 +92,8 @@ class MetricsTracker(private val capacity: Int = 2000) {
                 latencySamples.mapValues { it.value.toList() }, relayDispatchSamples.mapValues { it.value.toList() },
                 relayAcceptSamples.mapValues { it.value.toList() }, relayWaitSamples.mapValues { it.value.toList() },
                 relayQueueSamples.mapValues { it.value.toList() }, relayPostDequeueSamples.mapValues { it.value.toList() },
-                relayExecutionSamples.mapValues { it.value.toList() })
+                relaySchedulerQueueSamples.mapValues { it.value.toList() }, relayBarrierSamples.mapValues { it.value.toList() },
+                relayAdjustedDispatchSamples.mapValues { it.value.toList() }, relayExecutionSamples.mapValues { it.value.toList() })
         }
         val latency = LinkedHashMap<String, Any?>()
         for ((endpoint, samples) in copy.latency) {
@@ -103,12 +116,15 @@ class MetricsTracker(private val capacity: Int = 2000) {
             "top_endpoints" to top.map { linkedMapOf("endpoint" to it.key, "bytes" to it.value) },
             "latency" to latency,
             "relay_timing" to linkedMapOf(
-                "definition" to "onMessage to acceptance plus acceptance to operation start; latter includes serial queue wait, not just thread hopping; execution separate",
+                "definition" to "actual receive-to-operation-start includes all waits; adjusted dispatch subtracts only measured snapshot-barrier overlap; execution separate",
                 "dispatch" to summarize(copy.relayDispatch),
+                "dispatch_excluding_snapshot_barrier" to summarize(copy.relayAdjustedDispatch),
                 "receive_to_accepted" to summarize(copy.relayAccept),
                 "accepted_to_start" to summarize(copy.relayWait),
                 "accepted_to_dequeue" to summarize(copy.relayQueue),
                 "dequeue_to_start" to summarize(copy.relayPostDequeue),
+                "scheduler_queue_wait" to summarize(copy.relaySchedulerQueue),
+                "snapshot_barrier_wait" to summarize(copy.relayBarrier),
                 "execution" to summarize(copy.relayExecution),
             ),
         )
@@ -125,6 +141,9 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val relayWait: Map<String, List<Double>>,
         val relayQueue: Map<String, List<Double>>,
         val relayPostDequeue: Map<String, List<Double>>,
+        val relaySchedulerQueue: Map<String, List<Double>>,
+        val relayBarrier: Map<String, List<Double>>,
+        val relayAdjustedDispatch: Map<String, List<Double>>,
         val relayExecution: Map<String, List<Double>>,
     )
 

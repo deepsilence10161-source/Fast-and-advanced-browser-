@@ -29,7 +29,12 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from fake_device_relay_e2e import envelope, sign
-from emulator_relay_batch import OPS, WARMUPS, args_for, burst_summary, check_response
+from emulator_relay_batch import SEGMENT_FIELDS, args_for, check_response, stats
+
+# Preserve the user-run fixture workload independently of the emulator's
+# fast-only/mixed benchmark. Responses may arrive out of order.
+OPS = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
+WARMUPS = ["health", "tabs", "evaluate", "screenshot", "health"]
 
 FIXTURE = """<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GF isolated fixture</title><body><h1>Isolated test page</h1><p>No account or private information.</p>
@@ -199,6 +204,44 @@ def latency_stats(values: list[float]) -> dict:
             "max_ms": round(ordered[-1], 3)}
 
 
+def manual_burst_summary(samples: list[dict], elapsed_ms: float) -> dict:
+    """Historical 30-command fixture: report strict raw targets across all ops."""
+    if len(samples) != 30 or [s["index"] for s in samples] != list(range(30)):
+        raise AssertionError("Exactly 30 unique samples sorted by send index are required")
+    if [s["op"] for s in samples] != OPS:
+        raise AssertionError("Burst operation order differs from the fixed workload")
+    fields = []
+    for field in SEGMENT_FIELDS:
+        present = sum(field in sample for sample in samples)
+        if present not in (0, len(samples)):
+            raise AssertionError("Inconsistent timing fields")
+        if present:
+            fields.append(field)
+    metrics = {field: stats([sample[field] for sample in samples]) for field in fields}
+    per_op = {}
+    for op in ("health", "tabs", "evaluate", "screenshot"):
+        subset = [sample for sample in samples if sample["op"] == op]
+        per_op[op] = {field: stats([sample[field] for sample in subset]) for field in fields}
+    dispatch = sorted(sample["dispatch_ms"] for sample in samples)
+    p95 = dispatch[math.ceil(len(dispatch) * .95) - 1]
+    segments = ("receive_to_processing_ms", "processing_to_accepted_ms", "accepted_to_dequeue_ms", "dequeue_to_start_ms")
+    spikes = []
+    for sample in samples:
+        if sample["dispatch_ms"] >= 40 or sample["receive_to_accepted_ms"] >= 10:
+            largest = max(segments, key=lambda key: sample[key])
+            spikes.append({"index": sample["index"], "op": sample["op"],
+                           "dispatch_ms": sample["dispatch_ms"], "receive_to_accepted_ms": sample["receive_to_accepted_ms"],
+                           "largest_observed_segment": largest, "largest_observed_segment_ms": sample[largest]})
+    return {"sample_count": 30, "batch_total_ms": round(elapsed_ms, 3),
+            "target_receive_to_accepted_all_below_10_ms": all(s["receive_to_accepted_ms"] < 10 for s in samples),
+            "receive_to_accepted_at_or_above_10_count": sum(s["receive_to_accepted_ms"] >= 10 for s in samples),
+            "target_all_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
+            "dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in samples),
+            "target_dispatch_p95_below_40_ms": p95 < 40,
+            "overall": metrics, "per_op": per_op, "spikes_at_40_dispatch_or_10_acceptance": spikes,
+            "samples": samples}
+
+
 async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
     """User-requested fixture-only burst plus sequential screenshot E2E, no content saved."""
     nonce = uuid.uuid4().hex
@@ -231,7 +274,7 @@ async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
 
     def timing_for(response: dict) -> dict:
         try:
-            return check_response(response)
+            return check_response(response, require_scheduler_fields=False)
         except AssertionError:
             raise RuntimeError("operation or split device timing unavailable") from None
 
@@ -257,10 +300,11 @@ async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
         elapsed = (time.perf_counter_ns() - sent_at) / 1_000_000
         samples.append({"index": index, "op": op, **timing_for(response), "e2e_ms": elapsed})
     batch_total = (time.perf_counter_ns() - first) / 1_000_000
+    samples.sort(key=lambda sample: sample["index"])
     try:
-        burst = burst_summary(samples, batch_total)
+        burst = manual_burst_summary(samples, batch_total)
     except AssertionError:
-        raise RuntimeError("batch count or FIFO ordering invalid") from None
+        raise RuntimeError("batch count, send order or timing fields invalid") from None
     for op in ("health", "tabs", "evaluate", "screenshot"):
         burst["per_op"][op]["e2e_ms"] = latency_stats([s["e2e_ms"] for s in samples if s["op"] == op])
 
@@ -279,7 +323,7 @@ async def measure_relay_latency(socket, key: str, fixture_url: str) -> dict:
         screenshots.append(elapsed)
     e2e = latency_stats(screenshots)
     return {"status": "MEASURED", "scope": "user-run isolated relay and real network; not production relay",
-            "dispatch_definition": "device complete-message onMessage entry to operation start; accepted-to-start includes serial queue wait, excluding network",
+            "dispatch_definition": "device complete-message onMessage entry to operation start; accepted-to-start includes lane, ordering and capacity waits, excluding network",
             "first_sample_definition": "first command after fixture checks; not process-cold",
             "e2e_definition": "test relay send to complete response, including network and execution",
             "first_after_fixture": first_sample, "five_warmups_excluded": warmups,

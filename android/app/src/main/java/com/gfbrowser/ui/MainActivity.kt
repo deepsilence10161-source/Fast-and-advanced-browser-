@@ -440,6 +440,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(index: Int) {
+        app.engine.invalidateVisibleCapture()
         currentTab = index.coerceIn(0, 2)
         if (currentTab == 2) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

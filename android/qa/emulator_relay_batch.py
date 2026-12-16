@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold + two 30-command signed WSS bursts on a CI Android emulator.
+"""Cold + 30-fast idle and 24-fast/6-screenshot WSS bursts on a CI emulator.
 
 CI-only APK has a separate application ID and trusts a one-run CA only for
 localhost. Both web fixture and WSS server bind to the runner's loopback, and
@@ -28,8 +28,10 @@ import emulator_ui_smoke as ui
 
 PACKAGE = "com.gfbrowser.cibench"
 RESULTS = Path("android/qa/results")
-OPS = ["health", "tabs", "evaluate", "screenshot"] * 7 + ["health", "tabs"]
-WARMUPS = ["health", "tabs", "evaluate", "screenshot", "health"]
+FAST_OPS = ["health", "tabs", "evaluate", "type", "click"] * 6
+MIXED_FAST = ["health", "tabs", "evaluate", "type", "click"] * 4 + ["health", "tabs", "evaluate", "click"]
+MIXED_OPS = [op for i in range(6) for op in MIXED_FAST[i * 4:(i + 1) * 4] + ["screenshot"]]
+WARMUPS = ["health", "tabs", "evaluate", "type", "click"]
 STAGES: list[dict] = []  # Fixed stage names and booleans only; never credentials.
 SENSITIVE_VISIBLE = False  # On failure never dump a visible one-time token to disk.
 SEGMENT_FIELDS = {
@@ -40,6 +42,9 @@ SEGMENT_FIELDS = {
     "dequeue_to_start_ms": "dequeued_to_operation_start_ms",
     "accepted_to_start_ms": "accepted_to_operation_start_ms",
     "dispatch_ms": "received_to_operation_start_ms",
+    "scheduler_queue_wait_ms": "scheduler_queue_wait_ms",
+    "snapshot_barrier_wait_ms": "snapshot_barrier_wait_ms",
+    "dispatch_excluding_barrier_ms": "received_to_operation_start_excluding_barrier_ms",
     "execution_ms": "operation_execution_ms",
 }
 
@@ -49,6 +54,10 @@ def args_for(op: str) -> dict:
         return {"js": "1+1"}
     if op == "screenshot":
         return {"quality": 45, "maxWidth": 320, "fullPage": False}
+    if op == "type":
+        return {"selector": "#plain", "text": "x", "clear": False, "perKeyDelayMs": 0}
+    if op == "click":
+        return {"selector": "#clickOnce"}
     return {}
 
 
@@ -79,7 +88,7 @@ def recv_response(connection, pending: set[str], timeout: float = 30) -> dict:
     raise AssertionError("A batch response was not received")
 
 
-def check_response(response: dict) -> dict[str, float]:
+def check_response(response: dict, *, require_scheduler_fields: bool = True) -> dict[str, float]:
     if response.get("status") != 200:
         raise AssertionError("A loopback relay operation was rejected (HTTP %s)" % response.get("status"))
     timing = response.get("timing")
@@ -88,7 +97,13 @@ def check_response(response: dict) -> dict[str, float]:
     if timing.get("receive_callback_on_main_thread") is not False or timing.get("acceptance_worker_on_main_thread") is not False:
         raise AssertionError("Background-thread controls are missing or reported main-thread work")
     values = {}
+    scheduler_keys = {"scheduler_queue_wait_ms", "snapshot_barrier_wait_ms", "dispatch_excluding_barrier_ms"}
+    present = {key for key in scheduler_keys if SEGMENT_FIELDS[key] in timing}
+    if (require_scheduler_fields or present) and present != scheduler_keys:
+        raise AssertionError("Incomplete scheduler timing fields")
     for key, wire_name in SEGMENT_FIELDS.items():
+        if key in scheduler_keys and not present:
+            continue
         value = timing.get(wire_name)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise AssertionError("Invalid on-device timing segment")
@@ -100,40 +115,76 @@ def check_response(response: dict) -> dict[str, float]:
     ):
         if not math.isclose(values[total], values[left] + values[right], rel_tol=1e-8, abs_tol=1e-6):
             raise AssertionError("Timing segments do not add to their declared boundary")
+    if present:
+        if not math.isclose(values["dispatch_ms"], values["dispatch_excluding_barrier_ms"] + values["snapshot_barrier_wait_ms"], rel_tol=1e-8, abs_tol=1e-6):
+            raise AssertionError("Barrier attribution does not add to dispatch")
+        if values["snapshot_barrier_wait_ms"] > values["accepted_to_start_ms"] or values["scheduler_queue_wait_ms"] > values["accepted_to_start_ms"]:
+            raise AssertionError("Queue or barrier attribution exceeds observed acceptance-to-start")
     return values
 
 
-def burst_summary(samples: list[dict], elapsed_ms: float) -> dict:
+def burst_summary(samples: list[dict], elapsed_ms: float, ops: list[str]) -> dict:
     if len(samples) != 30 or [s["index"] for s in samples] != list(range(30)):
-        raise AssertionError("Exactly 30 FIFO burst samples are required")
-    if [s["op"] for s in samples] != OPS:
+        raise AssertionError("Exactly 30 samples sorted by send index are required")
+    if [s["op"] for s in samples] != ops:
         raise AssertionError("Burst operation order differs from the fixed workload")
-    metrics = {field: stats([sample[field] for sample in samples]) for field in SEGMENT_FIELDS}
+    fast = [sample for sample in samples if sample["op"] != "screenshot"]
+    shots = [sample for sample in samples if sample["op"] == "screenshot"]
+    metrics = {field: stats([sample[field] for sample in fast]) for field in SEGMENT_FIELDS}
+    all_command_metrics = {field: stats([sample[field] for sample in samples]) for field in SEGMENT_FIELDS}
     per_op = {}
-    for op in ("health", "tabs", "evaluate", "screenshot"):
+    for op in ("health", "tabs", "evaluate", "type", "click", "screenshot"):
         subset = [sample for sample in samples if sample["op"] == op]
-        per_op[op] = {field: stats([sample[field] for sample in subset]) for field in SEGMENT_FIELDS}
-    dispatch = sorted(sample["dispatch_ms"] for sample in samples)
-    p95 = dispatch[math.ceil(len(dispatch) * .95) - 1]
+        if subset:
+            per_op[op] = {field: stats([sample[field] for sample in subset]) for field in SEGMENT_FIELDS}
+    adjusted = sorted(sample["dispatch_excluding_barrier_ms"] for sample in fast)
+    raw = sorted(sample["dispatch_ms"] for sample in fast)
+    all_raw = sorted(sample["dispatch_ms"] for sample in samples)
+    p95 = adjusted[math.ceil(len(adjusted) * .95) - 1]
+    raw_p95 = raw[math.ceil(len(raw) * .95) - 1]
+    all_raw_p95 = all_raw[math.ceil(len(all_raw) * .95) - 1]
     segments = ("receive_to_processing_ms", "processing_to_accepted_ms", "accepted_to_dequeue_ms", "dequeue_to_start_ms")
-    spikes = []
+    spikes, raw_spikes, all_raw_spikes = [], [], []
     for sample in samples:
-        # Every sample at/over a threshold, not merely top-N or rounded values.
         if sample["dispatch_ms"] >= 40 or sample["receive_to_accepted_ms"] >= 10:
             largest = max(segments, key=lambda key: sample[key])
-            spikes.append({"index": sample["index"], "op": sample["op"],
-                           "dispatch_ms": sample["dispatch_ms"],
-                           "receive_to_accepted_ms": sample["receive_to_accepted_ms"],
-                           "largest_observed_segment": largest,
-                           "largest_observed_segment_ms": sample[largest]})
-    return {"sample_count": 30, "batch_total_ms": round(elapsed_ms, 3),
-            "target_receive_to_accepted_all_below_10_ms": all(s["receive_to_accepted_ms"] < 10 for s in samples),
-            "receive_to_accepted_at_or_above_10_count": sum(s["receive_to_accepted_ms"] >= 10 for s in samples),
-            "target_all_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
-            "dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in samples),
-            "target_dispatch_p95_below_40_ms": p95 < 40,
-            "overall": metrics, "per_op": per_op, "spikes_at_40_dispatch_or_10_acceptance": spikes,
-            "samples": samples}
+            spike = {"index": sample["index"], "op": sample["op"],
+                     "raw_dispatch_ms": sample["dispatch_ms"],
+                     "adjusted_dispatch_ms": sample["dispatch_excluding_barrier_ms"],
+                     "snapshot_barrier_wait_ms": sample["snapshot_barrier_wait_ms"],
+                     "largest_observed_segment": largest,
+                     "largest_observed_segment_ms": sample[largest]}
+            all_raw_spikes.append(spike)
+            if sample["op"] != "screenshot":
+                raw_spikes.append(spike)
+                if sample["dispatch_excluding_barrier_ms"] >= 40 or sample["receive_to_accepted_ms"] >= 10:
+                    spikes.append(spike)
+    encodes = [s["screenshot_jpeg_encode_ms"] for s in shots if s.get("screenshot_jpeg_encode_ms") is not None]
+    barriers = [s["snapshot_barrier_wait_ms"] for s in fast]
+    return {"sample_count": 30, "fast_count": len(fast), "screenshot_count": len(shots),
+            "batch_total_ms": round(elapsed_ms, 3),
+            "target_raw_dispatch_p95_below_40_ms": raw_p95 < 40,
+            "target_all_raw_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in fast),
+            "raw_dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in fast),
+            "target_adjusted_dispatch_p95_below_40_ms": p95 < 40,
+            "target_all_adjusted_dispatch_below_60_ms": all(s["dispatch_excluding_barrier_ms"] < 60 for s in fast),
+            "adjusted_dispatch_at_or_above_60_count": sum(s["dispatch_excluding_barrier_ms"] >= 60 for s in fast),
+            "target_receive_to_accepted_all_below_10_ms": all(s["receive_to_accepted_ms"] < 10 for s in fast),
+            "target_all_commands_receive_to_accepted_below_10_ms": all(s["receive_to_accepted_ms"] < 10 for s in samples),
+            "target_all_commands_raw_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in samples),
+            "target_all_commands_raw_dispatch_p95_below_40_ms": all_raw_p95 < 40,
+            "all_commands_raw_dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in samples),
+            "all_commands_overall": all_command_metrics,
+            "fast_overall": metrics, "per_op": per_op,
+            "mean_fast_barrier_credit_ms": round(statistics.mean(barriers), 3),
+            "mean_positive_fast_barrier_credit_ms": round(statistics.mean([v for v in barriers if v > 0]), 3) if any(v > 0 for v in barriers) else None,
+            "mean_observed_jpeg_encoding_ms": round(statistics.mean(encodes), 3) if encodes else None,
+            "jpeg_encoding_sample_count": len(encodes),
+            "local_mixed_screenshot_e2e": stats([s["local_e2e_ms"] for s in shots]) if shots else None,
+            "screenshot_coalesced_count": sum(bool(s.get("screenshot_coalesced")) for s in shots),
+            "spikes_at_40_raw_or_10_acceptance": raw_spikes,
+            "all_command_spikes_at_40_raw_or_10_acceptance": all_raw_spikes,
+            "spikes_at_40_adjusted_or_10_acceptance": spikes, "samples": samples}
 
 
 def validate_result(op: str, response: dict) -> None:
@@ -147,6 +198,8 @@ def validate_result(op: str, response: dict) -> None:
         raise AssertionError("Relay tabs result invalid")
     if op == "evaluate" and result.get("result") != 2:
         raise AssertionError("Relay evaluate fixture result invalid")
+    if op in ("type", "click") and result.get("ok") is not True:
+        raise AssertionError("Relay fixture input result invalid")
     if op == "screenshot":
         image = result.get("image_b64")
         if not isinstance(image, str) or not image.startswith("/9j/"):
@@ -166,22 +219,135 @@ def warmup(connection, key: str, label: str) -> list[dict]:
     return [send_one(connection, key, f"{label}-warm-{i}", op) for i, op in enumerate(WARMUPS)]
 
 
-def run_burst(connection, key: str, label: str) -> tuple[dict, int, int]:
+def run_burst(connection, key: str, label: str, ops: list[str]) -> tuple[dict, int, int]:
     outstanding = {}
     started = time.perf_counter_ns()
-    for index, op in enumerate(OPS):
+    for index, op in enumerate(ops):
         ident = f"{label}-batch-{index}"
-        outstanding[ident] = (index, op)
+        sent_at = time.perf_counter_ns()
+        outstanding[ident] = (index, op, sent_at)
         connection.send(envelope(key, ident, op, args_for(op)))
     samples = []
     while outstanding:
         response = recv_response(connection, set(outstanding))
-        index, op = outstanding.pop(response["id"])
+        received_at = time.perf_counter_ns()
+        index, op, sent_at = outstanding.pop(response["id"])
         timing = check_response(response)
         validate_result(op, response)
-        samples.append({"index": index, "op": op, **timing})
+        sample = {"index": index, "op": op, **timing}
+        if op == "screenshot":
+            wire = response["timing"]
+            sample["local_e2e_ms"] = (received_at - sent_at) / 1_000_000.0
+            sample["screenshot_coalesced"] = wire.get("screenshot_coalesced") is True
+            for name in ("screenshot_capture_to_pixels_ms", "screenshot_jpeg_encode_ms"):
+                value = wire.get(name)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0):
+                    raise AssertionError("Invalid screenshot phase measurement")
+                sample[name] = value
+        samples.append(sample)
     finished = time.perf_counter_ns()
-    return burst_summary(samples, (finished - started) / 1_000_000), started, finished
+    samples.sort(key=lambda sample: sample["index"])
+    return burst_summary(samples, (finished - started) / 1_000_000, ops), started, finished
+
+
+def semantics_probe(connection, key: str) -> dict:
+    """Best-effort real-WebView controls; only fixture booleans/timings are saved."""
+    report = {"scope": "CI-only disposable emulator, two fixture tabs, loopback WSS",
+              "same_tab_read_waits": "NOT VERIFIED", "same_tab_write_waits": "NOT VERIFIED",
+              "cross_tab_execution_during_capture": "NOT VERIFIED", "full_page_scroll_restored": "NOT VERIFIED",
+              "global_health_during_capture": "NOT VERIFIED", "screencast_per_frame": "JVM fake-engine test only"}
+    tab_b = None
+
+    def request(identifier: str, op: str, args: dict) -> dict:
+        connection.send(envelope(key, identifier, op, args))
+        return recv_response(connection, {identifier}, 30)
+
+    try:
+        tabs = request("sem-tabs", "tabs", {})
+        if tabs.get("status") != 200:
+            raise AssertionError("Fixture tab list failed")
+        tab_a = tabs.get("result", {}).get("active")
+        if not isinstance(tab_a, str) or not tab_a:
+            raise AssertionError("Fixture active tab missing")
+        opened = request("sem-open", "POST /v1/profiles/default/tabs",
+                         {"action": "open", "url": "http://127.0.0.1:18765/two"})
+        if opened.get("status") != 200:
+            raise AssertionError("Fixture second tab could not be opened")
+        tab_b = opened.get("result", {}).get("tab", {}).get("id")
+        if not isinstance(tab_b, str) or not tab_b or tab_b == tab_a:
+            raise AssertionError("Fixture second tab ID invalid")
+        end = time.monotonic() + 25
+        for attempt in range(100):
+            ready = request(f"sem-ready-{attempt}", "evaluate", {"tab_id": tab_b, "js": "document.readyState"})
+            if ready.get("status") == 200 and ready.get("result", {}).get("result") == "complete":
+                break
+            if time.monotonic() >= end:
+                raise AssertionError("Fixture tab did not finish loading")
+            time.sleep(.1)
+        else:
+            raise AssertionError("Fixture tab did not finish loading")
+        scrolled = request("sem-scroll", "evaluate", {"tab_id": tab_b,
+                           "js": "(function(){window.scrollTo(0,300);return window.scrollY})()"})
+        before = scrolled.get("result", {}).get("result")
+        if (scrolled.get("status") != 200 or isinstance(before, bool) or not isinstance(before, (int, float))
+                or not math.isfinite(before) or before < 100):
+            raise AssertionError("Fixture initial scroll was unavailable")
+
+        connection.send(envelope(key, "sem-shot", "screenshot", {"tab_id": tab_b, "quality": 45,
+                        "maxWidth": 320, "fullPage": True}))
+        # The multi-frame capture has deliberate scroll-settle pauses. Wait a
+        # little to make the cross-tab overlap test observable, then confirm
+        # overlap from process-relative device timestamps rather than assuming it.
+        time.sleep(.15)
+        calls = [("sem-read", "evaluate", {"tab_id": tab_b, "js": "window.scrollY"}),
+                 ("sem-write", "evaluate", {"tab_id": tab_b, "js": "window.__gf_dual_probe=1; true"}),
+                 ("sem-cross", "evaluate", {"tab_id": tab_a, "js": "1+1"}),
+                 ("sem-health", "health", {})]
+        for ident, op, args in calls:
+            connection.send(envelope(key, ident, op, args))
+        pending = {"sem-shot", *(item[0] for item in calls)}
+        replies = {}
+        while pending:
+            item = recv_response(connection, pending, 30)
+            pending.remove(item["id"])
+            replies[item["id"]] = item
+        if any(item.get("status") != 200 for item in replies.values()):
+            report["response_statuses"] = {name: item.get("status") for name, item in replies.items()}
+            raise AssertionError("One fixture operation returned an error")
+        validate_result("screenshot", replies["sem-shot"])
+        shot_timing = replies["sem-shot"].get("timing", {})
+        start = shot_timing.get("operation_start_process_offset_ms")
+        secured = shot_timing.get("screenshot_pixels_process_offset_ms")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (start, secured)):
+            raise AssertionError("Capture ordering timestamps missing")
+        for ident, report_key in (("sem-read", "same_tab_read_waits"), ("sem-write", "same_tab_write_waits")):
+            timing = replies[ident].get("timing", {})
+            receive = timing.get("receive_process_offset_ms")
+            op_start = timing.get("operation_start_process_offset_ms")
+            valid = all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+                        for v in (receive, op_start))
+            if valid and receive < secured:
+                report[report_key] = "PASS" if op_start >= secured else "FAIL"
+        cross = replies["sem-cross"].get("timing", {}).get("operation_start_process_offset_ms")
+        cross_result = replies["sem-cross"].get("result", {}).get("result")
+        report["cross_tab_execution_during_capture"] = "PASS" if isinstance(cross, (int, float)) and start <= cross < secured and cross_result == 2 else "NOT VERIFIED"
+        health = replies["sem-health"].get("timing", {}).get("operation_start_process_offset_ms")
+        report["global_health_during_capture"] = "PASS" if isinstance(health, (int, float)) and start <= health < secured else "NOT VERIFIED"
+        after = replies["sem-read"].get("result", {}).get("result")
+        report["full_page_scroll_restored"] = "PASS" if isinstance(after, (int, float)) and abs(after - before) < 2 else "FAIL"
+        report["capture_to_pixels_ms"] = shot_timing.get("screenshot_capture_to_pixels_ms")
+        report["jpeg_encode_ms"] = shot_timing.get("screenshot_jpeg_encode_ms")
+        report["same_tab_read_barrier_credit_ms"] = replies["sem-read"].get("timing", {}).get("snapshot_barrier_wait_ms")
+    except Exception as error:
+        report["probe_error"] = type(error).__name__
+    finally:
+        if tab_b is not None:
+            try:
+                closed = request("sem-close", "POST /v1/profiles/default/tabs", {"action": "close", "tab_id": tab_b})
+                report["fixture_tab_cleanup"] = "PASS" if closed.get("status") == 200 else "FAIL"
+            except Exception:
+                report["fixture_tab_cleanup"] = "FAIL"
+    return report
 
 
 def verify_heartbeat(connection, key: str) -> None:
@@ -564,22 +730,35 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         if ui.protected_status(read_token) != 200:
             raise AssertionError("Scoped screenshot-load token did not survive process restart")
         time.sleep(1)
+        semantics = semantics_probe(connection, ephemeral_hmac)
+        if semantics.get("fixture_tab_cleanup") == "FAIL":
+            raise AssertionError("Fixture tab cleanup failed")
+        if any(semantics.get(key) == "FAIL" for key in ("same_tab_read_waits", "same_tab_write_waits", "full_page_scroll_restored")):
+            raise AssertionError("A snapshot ordering or scroll-restoration control failed")
+        ui.wait_url("/one")
         idle_warmup = warmup(connection, ephemeral_hmac, "idle")
-        idle, _, _ = run_burst(connection, ephemeral_hmac, "idle")
+        idle, _, _ = run_burst(connection, ephemeral_hmac, "idle", FAST_OPS)
 
+        mixed_warmup = warmup(connection, ephemeral_hmac, "mixed")
+        mixed, _, _ = run_burst(connection, ephemeral_hmac, "mixed", MIXED_OPS)
+
+        # Preserve the independent HTTP-load control as a separate third burst.
+        # Host overlap does not by itself prove PixelCopy execution overlap.
         load = ScreenshotLoad(read_token)
         try:
             load.start()
-            loaded_warmup = warmup(connection, ephemeral_hmac, "loaded")
-            loaded, burst_start, burst_end = run_burst(connection, ephemeral_hmac, "loaded")
+            loaded_warmup = warmup(connection, ephemeral_hmac, "http-loaded")
+            loaded, burst_start, burst_end = run_burst(connection, ephemeral_hmac, "http-loaded", FAST_OPS)
             load_measurement = load.finish(burst_start, burst_end)
         finally:
             load.stop.set()
             load.thread.join(30)
         del read_token
 
-        # Sequential WSS screenshot round trips are a separate local control,
-        # not the real-relay screenshot E2E target.
+        # Five excluded screenshot-specific warmups, then a separate local WSS
+        # round-trip control; this is not real-relay screenshot E2E.
+        for i in range(5):
+            send_one(connection, ephemeral_hmac, "shot-warm-" + str(i), "screenshot")
         screenshot_e2e = []
         for i in range(10):
             before = time.perf_counter_ns()
@@ -590,27 +769,37 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             "not_measured": ["production relay", "real network", "physical phone", "real-relay screenshot E2E"],
             "cold_definition": "first WSS command after a verified new Android app process and its signed heartbeat; no reinstall/data clearing; OS caches and heartbeat are already warm",
             "acceptance_definition": "complete-message onMessage entry to immediately before successful authenticated command queue insertion",
-            "dispatch_definition": "receive-to-accepted plus accepted-to-intended-operation/engine invocation; includes signature, parsing, routing and serial queue wait; excludes network",
+            "dispatch_definition": "raw receive-to-operation-start includes all queue and barrier waits; adjusted subtracts only conservative direct snapshot-barrier credit; excludes network",
             "segments": {"receive_to_processing_ms": "callback entry to dedicated inbound worker start, includes inbox/scheduling wait",
                          "processing_to_accepted_ms": "worker start through authentication/parsing/routing to successful acceptance",
-                         "accepted_to_dequeue_ms": "serial queue residence until command worker takes it",
-                         "dequeue_to_start_ms": "dequeue through authorization/routing to intended operation invocation; includes any scheduling",
+                         "accepted_to_dequeue_ms": "time until a ready lane worker is selected, including tab order and capacity wait",
+                         "scheduler_queue_wait_ms": "acceptance to ready-worker selection; may overlap barrier wait, not additive",
+                         "snapshot_barrier_wait_ms": "conservative direct same-tab capture wait while a page slot was otherwise free; indirect capture effects are not credited",
+                         "dequeue_to_start_ms": "selection through authorization/routing to intended operation invocation",
                          "execution_ms": "operation/engine invocation through return; excludes response serialization"},
-            "spike_definition": "every measured dispatch >=40 ms or receive-to-accepted >=10 ms; largest measured segment, not proven root cause",
-            "batch_definition": "host first send to final response; 30 frames sent without awaiting replies; includes local transfer/execution",
+            "spike_definition": "fast raw/adjusted lists and a separate all-command raw list include every corresponding dispatch >=40 ms or receive-to-accepted >=10 ms; largest measured segment is not a proven root cause",
+            "batch_definition": "each burst sends 30 frames without awaiting replies; idle and independent-HTTP-loaded have 30 fast, mixed has 24 fast and 6 screenshots; responses may be out of order",
             "cold_first_command": cold,
+            "semantics_probe": semantics,
             "idle_warmups_excluded": idle_warmup, "idle_burst": idle,
-            "screenshot_load_warmups_excluded": loaded_warmup, "screenshot_load_burst": loaded,
-            "screenshot_load": load_measurement, "local_screenshot_e2e": stats(screenshot_e2e),
+            "mixed_warmups_excluded": mixed_warmup, "mixed_burst": mixed,
+            "http_loaded_warmups_excluded": loaded_warmup, "http_loaded_burst": loaded,
+            "independent_http_screenshot_load": load_measurement,
+            "sequential_screenshot_warmup_count_excluded": 5, "local_screenshot_e2e": stats(screenshot_e2e),
             "real_relay": "PENDING (user-run)",
         }
         RESULTS.mkdir(parents=True, exist_ok=True)
         (RESULTS / "relay-batch.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print("PASS: cold, 5+30 idle and 5+30 screenshot-load signed WSS samples collected; emulator only", flush=True)
-        for label, sample in (("idle", idle), ("screenshot-load", loaded)):
-            print("MEASURE:", label, "accept<10 all=", sample["target_receive_to_accepted_all_below_10_ms"],
-                  "dispatch<60 all=", sample["target_all_dispatch_below_60_ms"],
-                  "dispatch p95<40=", sample["target_dispatch_p95_below_40_ms"], flush=True)
+        print("PASS: cold and three 30-command bursts collected, five warmups excluded per burst; emulator only", flush=True)
+        for label, sample in (("idle", idle), ("mixed", mixed), ("http-loaded", loaded)):
+            print("MEASURE:", label, "fast accept<10 all=", sample["target_receive_to_accepted_all_below_10_ms"],
+                  "fast raw dispatch<60 all=", sample["target_all_raw_dispatch_below_60_ms"],
+                  "fast raw dispatch p95<40=", sample["target_raw_dispatch_p95_below_40_ms"],
+                  "all commands accept<10=", sample["target_all_commands_receive_to_accepted_below_10_ms"],
+                  "all commands raw dispatch<60=", sample["target_all_commands_raw_dispatch_below_60_ms"],
+                  "all commands raw p95<40=", sample["target_all_commands_raw_dispatch_p95_below_40_ms"],
+                  "fast adjusted dispatch<60 all=", sample["target_all_adjusted_dispatch_below_60_ms"],
+                  "fast adjusted dispatch p95<40=", sample["target_adjusted_dispatch_p95_below_40_ms"], flush=True)
         bootstrap_startup_test(accepted, tls, ephemeral_hmac)
     except Exception as error:
         RESULTS.mkdir(parents=True, exist_ok=True)

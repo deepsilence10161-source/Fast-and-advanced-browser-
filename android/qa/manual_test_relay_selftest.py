@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -173,11 +174,13 @@ async def disconnect_at_prompt(port: int, key: str, report_path: Path) -> None:
 
 async def synthetic_latency_check() -> None:
     class FakeSocket:
-        def __init__(self, wrong_fixture=False, missing_timing=False):
+        def __init__(self, wrong_fixture=False, missing_timing=False, reverse_batch=False):
             self.replies = asyncio.Queue()
             self.sent = []
             self.wrong_fixture = wrong_fixture
             self.missing_timing = missing_timing
+            self.reverse_batch = reverse_batch
+            self.held = []
 
         async def send(self, raw):
             request = json.loads(raw)
@@ -196,7 +199,13 @@ async def synthetic_latency_check() -> None:
                                     "dequeued_to_operation_start_ms": .5, "accepted_to_operation_start_ms": 1.5,
                                     "received_to_operation_start_ms": 2., "operation_execution_ms": 4.,
                                     "receive_callback_on_main_thread": False, "acceptance_worker_on_main_thread": False}
-            await self.replies.put(json.dumps(answer))
+            if self.reverse_batch and re.fullmatch(r"latency-[0-9a-f]{32}-\d+", request["id"]):
+                self.held.append(json.dumps(answer))
+                if len(self.held) == 30:
+                    for item in reversed(self.held):
+                        await self.replies.put(item)
+            else:
+                await self.replies.put(json.dumps(answer))
 
         async def recv(self):
             return await self.replies.get()
@@ -213,6 +222,10 @@ async def synthetic_latency_check() -> None:
     assert result["independent_screenshot_load"] == "NOT MEASURED"
     assert result["sequential_screenshot_e2e"]["n"] == 10
     assert len(peer.sent) == 47 and "synthetic-only-key" not in json.dumps(result) and url not in json.dumps(result)
+    reversed_peer = FakeSocket(reverse_batch=True)
+    reordered = await measure_relay_latency(reversed_peer, "synthetic-only-key", url)
+    assert [sample["index"] for sample in reordered["burst"]["samples"]] == list(range(30))
+    assert len(reversed_peer.held) == 30
     bad = FakeSocket(wrong_fixture=True)
     try:
         await measure_relay_latency(bad, "synthetic-only-key", url)
