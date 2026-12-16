@@ -79,24 +79,36 @@ class P0ProbeTests(unittest.TestCase):
     def test_installer_guard_rejects_phone_and_debuggable_apks(self):
         apk = Path('/fixture/nondebug.apk')
         with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'false'}, clear=False):
-            with self.assertRaises(AssertionError):
+            with self.assertRaisesRegex(AssertionError, 'Installation requires'):
                 batch.require_disposable_ci_emulator(apk)
         def adb(*args):
             if args == ('devices',):
-                return 'List of devices attached\\nphysical-123 device\\n'
+                return 'List of devices attached\nphysical-123 device\n'
             return '1'
         with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true'}, clear=False), patch.object(batch.ui, 'adb', side_effect=adb):
-            with self.assertRaises(AssertionError):
+            with self.assertRaisesRegex(AssertionError, 'Exactly one running emulator'):
                 batch.require_disposable_ci_emulator(apk)
         def emulator(*args):
             if args == ('devices',):
-                return 'List of devices attached\\nemulator-5554 device\\n'
+                return 'List of devices attached\nemulator-5554 device\n'
             return '1'
         with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true', 'ANDROID_HOME': '/fixture'}, clear=False), \
                 patch.object(batch.ui, 'adb', side_effect=emulator), \
-                patch.object(batch.ui, 'command', return_value="package: name='com.gfbrowser.cibench' versionCode='4'\\napplication-debuggable\\n"):
-            with self.assertRaises(AssertionError):
+                patch.object(batch.ui, 'command', return_value="package: name='com.gfbrowser.cibench' versionCode='4'\napplication-debuggable\n"):
+            with self.assertRaisesRegex(AssertionError, 'Refusing a debuggable APK'):
                 batch.require_disposable_ci_emulator(apk)
+        with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true', 'ANDROID_HOME': '/fixture'}, clear=False), \
+                patch.object(batch.ui, 'adb', side_effect=emulator), \
+                patch.object(batch.ui, 'command', return_value="package: name='com.gfbrowser' versionCode='4'\n"):
+            with self.assertRaisesRegex(AssertionError, 'isolated benchmark application ID'):
+                batch.require_disposable_ci_emulator(apk)
+        # A valid-looking isolated package must reach signature verification.
+        with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true', 'ANDROID_HOME': '/fixture'}, clear=False), \
+                patch.object(batch.ui, 'adb', side_effect=emulator), \
+                patch.object(batch.ui, 'command', side_effect=["package: name='com.gfbrowser.cibench' versionCode='4'\n", '']) as command:
+            batch.require_disposable_ci_emulator(apk)
+            self.assertEqual(Path(command.call_args.args[0]).name, 'apksigner')
+            self.assertEqual(command.call_args.args[1], 'verify')
 
     def test_incremental_frames_and_ack_upper_bound_without_retaining_jpeg(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(p0.time, 'sleep'):

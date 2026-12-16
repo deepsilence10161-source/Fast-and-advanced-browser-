@@ -79,6 +79,7 @@ def clear_previous_relay_results(directory: Path) -> None:
     """A failed rerun must not leave a previous successful report in its folder."""
     directory.mkdir(parents=True, exist_ok=True)
     for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json", "p0-live.json", "p0-live-partial.json",
+                 "p0-accuracy.json", "p0-accuracy-partial.json",
                  "relay-failure.txt", "relay-failure-control.json", "relay-failure-hierarchy.xml"):
         (directory / name).unlink(missing_ok=True)
 
@@ -868,6 +869,14 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
                     check_response=check_response, validate_result=validate_result, stats=stats, output=p0_partial)
         p0_partial.replace(RESULTS / "p0-live.json")
         print("PASS: P0 functional measurements collected; performance targets are reported separately", flush=True)
+        # Exercise identity/delta and human-input behavior in this same inert
+        # WebView, but do not persist page contents or response payloads.
+        from p0_accuracy_probe import run_accuracy
+        accuracy_partial = RESULTS / "p0-accuracy-partial.json"
+        accuracy = run_accuracy(connection, ephemeral_hmac, envelope=envelope,
+                                recv_response=recv_response, stats=stats, output=accuracy_partial)
+        accuracy_partial.replace(RESULTS / "p0-accuracy.json")
+        print("PASS: P0 accuracy fixture checks (not a phone or production relay)", flush=True)
         semantics = semantics_probe(connection, ephemeral_hmac)
         # Preserve valid early observations even if a later burst fails. These
         # are explicitly partial, not proof that the workflow passed.
@@ -936,6 +945,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             "batch_definition": "each burst sends 30 frames without awaiting replies; idle and independent-HTTP-loaded have 30 fast, mixed has 24 fast and 6 screenshots; responses may be out of order",
             "cold_first_command": cold,
             "p0_sequential_and_live_measurements": p0,
+            "p0_accuracy_probe": accuracy,
             "semantics_probe": semantics,
             "idle_warmups_excluded": idle_warmup, "idle_burst": idle,
             "mixed_warmups_excluded": mixed_warmup, "mixed_burst": mixed,
