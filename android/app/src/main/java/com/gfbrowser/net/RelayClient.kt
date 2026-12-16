@@ -446,12 +446,14 @@ class RelayClient(
     private fun reply(webSocket: WebSocket, id: String, error: ApiError, endpoint: String = "WS protocol", trace: RelayOperationTrace? = null) {
         val payload = Json.obj("type" to "response", "id" to id, "status" to error.status, "error" to error.error, "detail" to error.detail, "reason" to error.reason, "retry_after" to error.retryAfterSeconds)
         trace?.sample()?.let { payload.put("timing", JSONObject(it.responseFields())) }
+        trace?.diagnosticFields()?.let { payload.put("diagnostic_timing", JSONObject(it)) }
         sendMeasured(webSocket, payload.toString(), endpoint)
     }
 
     private fun replyWithResult(webSocket: WebSocket, id: String, result: Map<String, Any?>, endpoint: String, trace: RelayOperationTrace? = null) {
         val envelope = Json.obj("type" to "response", "id" to id, "status" to 200, "result" to result)
         trace?.sample()?.let { envelope.put("timing", JSONObject(it.responseFields())) }
+        trace?.diagnosticFields()?.let { envelope.put("diagnostic_timing", JSONObject(it)) }
         sendMeasured(webSocket, envelope.toString(), endpoint)
     }
 }

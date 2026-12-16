@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import hmac
 import json
@@ -18,6 +19,24 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertEqual(batch.MIXED_OPS.count("screenshot"), 6)
         self.assertEqual(len([op for op in batch.MIXED_OPS if op != "screenshot"]), 24)
         self.assertEqual(set(batch.FAST_OPS), {"health", "tabs", "evaluate", "type", "click"})
+
+    def test_install_guard_refuses_phone_debuggable_or_production_apk(self):
+        def fake_adb(*args):
+            return "List of devices attached\nemulator-5554\tdevice\n" if args == ("devices",) else "1\n"
+        good = "package: name='com.gfbrowser.cibench' versionCode='4'\napplication-label:'GF'\n"
+        with patch.dict(batch.os.environ, {"GITHUB_ACTIONS": "true", "ANDROID_HOME": "/fake/sdk"}), \
+             patch.object(batch.ui, "adb", side_effect=fake_adb), patch.object(batch.ui, "command", return_value=good):
+            batch.require_disposable_ci_emulator(Path("/fake/apk"))
+            with patch.object(batch.ui, "command", return_value=good + "application-debuggable\n"), self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(Path("/fake/debug.apk"))
+            with patch.object(batch.ui, "command", return_value=good.replace("com.gfbrowser.cibench", "com.gfbrowser")), self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(Path("/fake/production.apk"))
+            with patch.object(batch.ui, "adb", return_value="List of devices attached\nphysical-123\tdevice\n"), self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(Path("/fake/apk"))
+            with patch.object(batch.ui, "adb", return_value="List of devices attached\nemulator-5554\tdevice\nphysical-123\tdevice\n"), self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(Path("/fake/apk"))
+        with patch.dict(batch.os.environ, {"GITHUB_ACTIONS": "false"}), self.assertRaises(AssertionError):
+            batch.require_disposable_ci_emulator(Path("/fake/apk"))
 
     def test_nearest_rank_and_even_median(self):
         self.assertEqual(batch.stats([4.0, 1.0, 3.0, 2.0]),
@@ -62,6 +81,50 @@ class RelayBatchMathTest(unittest.TestCase):
             invalid[key] = value
             with self.assertRaises(AssertionError):
                 batch.check_response({"status": 200, "timing": invalid})
+
+    @staticmethod
+    def diagnostic_response(hop_at=None):
+        timing = RelayBatchMathTest.timing_wire()
+        timing.update(receive_process_offset_ms=100.0, operation_start_process_offset_ms=110.0)
+        hops = [] if hop_at is None else [{"kind": "main_result", "posted_on_main": False,
+                                          "post_ms": hop_at, "enter_ms": hop_at + .1,
+                                          "return_ms": hop_at + .2, "callback_ms": None}]
+        diagnostic = {"schema": "diagnostic_timing_v1", "clock": "system_nano_process_offset_ms",
+                      "t0_frame_received_ms": 100.0, "t1_accepted_ms": 103.0,
+                      "t_enqueue_lock_requested_ms": 103.1, "t_enqueue_lock_acquired_ms": 103.2,
+                      "t2_lane_enqueue_ms": 104.0, "t_dependencies_ready_ms": 105.0,
+                      "t_legacy_dequeued_ms": 106.0, "t_scheduler_selected_ms": 106.2,
+                      "t3_worker_pickup_ms": 107.0, "t_worker_lock_requested_ms": 107.1,
+                      "t_worker_lock_acquired_ms": 107.2, "t5_exec_start_ms": 110.0,
+                      "t6_exec_finish_ms": 116.0, "selection_lock_wait_ms": .05, "selection_scan_ms": .1,
+                      "lane": "FAST", "prior_kinds": ["ORDERED"], "main_hops": hops,
+                      "t4_first_main_post_ms": hop_at, "t4_first_main_enter_ms": hop_at + .1 if hop_at else None}
+        return {"status": 200, "timing": timing, "diagnostic_timing": diagnostic}
+
+    def test_diagnostic_trace_accepts_no_hop_or_ui_hop_on_either_side_of_legacy_start(self):
+        for hop in (None, 108.0, 111.0):
+            response = self.diagnostic_response(hop)
+            timing = batch.check_response(response)
+            diag = batch.check_diagnostic_response(response, timing)
+            self.assertEqual(diag["t4_first_main_post_ms"], hop)
+            self.assertAlmostEqual(diag["t5_exec_start_ms"] - diag["t0_frame_received_ms"], timing["dispatch_ms"])
+
+    def test_diagnostic_trace_rejects_missing_reordered_and_nonadditive_values(self):
+        valid = self.diagnostic_response(108.0)
+        changes = (("schema", "bad"), ("t3_worker_pickup_ms", None),
+                   ("t2_lane_enqueue_ms", 102.0), ("t_dependencies_ready_ms", 106.1),
+                   ("t5_exec_start_ms", 110.5), ("lane", "OTHER"),
+                   ("prior_kinds", ["untrusted arbitrary value"]), ("selection_scan_ms", float("nan")),
+                   ("t4_first_main_post_ms", 107.0))
+        for name, value in changes:
+            response = copy.deepcopy(valid)
+            response["diagnostic_timing"][name] = value
+            with self.subTest(name=name), self.assertRaises(AssertionError):
+                batch.check_diagnostic_response(response, batch.check_response(response))
+        response = self.diagnostic_response()
+        response["diagnostic_timing"]["t4_first_main_enter_ms"] = 109.0
+        with self.assertRaises(AssertionError):
+            batch.check_diagnostic_response(response, batch.check_response(response))
 
     def test_manual_timing_allows_legacy_fields_but_rejects_partial_new_fields(self):
         legacy = self.timing_wire()

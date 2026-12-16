@@ -40,6 +40,7 @@ import com.gfbrowser.core.RateLimiter
 import com.gfbrowser.core.PrivateNetworkRoutes
 import com.gfbrowser.core.TabBudget
 import com.gfbrowser.core.ApiError
+import com.gfbrowser.core.DiagnosticTraceContext
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.FileRefPolicy
 import com.gfbrowser.core.GfConfig
@@ -237,7 +238,14 @@ class WebViewEngine(
         if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
     }
 
-    private suspend fun <T> onMainResult(block: () -> T): T = withContext(Dispatchers.Main) { block() }
+    private suspend fun <T> onMainResult(block: () -> T): T {
+        val hop = currentCoroutineContext()[DiagnosticTraceContext]?.trace?.diagnosticMainHop(
+            "main_result", Looper.myLooper() == Looper.getMainLooper())
+        return withContext(Dispatchers.Main) {
+            hop?.entered()
+            try { block() } finally { hop?.returned() }
+        }
+    }
 
     fun attachContainer(frame: FrameLayout) {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -746,22 +754,27 @@ class WebViewEngine(
         try {
             return withTimeout(config.evalTimeoutMs) {
                 val deferred = CompletableDeferred<String?>()
+                val hop = currentCoroutineContext()[DiagnosticTraceContext]?.trace?.diagnosticMainHop(
+                    "webview_script", Looper.myLooper() == Looper.getMainLooper())
                 onMain {
-                    if (!deferred.isActive) return@onMain
-                    when {
-                        captureGuard != null && (captureContextEpoch != captureGuard || tabs[activeTabId]?.webView !== webView ||
-                            !webView.isShown || !webView.isAttachedToWindow ||
-                            (captureModeGuard != null && state.modeGeneration.get() != captureModeGuard)) -> deferred.completeExceptionally(
-                                ApiError(503, "unavailable", "The visible browser or agent mode changed during capture.", "screenshot_interrupted"))
-                        agentInput && inputGeneration != null && state.modeGeneration.get() != inputGeneration -> deferred.completeExceptionally(
-                            ApiError.unavailable("Agent mode changed; input stopped."))
-                        agentInput && !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
-                        agentInput && state.paused -> deferred.completeExceptionally(ApiError.paused())
-                        agentInput && tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
-                        else -> runCatching {
-                            webView.evaluateJavascript(expression) { value -> deferred.complete(value) }
-                        }.onFailure { deferred.completeExceptionally(it) }
-                    }
+                    hop?.entered()
+                    try {
+                        if (!deferred.isActive) return@onMain
+                        when {
+                            captureGuard != null && (captureContextEpoch != captureGuard || tabs[activeTabId]?.webView !== webView ||
+                                !webView.isShown || !webView.isAttachedToWindow ||
+                                (captureModeGuard != null && state.modeGeneration.get() != captureModeGuard)) -> deferred.completeExceptionally(
+                                    ApiError(503, "unavailable", "The visible browser or agent mode changed during capture.", "screenshot_interrupted"))
+                            agentInput && inputGeneration != null && state.modeGeneration.get() != inputGeneration -> deferred.completeExceptionally(
+                                ApiError.unavailable("Agent mode changed; input stopped."))
+                            agentInput && !state.gfMode -> deferred.completeExceptionally(ApiError.unavailable("GF Mode is OFF; input stopped."))
+                            agentInput && state.paused -> deferred.completeExceptionally(ApiError.paused())
+                            agentInput && tabs[activeTabId]?.webView !== webView -> deferred.completeExceptionally(ApiError.unavailable("Active tab changed; input stopped."))
+                            else -> runCatching {
+                                webView.evaluateJavascript(expression) { value -> hop?.callback(); deferred.complete(value) }
+                            }.onFailure { deferred.completeExceptionally(it) }
+                        }
+                    } finally { hop?.returned() }
                 }
                 try { deferred.await() } finally { if (!deferred.isCompleted) deferred.cancel() }
             }
@@ -1500,58 +1513,64 @@ class WebViewEngine(
             (requiredContextEpoch == null || captureContextEpoch == requiredContextEpoch) &&
             (target == null || (target == activeTabId && state.gfMode && !state.paused &&
                 state.modeGeneration.get() == modeGeneration))
+        val hop = currentCoroutineContext()[DiagnosticTraceContext]?.trace?.diagnosticMainHop(
+            "pixelcopy_request", Looper.myLooper() == Looper.getMainLooper())
         onMain {
-            if (deferred.isCancelled) return@onMain
-            val window = captureWindow?.get()
-            if (window == null || !allowed() || !view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
-                deferred.completeExceptionally(ApiError.unavailable("The browser must be visible for PixelCopy capture."))
-                return@onMain
-            }
-            val epoch = captureEpoch
-            val location = IntArray(2)
-            view.getLocationInWindow(location)
-            val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
-            val (targetWidth, targetHeight) = maxWidth?.let { CaptureDimensions.fit(view.width, view.height, it) }
-                ?: (view.width to view.height)
-            val frame = try { CaptureBitmap.allocate(targetWidth, targetHeight) }
-            catch (error: ApiError) {
-                deferred.completeExceptionally(error)
-                return@onMain
-            }
+            hop?.entered()
             try {
-                onRequested()
-                PixelCopy.request(window, rect, frame.bitmap, { result ->
-                    try {
-                        val currentLocation = IntArray(2)
-                        view.getLocationInWindow(currentLocation)
-                        val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
-                            view.width == rect.width() && view.height == rect.height()
-                        val sameEpoch = epoch == captureEpoch
-                        val sameWindow = captureWindow?.get() === window
-                        val targetAllowed = allowed()
-                        val viewVisible = view.isShown && view.isAttachedToWindow
-                        if (result == PixelCopy.SUCCESS && sameEpoch && sameWindow && sameGeometry && targetAllowed && viewVisible) {
-                            // Cancellation can win between the callback and completion.
-                            if (!deferred.complete(frame)) frame.close()
-                        } else {
-                            frame.close()
-                            val error = when {
-                                canRetryMovedCapture(result == PixelCopy.SUCCESS, requiredContextEpoch != null, sameWindow,
-                                    targetAllowed, viewVisible, sameGeometry, sameEpoch) -> CaptureFrameMoved()
-                                result == PixelCopy.SUCCESS -> ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
-                                else -> ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                if (deferred.isCancelled) return@onMain
+                val window = captureWindow?.get()
+                if (window == null || !allowed() || !view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
+                    deferred.completeExceptionally(ApiError.unavailable("The browser must be visible for PixelCopy capture."))
+                    return@onMain
+                }
+                val epoch = captureEpoch
+                val location = IntArray(2)
+                view.getLocationInWindow(location)
+                val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
+                val (targetWidth, targetHeight) = maxWidth?.let { CaptureDimensions.fit(view.width, view.height, it) }
+                    ?: (view.width to view.height)
+                val frame = try { CaptureBitmap.allocate(targetWidth, targetHeight) }
+                catch (error: ApiError) {
+                    deferred.completeExceptionally(error)
+                    return@onMain
+                }
+                try {
+                    onRequested()
+                    PixelCopy.request(window, rect, frame.bitmap, { result ->
+                        hop?.callback()
+                        try {
+                            val currentLocation = IntArray(2)
+                            view.getLocationInWindow(currentLocation)
+                            val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
+                                view.width == rect.width() && view.height == rect.height()
+                            val sameEpoch = epoch == captureEpoch
+                            val sameWindow = captureWindow?.get() === window
+                            val targetAllowed = allowed()
+                            val viewVisible = view.isShown && view.isAttachedToWindow
+                            if (result == PixelCopy.SUCCESS && sameEpoch && sameWindow && sameGeometry && targetAllowed && viewVisible) {
+                                // Cancellation can win between the callback and completion.
+                                if (!deferred.complete(frame)) frame.close()
+                            } else {
+                                frame.close()
+                                val error = when {
+                                    canRetryMovedCapture(result == PixelCopy.SUCCESS, requiredContextEpoch != null, sameWindow,
+                                        targetAllowed, viewVisible, sameGeometry, sameEpoch) -> CaptureFrameMoved()
+                                    result == PixelCopy.SUCCESS -> ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
+                                    else -> ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                                }
+                                deferred.completeExceptionally(error)
                             }
-                            deferred.completeExceptionally(error)
+                        } catch (_: Exception) {
+                            frame.close()
+                            deferred.completeExceptionally(ApiError.upstream("PixelCopy could not finish the browser capture."))
                         }
-                    } catch (_: Exception) {
-                        frame.close()
-                        deferred.completeExceptionally(ApiError.upstream("PixelCopy could not finish the browser capture."))
-                    }
-                }, main)
-            } catch (_: Exception) {
-                frame.close()
-                deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view."))
-            }
+                    }, main)
+                } catch (_: Exception) {
+                    frame.close()
+                    deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view."))
+                }
+            } finally { hop?.returned() }
         }
         return try { withTimeout(5_000) { deferred.await() } }
         catch (error: Throwable) {

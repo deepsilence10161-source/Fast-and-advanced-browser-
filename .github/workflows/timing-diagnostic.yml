@@ -1,0 +1,106 @@
+name: diagnostic-only-relay-timing
+
+# This branch is solely for observing timings. It is not a release workflow.
+on:
+  push:
+    branches: ["diag/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+      - name: Prepare Android tools and throwaway TLS/signing fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > android/local.properties
+          SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "build-tools;36.0.0" "platform-tools" > /dev/null
+          umask 077
+          mkdir -p "$RUNNER_TEMP/gf-diag-tls" android/app/src/ciBenchmark/res/raw
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
+            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -keyout "$RUNNER_TEMP/gf-diag-tls/key.pem" -out "$RUNNER_TEMP/gf-diag-tls/cert.pem" > /dev/null 2>&1
+          cp "$RUNNER_TEMP/gf-diag-tls/cert.pem" android/app/src/ciBenchmark/res/raw/ci_localhost_ca.crt
+          # A new, unshared test key each run; never use a user's installed signer.
+          PASS=$(openssl rand -hex 24)
+          echo "::add-mask::$PASS"
+          keytool -genkeypair -alias gf-debug -keystore "$RUNNER_TEMP/gf-diagnostic.jks" \
+            -storetype JKS -storepass "$PASS" -keypass "$PASS" -keyalg RSA -keysize 2048 \
+            -validity 1 -dname 'CN=Ephemeral CI diagnostic' -noprompt > /dev/null 2>&1
+          echo "GF_DEBUG_KEYSTORE_PATH=$RUNNER_TEMP/gf-diagnostic.jks" >> "$GITHUB_ENV"
+          echo "GF_DEBUG_STORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          echo "GF_DEBUG_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+      - name: Test and build only the isolated non-debuggable benchmark variant
+        working-directory: android
+        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleCiBenchmark --console=plain
+      - name: Verify diagnostic APK identity and non-debuggable manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(find "$GITHUB_WORKSPACE/android/app/build/outputs/apk/ciBenchmark" -name '*.apk' -type f -print -quit)
+          test -n "$APK" && test -f "$APK"
+          AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/gf-apk-badging.txt"
+          grep -q "^package: name='com.gfbrowser.cibench' " "$RUNNER_TEMP/gf-apk-badging.txt"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/gf-apk-badging.txt"; then
+            echo 'Refusing debuggable APK' >&2; exit 1
+          fi
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+          mkdir -p android/qa/results
+          { echo 'package=com.gfbrowser.cibench'; echo 'manifest_debuggable=false';
+            echo 'signer=one-run CI test key, NOT a production signer'; sha256sum "$APK" | awk '{print "sha256=" $1}'; } > android/qa/results/apk-control.txt
+          echo "GF_DIAGNOSTIC_APK=$APK" >> "$GITHUB_ENV"
+      - name: Install benchmark dependencies and run QA unit tests
+        run: |
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-diag-libs" "Pillow==11.3.0" "websockets==15.0.1"
+          echo "PYTHONPATH=$RUNNER_TEMP/gf-diag-libs" >> "$GITHUB_ENV"
+          PYTHONPATH="$RUNNER_TEMP/gf-diag-libs" python3 -m unittest discover -s android/qa -p 'test_*.py'
+      - name: Enable KVM on the throwaway runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=5 || true
+          if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm; fi
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: One isolated API 35 emulator timing run
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis_playstore
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          # Only this script installs an APK, and it independently checks CI,
+          # emulator identity, package ID and non-debuggable manifest first.
+          script: python3 android/qa/emulator_relay_batch.py --apk "$GF_DIAGNOSTIC_APK" --cert "$RUNNER_TEMP/gf-diag-tls/cert.pem" --key "$RUNNER_TEMP/gf-diag-tls/key.pem"
+      - name: Upload timing-only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timing-diagnostic-api35
+          path: android/qa/results/
+          if-no-files-found: warn
+      - name: Remove ephemeral signing and TLS material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gf-diag-tls" "$RUNNER_TEMP/gf-diagnostic.jks" "$RUNNER_TEMP/gf-apk-badging.txt"

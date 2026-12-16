@@ -111,6 +111,7 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
                     RelayOperationTrace(timing.receivedAtNs, timing.processingAtNs, acceptedAtNs,
                         gate.dequeuedAtNs, timing.receivedOnMain, timing.processingOnMain).also {
                         it.recordSchedulerWait(gate.workerReadyAtNs, gate::barrierWaitNanos)
+                        it.recordDiagnosticSchedule(gate.diagnosticSchedule())
                         if (gate.coalesced) it.markCoalesced()
                         traceRef.set(it)
                     }

@@ -14,6 +14,7 @@ import hmac
 import http.server
 import json
 import math
+import os
 import queue
 import re
 import secrets
@@ -179,6 +180,79 @@ def check_response(response: dict, *, require_scheduler_fields: bool = True) -> 
     return values
 
 
+def check_diagnostic_response(response: dict, timing: dict[str, float]) -> dict:
+    """Validate the diagnostic-only timestamps against the unchanged raw metric.
+
+    t5 is the legacy operation/engine-call start, not necessarily the first UI
+    entry. Thus a first main hop can be before OR after t5; do not force an order.
+    All timestamps here are process-relative System.nanoTime milliseconds.
+    """
+    diag = response.get("diagnostic_timing")
+    if not isinstance(diag, dict) or diag.get("schema") != "diagnostic_timing_v1" or diag.get("clock") != "system_nano_process_offset_ms":
+        raise AssertionError("Diagnostic timing schema missing")
+
+    def number(mapping: dict, name: str, *, optional: bool = False):
+        value = mapping.get(name)
+        if optional and value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise AssertionError("Invalid diagnostic timestamp or duration")
+        return float(value)
+
+    chronological = (
+        "t0_frame_received_ms", "t1_accepted_ms", "t_enqueue_lock_requested_ms", "t_enqueue_lock_acquired_ms",
+        "t2_lane_enqueue_ms", "t_dependencies_ready_ms", "t_legacy_dequeued_ms", "t_scheduler_selected_ms",
+        "t3_worker_pickup_ms", "t_worker_lock_requested_ms", "t_worker_lock_acquired_ms", "t5_exec_start_ms", "t6_exec_finish_ms",
+    )
+    values = [number(diag, name) for name in chronological]
+    if any(a > b + 0.000001 for a, b in zip(values, values[1:])):
+        raise AssertionError("Diagnostic timestamps are out of order")
+    number(diag, "selection_lock_wait_ms")
+    number(diag, "selection_scan_ms")
+    prior = diag.get("prior_kinds")
+    if not isinstance(prior, list) or len(prior) > 64 or any(kind not in {"GLOBAL", "CONTROL", "ORDERED", "SNAPSHOT", "STREAM"} for kind in prior):
+        raise AssertionError("Diagnostic predecessor kinds are invalid")
+    if diag.get("lane") not in ("FAST", "SLOW"):
+        raise AssertionError("Diagnostic lane is invalid")
+
+    t0, t1 = diag["t0_frame_received_ms"], diag["t1_accepted_ms"]
+    legacy_dequeue, t5, t6 = diag["t_legacy_dequeued_ms"], diag["t5_exec_start_ms"], diag["t6_exec_finish_ms"]
+    for actual, expected in ((t1 - t0, timing["receive_to_accepted_ms"]),
+                             (legacy_dequeue - t1, timing["accepted_to_dequeue_ms"]),
+                             (t5 - legacy_dequeue, timing["dequeue_to_start_ms"]),
+                             (t5 - t0, timing["dispatch_ms"]),
+                             (t6 - t5, timing["execution_ms"])):
+        if not math.isclose(actual, expected, rel_tol=1e-8, abs_tol=0.00001):
+            raise AssertionError("Diagnostic timestamps disagree with the unchanged raw measurement")
+    wire = response["timing"]
+    for key, expected in (("receive_process_offset_ms", t0), ("operation_start_process_offset_ms", t5)):
+        raw = wire.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isclose(raw, expected, rel_tol=1e-8, abs_tol=0.00001):
+            raise AssertionError("Diagnostic process origin differs from the existing trace")
+
+    hops = diag.get("main_hops")
+    if not isinstance(hops, list) or len(hops) > 256:
+        raise AssertionError("Diagnostic main-hop list missing or invalid")
+    for hop in hops:
+        if not isinstance(hop, dict) or hop.get("kind") not in {"main_result", "webview_script", "pixelcopy_request"} or type(hop.get("posted_on_main")) is not bool:
+            raise AssertionError("Invalid diagnostic main-hop metadata")
+        post = number(hop, "post_ms")
+        enter = number(hop, "enter_ms", optional=True)
+        returned = number(hop, "return_ms", optional=True)
+        callback = number(hop, "callback_ms", optional=True)
+        if post < diag["t3_worker_pickup_ms"] or (enter is not None and enter < post) or (returned is not None and (enter is None or returned < enter)) or (callback is not None and (enter is None or callback < enter)):
+            raise AssertionError("Diagnostic main-hop timestamps are out of order")
+    first_post = number(diag, "t4_first_main_post_ms", optional=True)
+    first_enter = number(diag, "t4_first_main_enter_ms", optional=True)
+    if hops:
+        first = min(hops, key=lambda h: h["post_ms"])
+        if first_post != first["post_ms"] or first_enter != first.get("enter_ms"):
+            raise AssertionError("First main hop does not match the event list")
+    elif first_post is not None or first_enter is not None:
+        raise AssertionError("A no-main-hop operation has invented UI timestamps")
+    return diag
+
+
 def burst_summary(samples: list[dict], elapsed_ms: float, ops: list[str]) -> dict:
     if len(samples) != 30 or [s["index"] for s in samples] != list(range(30)):
         raise AssertionError("Exactly 30 samples sorted by send index are required")
@@ -266,8 +340,9 @@ def send_one(connection, key: str, identifier: str, op: str) -> dict:
     connection.send(envelope(key, identifier, op, args_for(op)))
     response = recv_response(connection, {identifier})
     timing = check_response(response)
+    diagnostic = check_diagnostic_response(response, timing)
     validate_result(op, response)
-    return {"op": op, **timing}
+    return {"op": op, **timing, "diagnostic_timing": diagnostic}
 
 
 def warmup(connection, key: str, label: str) -> list[dict]:
@@ -296,8 +371,9 @@ def run_burst(connection, key: str, label: str, ops: list[str]) -> tuple[dict, i
                 **safe_response_failure(response.get("status"), response),
             })
         timing = check_response(response)
+        diagnostic = check_diagnostic_response(response, timing)
         validate_result(op, response)
-        sample = {"index": index, "op": op, **timing}
+        sample = {"index": index, "op": op, **timing, "diagnostic_timing": diagnostic}
         if op == "screenshot":
             wire = response["timing"]
             sample["local_e2e_ms"] = (received_at - sent_at) / 1_000_000.0
@@ -753,6 +829,25 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
         ui.adb("reverse", "--remove", "tcp:18998", check=False)
 
 
+def require_disposable_ci_emulator(apk: Path) -> None:
+    """Before any install, reject a phone, a production package or a debug APK."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise AssertionError("Diagnostic installation is restricted to a GitHub disposable CI emulator")
+    devices = [line.split() for line in ui.adb("devices").splitlines()[1:] if line.strip()]
+    if len(devices) != 1 or len(devices[0]) != 2 or not devices[0][0].startswith("emulator-") or devices[0][1] != "device":
+        raise AssertionError("Diagnostic installation requires exactly one running emulator and no other ADB device")
+    if ui.adb("shell", "getprop", "ro.kernel.qemu").strip() != "1":
+        raise AssertionError("Diagnostic installation refused a non-emulator device")
+    sdk = Path(os.environ.get("ANDROID_HOME", ""))
+    aapt = sdk / "build-tools" / "36.0.0" / "aapt"
+    badging = ui.command(str(aapt), "dump", "badging", str(apk), timeout=30)
+    lines = badging.splitlines()
+    if not lines or not lines[0].startswith("package: name='com.gfbrowser.cibench' "):
+        raise AssertionError("Diagnostic APK does not have the isolated benchmark application ID")
+    if any(line.strip().startswith("application-debuggable") for line in lines):
+        raise AssertionError("Refusing to install a debuggable APK")
+
+
 def run(apk: Path, cert: Path, key_file: Path) -> None:
     from websockets.sync.server import serve
     global SENSITIVE_VISIBLE
@@ -761,6 +856,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
     clear_previous_relay_results(RESULTS)
     if not apk.is_file() or not cert.is_file() or not key_file.is_file():
         raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
+    require_disposable_ci_emulator(apk)
     if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
         raise AssertionError("Benchmark requires the same Android user emulator class")
     ui.PACKAGE = PACKAGE

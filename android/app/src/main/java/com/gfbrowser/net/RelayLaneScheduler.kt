@@ -1,6 +1,7 @@
 package com.gfbrowser.net
 
 import com.gfbrowser.core.ApiError
+import com.gfbrowser.core.DiagnosticSchedule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -46,8 +47,9 @@ internal class RelayCaptureGroup<T>(val key: String) {
     var capturing = false // guarded by scheduler lock
 }
 
-internal class RelayOrdering<T>(val capture: RelayCaptureGroup<T>?) {
+internal class RelayOrdering<T>(val capture: RelayCaptureGroup<T>?, val diagnosticKind: RelayWorkKind) {
     val released = CompletableDeferred<Unit>()
+    @Volatile var diagnosticReleasedNs = 0L
 }
 
 internal class RelayTaskEntry<T>(
@@ -73,6 +75,17 @@ internal class RelayTaskEntry<T>(
     var directBarrierWaitNs = 0L // guarded by scheduler lock
     @Volatile var dequeuedAtNs = 0L
     @Volatile var workerReadyAtNs = 0L
+    // Diagnostic-only fields; no decisions depend on these timestamps.
+    @Volatile var diagnosticEnqueuedNs = 0L
+    @Volatile var diagnosticDependenciesReadyNs = 0L
+    @Volatile var diagnosticSelectedNs = 0L
+    @Volatile var diagnosticWorkerPickupNs = 0L
+    @Volatile var diagnosticEnqueueLockRequestedNs = 0L
+    @Volatile var diagnosticEnqueueLockAcquiredNs = 0L
+    @Volatile var diagnosticWorkerLockRequestedNs = 0L
+    @Volatile var diagnosticWorkerLockAcquiredNs = 0L
+    @Volatile var diagnosticSelectionLockWaitNs = 0L
+    @Volatile var diagnosticSelectionScanNs = 0L
     @Volatile var job: Job? = null
 }
 
@@ -92,6 +105,21 @@ internal class RelayTaskGate<T> internal constructor(
     val dequeuedAtNs: Long get() = entry.dequeuedAtNs
     val workerReadyAtNs: Long get() = entry.workerReadyAtNs
     val coalesced: Boolean get() = entry.follower
+
+    fun diagnosticSchedule(): DiagnosticSchedule = DiagnosticSchedule(
+        enqueuedNs = entry.diagnosticEnqueuedNs,
+        dependenciesReadyNs = entry.diagnosticDependenciesReadyNs,
+        selectedNs = entry.diagnosticSelectedNs,
+        workerPickupNs = entry.diagnosticWorkerPickupNs,
+        enqueueLockRequestedNs = entry.diagnosticEnqueueLockRequestedNs,
+        enqueueLockAcquiredNs = entry.diagnosticEnqueueLockAcquiredNs,
+        workerLockRequestedNs = entry.diagnosticWorkerLockRequestedNs,
+        workerLockAcquiredNs = entry.diagnosticWorkerLockAcquiredNs,
+        selectionLockWaitNs = entry.diagnosticSelectionLockWaitNs,
+        selectionScanNs = entry.diagnosticSelectionScanNs,
+        priorKinds = entry.prior.map { it.diagnosticKind.name },
+        lane = entry.spec.lane.name,
+    )
 
     suspend fun sharedResult(): T {
         check(entry.follower) { "Only a coalesced screenshot may await a shared result" }
@@ -181,7 +209,22 @@ internal class RelayLaneScheduler<T>(
     private val dispatcher = scope.launch {
         for (ignored in wake) {
             while (isActive) {
-                val entry = synchronized(lock) { takeNextLocked(clock()) } ?: break
+                val diagnosticLockRequestedNs = System.nanoTime()
+                val entry = synchronized(lock) {
+                    val diagnosticLockAcquiredNs = System.nanoTime()
+                    takeNextLocked(clock())?.also { selected ->
+                        val productionSelectionFinishedNs = System.nanoTime()
+                        selected.diagnosticSelectionLockWaitNs = diagnosticLockAcquiredNs - diagnosticLockRequestedNs
+                        selected.diagnosticSelectionScanNs = productionSelectionFinishedNs - diagnosticLockAcquiredNs
+                        var dependenciesReady = selected.diagnosticEnqueuedNs
+                        for (prior in selected.prior) {
+                            if (prior.diagnosticReleasedNs == 0L) { dependenciesReady = 0L; break }
+                            dependenciesReady = maxOf(dependenciesReady, prior.diagnosticReleasedNs)
+                        }
+                        selected.diagnosticDependenciesReadyNs = dependenciesReady
+                        selected.diagnosticSelectedNs = System.nanoTime()
+                    }
+                } ?: break
                 val job = scope.launch(start = CoroutineStart.LAZY) { execute(entry) }
                 synchronized(lock) {
                     entry.job = job
@@ -216,7 +259,9 @@ internal class RelayLaneScheduler<T>(
     fun submit(spec: RelayWorkSpec, acceptedAtNs: Long, work: suspend (RelayTaskGate<T>) -> T): RelayTaskTicket<T>? {
         require(spec.kind == RelayWorkKind.GLOBAL || spec.kind == RelayWorkKind.CONTROL || !spec.tabId.isNullOrBlank())
         require(spec.kind != RelayWorkKind.SNAPSHOT || !spec.snapshotKey.isNullOrBlank())
+        val diagnosticEnqueueLockRequestedNs = System.nanoTime()
         val entry = synchronized(lock) {
+            val diagnosticEnqueueLockAcquiredNs = System.nanoTime()
             if (unsafeLocked(spec)) throw unsafeError()
             if (!accepting || !scope.isActive || live.size >= capacity) return null
             val registeredAt = clock()
@@ -234,7 +279,7 @@ internal class RelayLaneScheduler<T>(
                 spec.kind == RelayWorkKind.CONTROL -> (tabs.values.mapNotNull { it.tail } + listOfNotNull(pendingControl)).distinct()
                 else -> listOfNotNull(state?.tail, pendingControl).distinct()
             }
-            val ordering = if (spec.kind == RelayWorkKind.CONTROL || (state != null && !follower)) RelayOrdering(capture) else null
+            val ordering = if (spec.kind == RelayWorkKind.CONTROL || (state != null && !follower)) RelayOrdering(capture, spec.kind) else null
             if (spec.kind == RelayWorkKind.CONTROL) {
                 // A focus/open/close can change capture compatibility even if it later fails.
                 tabs.values.forEach { it.lastCapture = null }
@@ -248,6 +293,9 @@ internal class RelayLaneScheduler<T>(
                 it.lastAccountedNs = max(acceptedAtNs, registeredAt)
                 live.add(it)
                 if (spec.lane == RelayLane.FAST) fast.addLast(it) else slow.addLast(it)
+                it.diagnosticEnqueueLockRequestedNs = diagnosticEnqueueLockRequestedNs
+                it.diagnosticEnqueueLockAcquiredNs = diagnosticEnqueueLockAcquiredNs
+                it.diagnosticEnqueuedNs = System.nanoTime()
             }
         }
         wake.trySend(Unit)
@@ -318,10 +366,13 @@ internal class RelayLaneScheduler<T>(
     }
 
     private suspend fun execute(entry: RelayTaskEntry<T>) {
+        entry.diagnosticWorkerPickupNs = System.nanoTime()
         val gate = RelayTaskGate(this, entry)
         var watchdog: ScheduledFuture<*>? = null
         try {
+            entry.diagnosticWorkerLockRequestedNs = System.nanoTime()
             synchronized(lock) {
+                entry.diagnosticWorkerLockAcquiredNs = System.nanoTime()
                 if (entry.cancelled || !accepting) throw RelayWorkCancelled(false)
                 if (entry.rejectUnsafe || unsafeLocked(entry.spec)) throw unsafeError()
                 entry.entered = true
@@ -402,7 +453,10 @@ internal class RelayLaneScheduler<T>(
         if (entry.holdsPageSlot) { pageSlots--; entry.holdsPageSlot = false }
         if (entry.holdsSlowSlot) { slowSlots--; entry.holdsSlowSlot = false }
         if (entry.holdsControl) { controlActive = false; entry.holdsControl = false }
-        entry.ordering?.released?.complete(Unit)
+        entry.ordering?.let { ordering ->
+            ordering.diagnosticReleasedNs = System.nanoTime()
+            ordering.released.complete(Unit)
+        }
         if (entry.spec.kind == RelayWorkKind.CONTROL && controlTail === entry.ordering) controlTail = null
         val tabId = entry.spec.tabId ?: return
         val state = tabs[tabId] ?: return

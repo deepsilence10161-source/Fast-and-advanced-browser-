@@ -84,14 +84,15 @@ class CommandLayer(
         authorize(principal, "stop")
     }
 
-    internal suspend fun <T> withTarget(tabId: String?, block: suspend () -> T): T = withContext(CommandTarget(tabId)) {
-        engine.withTargetTab(tabId) { block() }
-    }
+    internal suspend fun <T> withTarget(tabId: String?, diagnosticTrace: RelayOperationTrace? = null, block: suspend () -> T): T =
+        withContext(CommandTarget(tabId) + (diagnosticTrace?.let(::DiagnosticTraceContext) ?: kotlin.coroutines.EmptyCoroutineContext)) {
+            engine.withTargetTab(tabId) { block() }
+        }
 
     internal suspend fun dispatchCoordinated(
         method: String, rawPath: String, query: Map<String, String>, body: JSONObject?,
         principal: AuthPrincipal?, trace: RelayOperationTrace?, tabId: String?, hooks: AgentExecutionHooks,
-    ): Map<String, Any?> = withTarget(tabId) { dispatchImpl(method, rawPath, query, body, principal, trace, hooks) }
+    ): Map<String, Any?> = withTarget(tabId, trace) { dispatchImpl(method, rawPath, query, body, principal, trace, hooks) }
 
     private suspend fun targetIsActive(): Boolean {
         val target = currentCoroutineContext()[CommandTarget]?.id ?: return true

@@ -30,6 +30,51 @@ class RelayOperationTrace(
     @Volatile private var pixelsSecuredNanos: Long? = null
     @Volatile private var jpegEncodingNanos: Long? = null
     @Volatile private var coalesced = false
+    @Volatile private var diagnosticSchedule: DiagnosticSchedule? = null
+    private val diagnosticHops = mutableListOf<DiagnosticMainHop>()
+
+    internal fun recordDiagnosticSchedule(value: DiagnosticSchedule) { diagnosticSchedule = value }
+
+    internal fun diagnosticMainHop(kind: String, postedOnMain: Boolean): DiagnosticMainHop =
+        DiagnosticMainHop(kind, postedOnMain).also { synchronized(diagnosticHops) { diagnosticHops.add(it) } }
+
+    /** Fixed labels and monotonic process-relative timing only; no page or user data. */
+    internal fun diagnosticFields(): Map<String, Any?>? {
+        val schedule = diagnosticSchedule ?: return null
+        val started = startedNanos ?: return null
+        val finished = finishedNanos ?: return null
+        fun offset(value: Long): Double? = value.takeIf { it > 0L }?.let { (it - processOriginNanos) / 1_000_000.0 }
+        val hops = synchronized(diagnosticHops) { diagnosticHops.toList() }
+        val first = hops.minByOrNull { it.postedNs }
+        return linkedMapOf(
+            "schema" to "diagnostic_timing_v1",
+            "clock" to "system_nano_process_offset_ms",
+            "t0_frame_received_ms" to offset(receivedNanos),
+            "t1_accepted_ms" to offset(acceptedNanos),
+            "t2_lane_enqueue_ms" to offset(schedule.enqueuedNs),
+            "t_dependencies_ready_ms" to offset(schedule.dependenciesReadyNs),
+            "t_legacy_dequeued_ms" to offset(dequeuedNanos),
+            "t_scheduler_selected_ms" to offset(schedule.selectedNs),
+            "t3_worker_pickup_ms" to offset(schedule.workerPickupNs),
+            "t4_first_main_post_ms" to first?.let { offset(it.postedNs) },
+            "t4_first_main_enter_ms" to first?.let { offset(it.enteredNs) },
+            "t5_exec_start_ms" to offset(started),
+            "t6_exec_finish_ms" to offset(finished),
+            "t_enqueue_lock_requested_ms" to offset(schedule.enqueueLockRequestedNs),
+            "t_enqueue_lock_acquired_ms" to offset(schedule.enqueueLockAcquiredNs),
+            "t_worker_lock_requested_ms" to offset(schedule.workerLockRequestedNs),
+            "t_worker_lock_acquired_ms" to offset(schedule.workerLockAcquiredNs),
+            "selection_lock_wait_ms" to schedule.selectionLockWaitNs / 1_000_000.0,
+            "selection_scan_ms" to schedule.selectionScanNs / 1_000_000.0,
+            "prior_kinds" to schedule.priorKinds,
+            "lane" to schedule.lane,
+            "main_hops" to hops.map { hop -> linkedMapOf(
+                "kind" to hop.kind, "posted_on_main" to hop.postedOnMain,
+                "post_ms" to offset(hop.postedNs), "enter_ms" to offset(hop.enteredNs),
+                "return_ms" to offset(hop.returnedNs), "callback_ms" to offset(hop.callbackNs),
+            ) },
+        )
+    }
 
     fun markCoalesced() { coalesced = true }
     fun recordPixelsSecured() { pixelsSecuredNanos = clockNanos() }
