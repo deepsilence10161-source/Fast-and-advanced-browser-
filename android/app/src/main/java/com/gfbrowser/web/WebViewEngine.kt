@@ -1012,8 +1012,16 @@ class WebViewEngine(
           if (!inserted && el.isContentEditable) return 'insert-failed';
           if (!inserted) {
             if (!('value' in el)) return 'no-target';
-            el.value = (el.value || '') + ch;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
+            try {
+              var before = String(el.value || ''), start = el.selectionStart, end = el.selectionEnd;
+              var expected = typeof start === 'number' && typeof end === 'number'
+                ? before.slice(0, start) + ch + before.slice(end) : before + ch;
+              el.value = expected;
+              if (el.value !== expected) return 'insert-failed';
+              if (typeof start === 'number' && typeof el.setSelectionRange === 'function')
+                el.setSelectionRange(start + ch.length, start + ch.length);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            } catch (e) { return 'insert-failed'; }
           }
           return 'ok';
         })(${SnapshotScripts.jsonString(value)})

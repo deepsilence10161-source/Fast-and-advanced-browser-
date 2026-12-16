@@ -133,6 +133,10 @@ def run():
         assert focus_check('#q') == 'ok'
         assert insert_check('#q', 'hello') == 'ok'
         assert page.eval_on_selector('#q', 'el => el.value') == 'hello'
+        page.eval_on_selector('#q', 'el => el.setSelectionRange(2, 4)')
+        page.evaluate('document.execCommand = () => false')
+        assert insert_check('#q', 'X') == 'ok'
+        assert page.eval_on_selector('#q', 'el => el.value') == 'heXo'
         page.eval_on_selector('#other', 'el => el.focus()')
         assert insert_check('#q', 'wrong') == 'focus-lost'
         assert page.eval_on_selector('#other', 'el => el.value') == ''

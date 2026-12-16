@@ -1,0 +1,193 @@
+name: authorized-swiftra-release-candidate
+
+# Owner authorized SWIFTRA_KS_* for this candidate only. This workflow does not
+# install anything, use the legacy debug key, or claim upgrade compatibility.
+on:
+  push:
+    branches: ["release/gf-live-p0"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned:
+    if: github.repository == 'deepsilence10161-source/Fast-and-advanced-browser-' && github.ref == 'refs/heads/release/gf-live-p0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$SDK" > android/local.properties
+          SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "build-tools;36.0.0" "platform-tools" > /dev/null
+      - name: Unit tests and unsigned release (no signing secrets present)
+        working-directory: android
+        run: gradle --no-daemon --console=plain :app:testDebugUnitTest :app:assembleRelease
+      - name: Verify unsigned release package and manifest
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk/release -name '*-unsigned.apk' -type f -print -quit)
+          test -n "$APK" && test -f "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" > "$RUNNER_TEMP/unsigned-badging.txt"
+          grep -q "^package: name='com.gfbrowser' versionCode='4' " "$RUNNER_TEMP/unsigned-badging.txt"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/unsigned-badging.txt"; then echo 'Refusing debuggable release' >&2; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/gf-unsigned"
+          cp "$APK" "$RUNNER_TEMP/gf-unsigned/gf-unsigned.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: internal-gf-unsigned-release
+          path: ${{ runner.temp }}/gf-unsigned/gf-unsigned.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-authorized-swiftra:
+    needs: build-unsigned
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v4
+        with:
+          name: internal-gf-unsigned-release
+          path: ${{ runner.temp }}/gf-unsigned
+      - name: Prepare build tools
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "build-tools;36.0.0" > /dev/null
+      - name: Verify selected public certificate and sign without logging secrets
+        shell: bash
+        env:
+          SWIFTRA_KS_B64: ${{ secrets.SWIFTRA_KS_B64 }}
+          SWIFTRA_KS_PASS: ${{ secrets.SWIFTRA_KS_PASS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/authorized-swiftra.ks"
+          JAVA_FILE="$RUNNER_TEMP/ReleaseSignerCheck.java"
+          VERIFY="$RUNNER_TEMP/gf-signature-verify.txt"
+          BADGING="$RUNNER_TEMP/gf-release-badging.txt"
+          ALIGNED="$RUNNER_TEMP/gf-aligned-unsigned.apk"
+          trap 'rm -f "$KEY_FILE" "$JAVA_FILE" "$VERIFY" "$BADGING" "$ALIGNED" "$RUNNER_TEMP/gf-sign-error.txt"' EXIT
+          if [ -z "${SWIFTRA_KS_B64:-}" ]; then echo 'SWIFTRA_KS_B64 is missing'; exit 1; fi
+          if [ -z "${SWIFTRA_KS_PASS:-}" ]; then echo 'SWIFTRA_KS_PASS is missing'; exit 1; fi
+          export KEY_FILE
+          python3 - <<'PY'
+          import base64, os, pathlib, sys
+          try:
+              data = ''.join(os.environ['SWIFTRA_KS_B64'].split())
+              raw = base64.b64decode(data, validate=True)
+              if not raw or len(raw) > 4_000_000: raise ValueError()
+              pathlib.Path(os.environ['KEY_FILE']).write_bytes(raw)
+          except Exception:
+              print('Authorized keystore could not be decoded; no contents displayed.')
+              sys.exit(1)
+          PY
+          cat > "$JAVA_FILE" <<'JAVA'
+          import java.io.*;
+          import java.security.*;
+          import java.util.*;
+          public class ReleaseSignerCheck {
+            public static void main(String[] args) {
+              final String expected="029de0fab8f35ee0990ced814d38ab47d6a1be9bc49ffea9bbf4dc190010fe06";
+              char[] password=System.getenv("SWIFTRA_KS_PASS").toCharArray();
+              try {
+                KeyStore ks=null;
+                for (String type : new String[]{"PKCS12", "JKS"}) {
+                  try {
+                    KeyStore candidate=KeyStore.getInstance(type);
+                    try(InputStream in=new FileInputStream(System.getenv("KEY_FILE"))) { candidate.load(in,password); }
+                    ks=candidate; break;
+                  } catch(Exception ignored) { }
+                }
+                if(ks==null) { System.out.println("Authorized keystore could not be opened."); System.exit(1); }
+                ArrayList<String> aliases=new ArrayList<>();
+                Enumeration<String> names=ks.aliases();
+                while(names.hasMoreElements()) {
+                  String alias=names.nextElement();
+                  if(ks.isKeyEntry(alias) && ks.getCertificate(alias)!=null) aliases.add(alias);
+                }
+                if(aliases.size()!=1) { System.out.println("Signing alias missing or ambiguous; owner selection required."); System.exit(1); }
+                String alias=aliases.get(0);
+                String fingerprint=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(ks.getCertificate(alias).getEncoded()));
+                System.out.println("selected_public_certificate_sha256="+fingerprint);
+                if(!fingerprint.equals(expected)) { System.out.println("Signer changed since owner-authorized check; stopped."); System.exit(1); }
+                boolean unlocked=false;
+                try { unlocked=ks.getKey(alias,password) instanceof PrivateKey; } catch(Exception ignored) { }
+                if(!unlocked) { System.out.println("Key password missing or different; owner action required."); System.exit(1); }
+                System.out.println("unique_alias_and_key_password=AVAILABLE");
+                System.out.println("drive_apk_certificate_comparison=MISMATCH");
+              } catch(Exception e) {
+                System.out.println("Signer inspection failed; no keystore or password values displayed."); System.exit(1);
+              } finally { Arrays.fill(password, '\0'); }
+            }
+          }
+          JAVA
+          java "$JAVA_FILE"
+          TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          "$TOOLS/zipalign" -f -p 4 "$RUNNER_TEMP/gf-unsigned/gf-unsigned.apk" "$ALIGNED"
+          mkdir -p "$RUNNER_TEMP/gf-release-output"
+          APK="$RUNNER_TEMP/gf-release-output/gf-browser-swiftra-release.apk"
+          # One key entry was verified above; apksigner safely resolves that alias.
+          # Passwords are read from environment, never passed as command arguments.
+          if ! "$TOOLS/apksigner" sign --ks "$KEY_FILE" --ks-pass env:SWIFTRA_KS_PASS \
+               --key-pass env:SWIFTRA_KS_PASS --out "$APK" "$ALIGNED" > "$RUNNER_TEMP/gf-sign-error.txt" 2>&1; then
+            echo 'Signing failed; verify alias/key-password availability privately.' >&2; exit 1
+          fi
+          if ! "$TOOLS/apksigner" verify --verbose --print-certs "$APK" > "$VERIFY" 2>&1; then
+            echo 'Signed APK verification failed.' >&2; exit 1
+          fi
+          grep -q '^Number of signers: 1$' "$VERIFY"
+          grep -q '^Signer #1 certificate SHA-256 digest: 029de0fab8f35ee0990ced814d38ab47d6a1be9bc49ffea9bbf4dc190010fe06$' "$VERIFY"
+          "$TOOLS/zipalign" -c -p 4 "$APK" > /dev/null
+          "$TOOLS/aapt" dump badging "$APK" > "$BADGING"
+          grep -q "^package: name='com.gfbrowser' versionCode='4' " "$BADGING"
+          if grep -q '^application-debuggable' "$BADGING"; then echo 'Refusing debuggable release' >&2; exit 1; fi
+          {
+            echo "source_commit=$GITHUB_SHA"
+            echo 'package=com.gfbrowser'
+            echo 'version_code=4'
+            echo 'version_name=1.2.1'
+            echo 'manifest_debuggable=false'
+            echo 'drive_old_apk_sha256=afdf963e1008b7e18d3da8bc1f5539d29cbb61c7d4412dc3673177d78a2750ed'
+            echo 'drive_old_certificate_sha256=683e16a7815311d2dbefbfede7396d1c1a43846f6cad49eb02c810b65ae0fce5'
+            echo 'release_certificate_sha256=029de0fab8f35ee0990ced814d38ab47d6a1be9bc49ffea9bbf4dc190010fe06'
+            echo 'drive_certificate_comparison=MISMATCH'
+            echo 'installed_phone_signer=NOT_CHECKED'
+            echo 'in_place_update=NOT_VERIFIED; DO NOT UNINSTALL OR CLEAR DATA'
+            grep '^Verified using v[123] scheme' "$VERIFY" || true
+            (cd "$RUNNER_TEMP/gf-release-output" && sha256sum gf-browser-swiftra-release.apk)
+          } > "$RUNNER_TEMP/gf-release-output/signing-evidence.txt"
+          (cd "$RUNNER_TEMP/gf-release-output" && sha256sum gf-browser-swiftra-release.apk signing-evidence.txt > SHA256SUMS.txt)
+          cat "$RUNNER_TEMP/gf-release-output/signing-evidence.txt"
+      - name: Upload signed candidate and public evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: gf-swiftra-signed-release-candidate
+          path: ${{ runner.temp }}/gf-release-output/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Remove any staged signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/authorized-swiftra.ks" "$RUNNER_TEMP/ReleaseSignerCheck.java" "$RUNNER_TEMP/gf-sign-error.txt"

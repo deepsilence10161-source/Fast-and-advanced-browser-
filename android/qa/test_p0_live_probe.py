@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import p0_live_probe as p0
+import emulator_relay_batch as batch
 
 
 def wire():
@@ -74,6 +75,28 @@ class P0ProbeTests(unittest.TestCase):
         wrong['accepted_to_dequeued_ms'] = 5
         with self.assertRaises(AssertionError):
             p0.p0_timing({'timing': wrong})
+
+    def test_installer_guard_rejects_phone_and_debuggable_apks(self):
+        apk = Path('/fixture/nondebug.apk')
+        with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'false'}, clear=False):
+            with self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(apk)
+        def adb(*args):
+            if args == ('devices',):
+                return 'List of devices attached\\nphysical-123 device\\n'
+            return '1'
+        with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true'}, clear=False), patch.object(batch.ui, 'adb', side_effect=adb):
+            with self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(apk)
+        def emulator(*args):
+            if args == ('devices',):
+                return 'List of devices attached\\nemulator-5554 device\\n'
+            return '1'
+        with patch.dict(batch.os.environ, {'GITHUB_ACTIONS': 'true', 'ANDROID_HOME': '/fixture'}, clear=False), \
+                patch.object(batch.ui, 'adb', side_effect=emulator), \
+                patch.object(batch.ui, 'command', return_value="package: name='com.gfbrowser.cibench' versionCode='4'\\napplication-debuggable\\n"):
+            with self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(apk)
 
     def test_incremental_frames_and_ack_upper_bound_without_retaining_jpeg(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(p0.time, 'sleep'):
