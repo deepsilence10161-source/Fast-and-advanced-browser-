@@ -829,8 +829,10 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
         ui.adb("reverse", "--remove", "tcp:18998", check=False)
 
 
-def require_disposable_ci_emulator(apk: Path) -> None:
+def require_disposable_ci_emulator(apk: Path, package: str = PACKAGE) -> None:
     """Before any install, reject a phone, a production package or a debug APK."""
+    if package not in {"com.gfbrowser.cibench", "com.gfbrowser.cicontrol"}:
+        raise AssertionError("Diagnostic installation requires a designated isolated package")
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise AssertionError("Diagnostic installation is restricted to a GitHub disposable CI emulator")
     devices = [line.split() for line in ui.adb("devices").splitlines()[1:] if line.strip()]
@@ -842,7 +844,7 @@ def require_disposable_ci_emulator(apk: Path) -> None:
     aapt = sdk / "build-tools" / "36.0.0" / "aapt"
     badging = ui.command(str(aapt), "dump", "badging", str(apk), timeout=30)
     lines = badging.splitlines()
-    if not lines or not lines[0].startswith("package: name='com.gfbrowser.cibench' "):
+    if not lines or not lines[0].startswith(f"package: name='{package}' "):
         raise AssertionError("Diagnostic APK does not have the isolated benchmark application ID")
     if any(line.strip().startswith("application-debuggable") for line in lines):
         raise AssertionError("Refusing to install a debuggable APK")

@@ -12,9 +12,14 @@ permissions:
 jobs:
   isolated-timing:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout uninstrumented candidate for same-emulator control
+        uses: actions/checkout@v4
+        with:
+          ref: 50a69acb6cf2ed92a471531c78989f85272d9f70
+          path: baseline-control
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -49,26 +54,47 @@ jobs:
           echo "GF_DEBUG_KEYSTORE_PATH=$RUNNER_TEMP/gf-diagnostic.jks" >> "$GITHUB_ENV"
           echo "GF_DEBUG_STORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
           echo "GF_DEBUG_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+          # The base app code stays at the exact candidate commit; only the
+          # CI-only app suffix and matching QA package are renamed so neither
+          # test app must be uninstalled or have its data cleared.
+          test "$(git -C baseline-control rev-parse HEAD)" = '50a69acb6cf2ed92a471531c78989f85272d9f70'
+          printf 'sdk.dir=%s\n' "$SDK" > baseline-control/android/local.properties
+          mkdir -p baseline-control/android/app/src/ciBenchmark/res/raw
+          cp "$RUNNER_TEMP/gf-diag-tls/cert.pem" baseline-control/android/app/src/ciBenchmark/res/raw/ci_localhost_ca.crt
+          python3 -c 'from pathlib import Path; p=Path("baseline-control/android/app/build.gradle.kts"); s=p.read_text(); old="applicationIdSuffix = \".cibench\""; assert s.count(old)==1; p.write_text(s.replace(old,"applicationIdSuffix = \".cicontrol\""))'
+          python3 -c 'from pathlib import Path; p=Path("baseline-control/android/qa/emulator_relay_batch.py"); s=p.read_text(); old="PACKAGE = \"com.gfbrowser.cibench\""; assert s.count(old)==1; p.write_text(s.replace(old,"PACKAGE = \"com.gfbrowser.cicontrol\""))'
       - name: Test and build only the isolated non-debuggable benchmark variant
         working-directory: android
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleCiBenchmark --console=plain
-      - name: Verify diagnostic APK identity and non-debuggable manifest
+      - name: Build uninstrumented isolated control APK
+        working-directory: baseline-control/android
+        run: gradle --no-daemon :app:assembleCiBenchmark --console=plain
+      - name: Verify both isolated APKs and non-debuggable manifests
         shell: bash
         run: |
           set -euo pipefail
           APK=$(find "$GITHUB_WORKSPACE/android/app/build/outputs/apk/ciBenchmark" -name '*.apk' -type f -print -quit)
-          test -n "$APK" && test -f "$APK"
+          CONTROL=$(find "$GITHUB_WORKSPACE/baseline-control/android/app/build/outputs/apk/ciBenchmark" -name '*.apk' -type f -print -quit)
           AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
-          "$AAPT" dump badging "$APK" > "$RUNNER_TEMP/gf-apk-badging.txt"
-          grep -q "^package: name='com.gfbrowser.cibench' " "$RUNNER_TEMP/gf-apk-badging.txt"
-          if grep -q '^application-debuggable' "$RUNNER_TEMP/gf-apk-badging.txt"; then
-            echo 'Refusing debuggable APK' >&2; exit 1
-          fi
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
-          mkdir -p android/qa/results
-          { echo 'package=com.gfbrowser.cibench'; echo 'manifest_debuggable=false';
-            echo 'signer=one-run CI test key, NOT a production signer'; sha256sum "$APK" | awk '{print "sha256=" $1}'; } > android/qa/results/apk-control.txt
+          verify_apk() {
+            local apk="$1" package="$2" output="$3"
+            test -n "$apk" && test -f "$apk"
+            "$AAPT" dump badging "$apk" > "$RUNNER_TEMP/gf-apk-badging.txt"
+            grep -q "^package: name='$package' " "$RUNNER_TEMP/gf-apk-badging.txt"
+            if grep -q '^application-debuggable' "$RUNNER_TEMP/gf-apk-badging.txt"; then
+              echo 'Refusing debuggable APK' >&2; exit 1
+            fi
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+            mkdir -p "$(dirname "$output")"
+            { echo "package=$package"; echo 'manifest_debuggable=false';
+              echo 'signer=one-run CI test key, NOT a production signer'; sha256sum "$apk" | awk '{print "sha256=" $1}'; } > "$output"
+          }
+          verify_apk "$APK" com.gfbrowser.cibench android/qa/results/apk-control.txt
+          verify_apk "$CONTROL" com.gfbrowser.cicontrol baseline-control/android/qa/results/apk-control.txt
+          echo 'candidate_base=50a69acb6cf2ed92a471531c78989f85272d9f70' >> baseline-control/android/qa/results/apk-control.txt
+          echo 'test_only_changes=application ID suffix, QA package and localhost test CA' >> baseline-control/android/qa/results/apk-control.txt
           echo "GF_DIAGNOSTIC_APK=$APK" >> "$GITHUB_ENV"
+          echo "GF_CONTROL_APK=$CONTROL" >> "$GITHUB_ENV"
       - name: Install benchmark dependencies and run QA unit tests
         run: |
           python3 -m pip install --quiet --target "$RUNNER_TEMP/gf-diag-libs" "Pillow==11.3.0" "websockets==15.0.1"
@@ -82,7 +108,7 @@ jobs:
           sudo udevadm settle --timeout=5 || true
           if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm; fi
           test -r /dev/kvm && test -w /dev/kvm
-      - name: One isolated API 35 emulator timing run
+      - name: Paired trace and uninstrumented control on one isolated API 35 emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -91,15 +117,22 @@ jobs:
           profile: pixel_2
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          # Only this script installs an APK, and it independently checks CI,
-          # emulator identity, package ID and non-debuggable manifest first.
-          script: python3 android/qa/emulator_relay_batch.py --apk "$GF_DIAGNOSTIC_APK" --cert "$RUNNER_TEMP/gf-diag-tls/cert.pem" --key "$RUNNER_TEMP/gf-diag-tls/key.pem"
+          # The driver independently verifies CI, emulator, package ID and
+          # non-debuggability; installs only two isolated non-debug test APKs.
+          script: bash android/qa/run_timing_pair.sh
       - name: Upload timing-only evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: timing-diagnostic-api35
           path: android/qa/results/
+          if-no-files-found: warn
+      - name: Upload uninstrumented control evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timing-uninstrumented-control-api35
+          path: baseline-control/android/qa/results/
           if-no-files-found: warn
       - name: Remove ephemeral signing and TLS material
         if: always()

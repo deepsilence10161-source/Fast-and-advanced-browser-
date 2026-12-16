@@ -31,6 +31,10 @@ class RelayBatchMathTest(unittest.TestCase):
                 batch.require_disposable_ci_emulator(Path("/fake/debug.apk"))
             with patch.object(batch.ui, "command", return_value=good.replace("com.gfbrowser.cibench", "com.gfbrowser")), self.assertRaises(AssertionError):
                 batch.require_disposable_ci_emulator(Path("/fake/production.apk"))
+            with self.assertRaises(AssertionError):
+                batch.require_disposable_ci_emulator(Path("/fake/production.apk"), "com.gfbrowser")
+            with patch.object(batch.ui, "command", return_value=good.replace("com.gfbrowser.cibench", "com.gfbrowser.cicontrol")):
+                batch.require_disposable_ci_emulator(Path("/fake/control.apk"), "com.gfbrowser.cicontrol")
             with patch.object(batch.ui, "adb", return_value="List of devices attached\nphysical-123\tdevice\n"), self.assertRaises(AssertionError):
                 batch.require_disposable_ci_emulator(Path("/fake/apk"))
             with patch.object(batch.ui, "adb", return_value="List of devices attached\nemulator-5554\tdevice\nphysical-123\tdevice\n"), self.assertRaises(AssertionError):
