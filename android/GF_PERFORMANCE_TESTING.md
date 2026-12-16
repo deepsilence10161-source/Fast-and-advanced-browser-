@@ -77,8 +77,9 @@ legacy object args retain Android org.json serialization compatibility. The
 signature algorithm is unchanged. Nesting above 128 levels is rejected; an
 oversized text frame or bounded inbox overflow closes the connection. Stop and
 PAUSE preempt queued work. The shared 64-entry scheduler has fast/slow lanes,
-per-tab ordering, individual screencast-frame barriers and out-of-order replies.
-Matching IDs is mandatory; disconnect or partial execution remains ambiguous and
+per-tab ordering, at most two retained capture/encoding pipelines, individual
+screencast-frame barriers and out-of-order replies. Matching IDs is mandatory;
+disconnect or partial execution remains ambiguous and
 must not be retried automatically. See `API.md` for snapshot timeout, scroll
 restoration and fail-closed quarantine behavior.
 

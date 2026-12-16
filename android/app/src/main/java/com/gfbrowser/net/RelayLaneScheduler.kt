@@ -68,6 +68,7 @@ internal class RelayTaskEntry<T>(
     var holdsPageSlot = false // guarded by scheduler lock
     var holdsSlowSlot = false // guarded by scheduler lock
     var holdsControl = false // guarded by scheduler lock
+    var holdsSnapshotPipeline = false // capture/encoding memory permit; guarded by scheduler lock
     var lastAccountedNs = acceptedAtNs // guarded by scheduler lock
     var directBarrierWaitNs = 0L // guarded by scheduler lock
     @Volatile var dequeuedAtNs = 0L
@@ -126,8 +127,10 @@ internal class RelayTaskGate<T> internal constructor(
  * two page slots is reserved from SLOW work, so a SLOW task cannot consume all
  * page capacity. GLOBAL operations use no page slot.
  *
- * A snapshot's ordering ends at pixels-secured, not after JPEG encoding. The
- * caller must schedule each STREAM frame separately. An independent timeout
+ * A snapshot's ordering ends at pixels-secured, not after JPEG encoding. At
+ * most two physical snapshot pipelines retain pixels through encoding, to bound
+ * memory without holding the tab barrier. The caller must schedule each STREAM
+ * frame separately. An independent timeout
  * returns an error even if Android work does not cooperate. If a full-page scroll
  * is still dirty at release, the tab is quarantined until restoration is
  * confirmed: same-tab work and tab controls fail without starting.
@@ -155,6 +158,9 @@ internal class RelayLaneScheduler<T>(
     private var nextLane = RelayLane.FAST
     private var pageSlots = 0
     private var slowSlots = 0
+    // Unlike a page slot, this remains held until the actual job completes,
+    // even after the pixels-secured barrier releases or a timeout is reported.
+    private var snapshotPipelines = 0
     private var controlActive = false
     private var controlTail: RelayOrdering<T>? = null
 
@@ -182,6 +188,10 @@ internal class RelayLaneScheduler<T>(
                 }
                 job.invokeOnCompletion {
                     synchronized(lock) {
+                        if (entry.holdsSnapshotPipeline) {
+                            snapshotPipelines--
+                            entry.holdsSnapshotPipeline = false
+                        }
                         // A LAZY job can be cancelled before execute() runs.
                         if (!entry.result.isCompleted) {
                             val error = RelayWorkCancelled(entry.entered)
@@ -249,6 +259,7 @@ internal class RelayLaneScheduler<T>(
         if (unsafeLocked(entry.spec)) return true
         if (entry.prior.any { !it.released.isCompleted }) return false
         if (entry.follower) return true
+        if (entry.spec.kind == RelayWorkKind.SNAPSHOT && snapshotPipelines >= 2) return false
         if (entry.spec.kind == RelayWorkKind.GLOBAL) return entry.spec.lane == RelayLane.FAST || slowSlots < 1
         if (entry.spec.kind == RelayWorkKind.CONTROL) return pageSlots == 0 && !controlActive
         return !controlActive && pageSlots < 2 && (entry.spec.lane != RelayLane.SLOW || slowSlots < 1)
@@ -276,6 +287,10 @@ internal class RelayLaneScheduler<T>(
             controlActive = true
             entry.holdsControl = true
         } else if (!entry.follower) {
+            if (entry.spec.kind == RelayWorkKind.SNAPSHOT) {
+                snapshotPipelines++
+                entry.holdsSnapshotPipeline = true
+            }
             if (entry.spec.kind != RelayWorkKind.GLOBAL) {
                 pageSlots++
                 entry.holdsPageSlot = true

@@ -121,6 +121,57 @@ class RelayLaneSchedulerTest {
         } finally { finishEncoding.complete(Unit); scheduler.close(); scope.cancel() }
     }
 
+    @Test fun snapshotEncodingMemoryIsBoundedWithoutHoldingFastPageWork() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = RelayLaneScheduler<String>(scope)
+        val secured = Channel<String>(3)
+        val finishEncoding = CompletableDeferred<Unit>()
+        try {
+            val captures = listOf("a", "b", "c").map { tab ->
+                scheduler.submit(shot(tab), System.nanoTime()) { gate ->
+                    gate.captureStarted(); gate.pixelsSecured(); secured.send(tab)
+                    finishEncoding.await(); tab
+                }!!
+            }
+            val first = withTimeout(2_000) { setOf(secured.receive(), secured.receive()) }
+            assertEquals(2, first.size)
+            assertNull("A third bitmap pipeline started while two encodes were held", withTimeoutOrNull(150) { secured.receive() })
+            val fast = scheduler.submit(fast("a"), System.nanoTime()) { "ready" }!!
+            assertEquals("ready", withTimeout(2_000) { fast.result.await() })
+            finishEncoding.complete(Unit)
+            assertEquals(3, withTimeout(2_000) { captures.map { it.result.await() }.toSet() }.size)
+        } finally { finishEncoding.complete(Unit); scheduler.close(); scope.cancel() }
+    }
+
+    @Test fun timedOutButStillRunningCapturesKeepTheirMemoryPermits() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = RelayLaneScheduler<String>(scope, captureTimeoutMs = 150)
+        val release = CompletableDeferred<Unit>()
+        val began = Channel<String>(3)
+        try {
+            suspend fun hung(tab: String, gate: RelayTaskGate<String>): String {
+                gate.captureStarted(); began.send(tab)
+                withContext(NonCancellable) { release.await() }
+                return tab
+            }
+            val first = scheduler.submit(shot("a"), System.nanoTime()) { hung("a", it) }!!
+            assertEquals("a", withTimeout(2_000) { began.receive() })
+            try { withTimeout(2_000) { first.result.await() }; fail("first capture did not time out") }
+            catch (_: RelayCaptureTimedOut) { }
+            val second = scheduler.submit(shot("b"), System.nanoTime()) { hung("b", it) }!!
+            assertEquals("b", withTimeout(2_000) { began.receive() })
+            try { withTimeout(2_000) { second.result.await() }; fail("second capture did not time out") }
+            catch (_: RelayCaptureTimedOut) { }
+            val third = scheduler.submit(shot("c"), System.nanoTime()) { gate ->
+                gate.captureStarted(); began.send("c"); gate.pixelsSecured(); "c"
+            }!!
+            assertNull("Still-running timed-out work released its memory permits", withTimeoutOrNull(200) { began.receive() })
+            assertEquals("fast", withTimeout(2_000) { scheduler.submit(fast("d"), System.nanoTime()) { "fast" }!!.result.await() })
+            release.complete(Unit)
+            assertEquals("c", withTimeout(2_000) { third.result.await() })
+        } finally { release.complete(Unit); scheduler.close(); scope.cancel() }
+    }
+
     @Test fun differentAuthorizationKeysCannotShareASnapshot() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val scheduler = RelayLaneScheduler<String>(scope)
