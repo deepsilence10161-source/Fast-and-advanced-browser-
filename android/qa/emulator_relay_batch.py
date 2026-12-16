@@ -50,6 +50,8 @@ SAFE_DETAILS = {
     "The page changed during capture.": "capture_page_changed",
     "The touch gesture is no longer active.": "touch_gesture_inactive",
 }
+SEMANTICS_CONTROLS = ("same_tab_read_waits", "same_tab_write_waits", "cross_tab_execution_during_capture",
+                      "global_health_during_capture", "full_page_scroll_restored", "fixture_tab_cleanup")
 
 
 def safe_response_failure(status, body) -> dict:
@@ -77,6 +79,14 @@ def clear_previous_relay_results(directory: Path) -> None:
     for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json",
                  "relay-failure.txt", "relay-failure-control.json", "relay-failure-hierarchy.xml"):
         (directory / name).unlink(missing_ok=True)
+
+
+def require_semantics_verified(report: dict) -> None:
+    """A failed or unobserved safety control must not yield a green benchmark."""
+    states = {key: report.get(key) if report.get(key) in ("PASS", "FAIL", "NOT VERIFIED") else "NOT VERIFIED"
+              for key in SEMANTICS_CONTROLS}
+    if any(value != "PASS" for value in states.values()):
+        raise SafeBenchmarkFailure({"stage": "semantics_probe", "issue": "failed_or_unverified", "controls": states})
 
 
 SEGMENT_FIELDS = {
@@ -332,9 +342,15 @@ def semantics_probe(connection, key: str) -> dict:
             raise AssertionError("Fixture second tab ID invalid")
         stage = "ready"
         end = time.monotonic() + 25
+        # A just-opened about:blank can already report readyState=complete.
+        # Require the exact inert fixture AND a laid-out scrollable document.
+        ready_js = ("location.href === 'http://127.0.0.1:18765/two' && "
+                    "document.readyState === 'complete' && "
+                    "document.documentElement.scrollHeight > window.innerHeight + 200")
         for attempt in range(100):
-            ready = request(f"sem-ready-{attempt}", "evaluate", {"tab_id": tab_b, "js": "document.readyState"})
-            if ready.get("status") == 200 and ready.get("result", {}).get("result") == "complete":
+            ready = request(f"sem-ready-{attempt}", "evaluate", {"tab_id": tab_b, "js": ready_js})
+            if ready.get("status") == 200 and ready.get("result", {}).get("result") is True:
+                report["fixture_ready_attempts"] = attempt + 1
                 break
             if time.monotonic() >= end:
                 raise AssertionError("Fixture tab did not finish loading")
@@ -345,6 +361,18 @@ def semantics_probe(connection, key: str) -> dict:
         scrolled = request("sem-scroll", "evaluate", {"tab_id": tab_b,
                            "js": "(function(){window.scrollTo(0,300);return window.scrollY})()"})
         before = scrolled.get("result", {}).get("result")
+        observations = 1
+        # Observe the one fixture scroll without sending it again; WebView can
+        # report its new scroll position only after the initiating JS returns.
+        for attempt in range(20):
+            valid = not isinstance(before, bool) and isinstance(before, (int, float)) and math.isfinite(before)
+            if scrolled.get("status") != 200 or (valid and before >= 100):
+                break
+            time.sleep(.1)
+            scrolled = request(f"sem-scroll-observe-{attempt}", "evaluate", {"tab_id": tab_b, "js": "window.scrollY"})
+            before = scrolled.get("result", {}).get("result")
+            observations += 1
+        report["initial_scroll_observations"] = observations
         report["initial_scroll_status"] = safe_response_failure(scrolled.get("status"), scrolled)["http_status"]
         if not isinstance(before, bool) and isinstance(before, (int, float)) and math.isfinite(before):
             report["initial_scroll_y"] = before
@@ -817,10 +845,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             partial_path.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
 
         save_partial()
-        if semantics.get("fixture_tab_cleanup") == "FAIL":
-            raise AssertionError("Fixture tab cleanup failed")
-        if any(semantics.get(key) == "FAIL" for key in ("same_tab_read_waits", "same_tab_write_waits", "full_page_scroll_restored")):
-            raise AssertionError("A snapshot ordering or scroll-restoration control failed")
+        require_semantics_verified(semantics)
         ui.wait_url("/one")
         idle_warmup = warmup(connection, ephemeral_hmac, "idle")
         idle, _, _ = run_burst(connection, ephemeral_hmac, "idle", FAST_OPS)

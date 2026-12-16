@@ -43,11 +43,13 @@ cryptography.
    heartbeat. Record the first command after force-stopping and restarting the
    Android app process, without clearing app data. The OS cache and heartbeat are
    already warm; this is not a cold OS boot.
-2. Run the two-tab/full-page semantics probe. It records observed same-tab read
-   and write ordering, cross-tab and global-health overlap, scroll restoration
-   and cleanup. An unobserved overlap is **NOT VERIFIED**, not PASS; an observed
-   ordering/restoration failure fails the check. Screencast per-frame behavior
-   has a JVM fake-engine test, not yet a real-device proof.
+2. Run the two-tab/full-page semantics probe. It first confirms the exact
+   scrollable fixture, then records observed same-tab read and write ordering,
+   cross-tab and global-health overlap, scroll restoration and cleanup. An
+   unobserved overlap is **NOT VERIFIED**, not PASS; a failed or unverified
+   required control fails the benchmark while preserving the partial report.
+   Screencast per-frame behavior has a JVM fake-engine test, not yet a
+   real-device proof.
 3. Exclude exactly five warm-ups, then send 30 fast health/tabs/evaluate/type/click
    commands without awaiting replies. Match replies by ID and report all 30.
 4. Exclude five more warm-ups and send a separate 30-command mixed burst: 24

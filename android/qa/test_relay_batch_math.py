@@ -153,7 +153,7 @@ class RelayBatchMathTest(unittest.TestCase):
                 result, timing = {}, {}
                 if ident == "sem-tabs": result = {"active": "a"}
                 elif ident == "sem-open": result = {"tab": {"id": "b"}}
-                elif ident.startswith("sem-ready-"): result = {"result": "complete"}
+                elif ident.startswith("sem-ready-"): result = {"result": True}
                 elif ident == "sem-scroll": result = {"result": 300}
                 elif ident == "sem-shot":
                     result = {"image_b64": "/9j/fixture"}
@@ -197,6 +197,48 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertEqual(rejected["probe_stage"], "capture_and_order")
         self.assertEqual(rejected["response_failures"]["sem-shot"]["reason"], "screenshot_interrupted")
         self.assertNotIn("private-detail", json.dumps(rejected))
+
+        class LoadingFixture(FakeConnection):
+            def __init__(self):
+                super().__init__(300)
+                self.ready_scripts = []
+                self.scroll_mutations = 0
+            def send(self, text):
+                msg = json.loads(text)
+                ident = msg["id"]
+                super().send(text)
+                reply = json.loads(self.items[-1])
+                if ident.startswith("sem-ready-"):
+                    self.ready_scripts.append(json.loads(msg["args"])["js"])
+                    # An initially ready about:blank must not pass the fixture check.
+                    reply["result"] = {"result": len(self.ready_scripts) > 1}
+                elif ident == "sem-scroll":
+                    self.scroll_mutations += 1
+                    reply["result"] = {"result": 0}
+                elif ident.startswith("sem-scroll-observe-"):
+                    reply["result"] = {"result": 300}
+                self.items[-1] = json.dumps(reply)
+        loading = LoadingFixture()
+        with patch.object(batch.time, "sleep"):
+            measured = batch.semantics_probe(loading, "nonsecret")
+        self.assertEqual(measured["fixture_ready_attempts"], 2)
+        self.assertTrue(all("location.href" in js and "scrollHeight" in js for js in loading.ready_scripts))
+        self.assertEqual(loading.scroll_mutations, 1)
+        self.assertEqual(measured["initial_scroll_observations"], 2)
+        self.assertEqual(measured["full_page_scroll_restored"], "PASS")
+        batch.require_semantics_verified(measured)
+
+    def test_unverified_or_failed_semantics_cannot_be_reported_as_green(self):
+        verified = {key: "PASS" for key in batch.SEMANTICS_CONTROLS}
+        batch.require_semantics_verified(verified)
+        for key in batch.SEMANTICS_CONTROLS:
+            for state in ("FAIL", "NOT VERIFIED", "private-value"):
+                candidate = dict(verified, **{key: state})
+                with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
+                    batch.require_semantics_verified(candidate)
+                self.assertNotIn("private-value", str(caught.exception))
+        with self.assertRaises(batch.SafeBenchmarkFailure):
+            batch.require_semantics_verified({})
 
     def test_barrier_credit_is_subtracted_only_once_and_must_fit_actual_wait(self):
         timing = self.timing_wire(a=1, b=2, queue=12, after=4)
