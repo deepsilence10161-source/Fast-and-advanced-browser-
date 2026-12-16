@@ -1,6 +1,7 @@
 package com.gfbrowser.net
 
 import com.gfbrowser.core.ApiError
+import com.gfbrowser.web.CapturePixelBudget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -346,6 +347,41 @@ class RelayLaneSchedulerTest {
             assertEquals("screenshot_cleanup_pending_not_started", rejected?.reason)
             assertEquals("other", withTimeout(3_000) { scheduler.submit(fast("b"), System.nanoTime()) { "other" }!!.result.await() })
         } finally { scheduler.close(); scope.cancel() }
+    }
+
+    @Test fun simulatedPixelBudgetFailureKeepsDirtyTabBarrierUntilRestored() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scheduler = RelayLaneScheduler<String>(scope)
+        val budget = CapturePixelBudget(100, 100)
+        val restoring = CompletableDeferred<Unit>()
+        val allowRestoration = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        try {
+            val capture = scheduler.submit(shot("a"), System.nanoTime()) { gate ->
+                gate.captureStarted(); gate.captureMutationStarted()
+                val frame = requireNotNull(budget.tryReserve(10, 10))
+                try {
+                    if (budget.tryReserve(1, 1) == null) {
+                        throw ApiError(503, "unavailable", "capture budget exceeded", "screenshot_memory_limit")
+                    }
+                    "unexpected"
+                } finally {
+                    restoring.complete(Unit)
+                    allowRestoration.await() // fake restoration; not an Android WebView
+                    gate.captureMutationRestored()
+                    frame.close()
+                }
+            }!!
+            withTimeout(2_000) { restoring.await() }
+            val read = scheduler.submit(fast("a"), System.nanoTime()) { reads.incrementAndGet(); "safe" }!!
+            assertNull(withTimeoutOrNull(150) { read.result.await() })
+            assertEquals(0, reads.get())
+            allowRestoration.complete(Unit)
+            val error = try { withTimeout(2_000) { capture.result.await() }; null } catch (e: ApiError) { e }
+            assertEquals("screenshot_memory_limit", error?.reason)
+            assertEquals("safe", withTimeout(2_000) { read.result.await() })
+            assertEquals(0L, budget.reservedPixels())
+        } finally { allowRestoration.complete(Unit); scheduler.close(); scope.cancel() }
     }
 
     @Test fun lateCaptureCannotStartScrollAfterItsBarrierWasReleased() = runBlocking {

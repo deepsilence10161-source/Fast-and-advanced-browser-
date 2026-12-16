@@ -65,7 +65,6 @@ import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Base64
@@ -1392,7 +1391,7 @@ class WebViewEngine(
     ): ByteArray {
         val tab = selectedTab()
         val contextEpoch = captureContextEpoch
-        val frames = ArrayList<Bitmap>()
+        val frames = ArrayList<CaptureBitmap>()
         // A navigation replaces window and drops this one-use marker; never
         // scroll or restore a different document after a capture was interrupted.
         val marker = if (fullPage) SnapshotScripts.jsonString("__gf_capture_" + UUID.randomUUID().toString().replace("-", "")) else null
@@ -1418,7 +1417,8 @@ class WebViewEngine(
                             throw ApiError.upstream("Invalid page dimensions for screenshot.")
                         }
                     }
-                    // Scale each viewport at PixelCopy time to bound full-page bitmap memory too.
+                    // Each PixelCopy destination holds a process-wide pixel reservation.
+                    // Full-page frames and the stitched output share that same budget.
                     frames += captureStableFrame { captureView(tab.webView, maxWidth, captureStarted, contextEpoch) }
                     if (fullPage && pageHeight > viewportHeight * 1.05) {
                         val steps = ((pageHeight / viewportHeight).toInt() + 1).coerceAtMost(12)
@@ -1467,7 +1467,7 @@ class WebViewEngine(
         } finally {
             if (scrolled && restoreCaptureScroll(tab.webView, originalX, originalY, requireNotNull(marker), contextEpoch)) captureMutationRestored()
             if (marker != null) clearCaptureMarker(tab.webView, marker)
-            frames.forEach { if (!it.isRecycled) it.recycle() }
+            frames.forEach { it.close() }
         }
     }
 
@@ -1489,12 +1489,12 @@ class WebViewEngine(
 
     /** Window PixelCopy captures the visible GPU-backed view, not hidden/background content. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private suspend fun captureView(view: WebView, maxWidth: Int? = null, onRequested: () -> Unit = {}, requiredContextEpoch: Long? = null): Bitmap {
+    private suspend fun captureView(view: WebView, maxWidth: Int? = null, onRequested: () -> Unit = {}, requiredContextEpoch: Long? = null): CaptureBitmap {
         require(maxWidth == null || maxWidth > 0)
         val targetContext = currentCoroutineContext()[TargetTab]
         val target = targetContext?.id
         val modeGeneration = targetContext?.modeGeneration ?: state.modeGeneration.get()
-        val deferred = CompletableDeferred<Bitmap>()
+        val deferred = CompletableDeferred<CaptureBitmap>()
         // Called only on the main thread, including the PixelCopy callback.
         fun allowed(): Boolean = tabs[activeTabId]?.webView === view &&
             (requiredContextEpoch == null || captureContextEpoch == requiredContextEpoch) &&
@@ -1513,72 +1513,92 @@ class WebViewEngine(
             val rect = Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
             val (targetWidth, targetHeight) = maxWidth?.let { CaptureDimensions.fit(view.width, view.height, it) }
                 ?: (view.width to view.height)
-            val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+            val frame = try { CaptureBitmap.allocate(targetWidth, targetHeight) }
+            catch (error: ApiError) {
+                deferred.completeExceptionally(error)
+                return@onMain
+            }
             try {
                 onRequested()
-                PixelCopy.request(window, rect, bitmap, { result ->
-                    val currentLocation = IntArray(2)
-                    view.getLocationInWindow(currentLocation)
-                    val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
-                        view.width == rect.width() && view.height == rect.height()
-                    val sameEpoch = epoch == captureEpoch
-                    val sameWindow = captureWindow?.get() === window
-                    val targetAllowed = allowed()
-                    val viewVisible = view.isShown && view.isAttachedToWindow
-                    if (result == PixelCopy.SUCCESS && sameEpoch && sameWindow && sameGeometry && targetAllowed && viewVisible) {
-                        // Cancellation can win between the callback and completion.
-                        if (!deferred.complete(bitmap)) bitmap.recycle()
-                    } else {
-                        bitmap.recycle()
-                        val error = when {
-                            canRetryMovedCapture(result == PixelCopy.SUCCESS, requiredContextEpoch != null, sameWindow,
-                                targetAllowed, viewVisible, sameGeometry, sameEpoch) -> CaptureFrameMoved()
-                            result == PixelCopy.SUCCESS -> ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
-                            else -> ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                PixelCopy.request(window, rect, frame.bitmap, { result ->
+                    try {
+                        val currentLocation = IntArray(2)
+                        view.getLocationInWindow(currentLocation)
+                        val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
+                            view.width == rect.width() && view.height == rect.height()
+                        val sameEpoch = epoch == captureEpoch
+                        val sameWindow = captureWindow?.get() === window
+                        val targetAllowed = allowed()
+                        val viewVisible = view.isShown && view.isAttachedToWindow
+                        if (result == PixelCopy.SUCCESS && sameEpoch && sameWindow && sameGeometry && targetAllowed && viewVisible) {
+                            // Cancellation can win between the callback and completion.
+                            if (!deferred.complete(frame)) frame.close()
+                        } else {
+                            frame.close()
+                            val error = when {
+                                canRetryMovedCapture(result == PixelCopy.SUCCESS, requiredContextEpoch != null, sameWindow,
+                                    targetAllowed, viewVisible, sameGeometry, sameEpoch) -> CaptureFrameMoved()
+                                result == PixelCopy.SUCCESS -> ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
+                                else -> ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                            }
+                            deferred.completeExceptionally(error)
                         }
-                        deferred.completeExceptionally(error)
+                    } catch (_: Exception) {
+                        frame.close()
+                        deferred.completeExceptionally(ApiError.upstream("PixelCopy could not finish the browser capture."))
                     }
                 }, main)
             } catch (_: Exception) {
-                bitmap.recycle()
+                frame.close()
                 deferred.completeExceptionally(ApiError.upstream("PixelCopy could not capture the browser view."))
             }
         }
         return try { withTimeout(5_000) { deferred.await() } }
         catch (error: Throwable) {
             // If completion beat cancellation but the awaiting caller never got
-            // the bitmap, reclaim it here. Otherwise the callback reclaims it.
+            // the frame, reclaim it here. Otherwise the callback retains its
+            // reservation until PixelCopy completes and reclaims it there.
             deferred.cancel()
             if (deferred.isCompleted && !deferred.isCancelled) {
-                runCatching { deferred.getCompleted() }.getOrNull()?.let { if (!it.isRecycled) it.recycle() }
+                runCatching { deferred.getCompleted() }.getOrNull()?.close()
             }
             throw error
         }
     }
 
-    private fun stitchAndEncode(frames: List<Bitmap>, quality: Int, maxWidth: Int): ByteArray {
-        val combined: Bitmap = if (frames.size == 1) frames[0] else {
-            val width = frames.maxOf { it.width }
-            val height = frames.sumOf { it.height }
-            val stitched = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(stitched)
-            var y = 0f
-            for (frame in frames) {
-                canvas.drawBitmap(frame, 0f, y, null)
-                y += frame.height
+    private fun stitchAndEncode(frames: List<CaptureBitmap>, quality: Int, maxWidth: Int): ByteArray {
+        require(frames.isNotEmpty() && maxWidth > 0)
+        // CaptureView already applies maxWidth; do not allocate an unbudgeted scale copy.
+        if (frames.any { it.bitmap.width > maxWidth }) throw captureMemoryLimitError()
+        var stitched: CaptureBitmap? = null
+        try {
+            val combined = if (frames.size == 1) frames[0] else {
+                val width = frames.maxOf { it.bitmap.width }
+                val height = frames.sumOf { it.bitmap.height.toLong() }
+                if (height > Int.MAX_VALUE) throw captureMemoryLimitError()
+                CaptureBitmap.allocate(width, height.toInt()).also { target ->
+                    stitched = target
+                    val canvas = Canvas(target.bitmap)
+                    var y = 0f
+                    for (frame in frames) {
+                        canvas.drawBitmap(frame.bitmap, 0f, y, null)
+                        y += frame.bitmap.height
+                    }
+                }
             }
-            stitched
+            val out = BoundedCaptureOutput(CaptureMemoryLimits.MAX_JPEG_BYTES)
+            val success = combined.bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
+            if (out.limitExceeded) throw captureOutputLimitError()
+            if (!success) throw ApiError.upstream("The screenshot could not be JPEG encoded.")
+            return out.toByteArray()
+        } catch (_: CaptureOutputTooLarge) {
+            throw captureOutputLimitError()
+        } catch (_: OutOfMemoryError) {
+            // The budget reduces risk but cannot reserve Android/system heap.
+            throw captureAllocationError()
+        } finally {
+            stitched?.close()
         }
-        val scaled = if (combined.width > maxWidth) {
-            val ratio = maxWidth.toDouble() / combined.width
-            Bitmap.createScaledBitmap(combined, maxWidth, (combined.height * ratio).toInt().coerceAtLeast(1), true)
-        } else combined
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(10, 100), out)
-        val bytes = out.toByteArray()
-        if (scaled !== combined) scaled.recycle()
-        if (combined !in frames) combined.recycle()
-        return bytes
     }
 
     override suspend fun screencastFrame(quality: Int, maxWidth: Int): ByteArray? =
@@ -1587,7 +1607,7 @@ class WebViewEngine(
     override suspend fun screencastFrameWithBarrier(
         quality: Int, maxWidth: Int, pixelsSecured: () -> Unit, captureStarted: () -> Unit,
     ): ByteArray? {
-        var bitmap: Bitmap? = null
+        var bitmap: CaptureBitmap? = null
         return try {
             val tab = selectedTab()
             val frame = captureView(tab.webView, maxWidth, captureStarted)
@@ -1599,7 +1619,7 @@ class WebViewEngine(
         } catch (_: Exception) {
             null // Frames are best-effort; do not fabricate one on capture failure.
         } finally {
-            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            bitmap?.close()
         }
     }
 

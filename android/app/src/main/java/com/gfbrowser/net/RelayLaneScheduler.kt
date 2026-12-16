@@ -128,8 +128,9 @@ internal class RelayTaskGate<T> internal constructor(
  * page capacity. GLOBAL operations use no page slot.
  *
  * A snapshot's ordering ends at pixels-secured, not after JPEG encoding. At
- * most two physical snapshot pipelines retain pixels through encoding, to bound
- * memory without holding the tab barrier. The caller must schedule each STREAM
+ * most two physical snapshot pipelines retain pixels through encoding without
+ * holding the tab barrier. A separate WebView pixel budget limits requested
+ * bitmap sizes; neither limit covers total process memory. The caller must schedule each STREAM
  * frame separately. An independent timeout
  * returns an error even if Android work does not cooperate. If a full-page scroll
  * is still dirty at release, the tab is quarantined until restoration is

@@ -38,7 +38,8 @@ SENSITIVE_VISIBLE = False  # On failure never dump a visible one-time token to d
 # IDs, bearer tokens, or exception messages in diagnostics.
 SAFE_REASONS = frozenset({
     "screenshot_interrupted", "screenshot_restore_failed", "screenshot_cleanup_pending_not_started",
-    "screenshot_timeout", "queue_full_not_started", "queue_stopping_not_started",
+    "screenshot_timeout", "screenshot_memory_limit", "screenshot_allocation_failed", "screenshot_output_limit",
+    "queue_full_not_started", "queue_stopping_not_started",
     "queue_expired_not_started", "queue_cancelled_not_started", "tab_change_pending_not_started",
     "result_unknown", "page_safety_unavailable", "paused_by_user", "manual_intervention",
     "forbidden", "not_found", "duplicate_command", "unauthorized", "rate_limited",

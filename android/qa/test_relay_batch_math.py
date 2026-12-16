@@ -302,6 +302,10 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertEqual(safe, {"http_status": 503, "reason": "screenshot_interrupted", "detail_category": "other"})
         classified = batch.safe_response_failure(503, {"reason": "screenshot_interrupted", "detail": "The visible browser changed during capture."})
         self.assertEqual(classified["detail_category"], "copy_context_changed_or_unsettled")
+        for reason in ("screenshot_memory_limit", "screenshot_allocation_failed", "screenshot_output_limit"):
+            diagnostic = batch.safe_response_failure(503, {"reason": reason, "detail": secret})
+            self.assertEqual(diagnostic["reason"], reason)
+            self.assertNotIn(secret, json.dumps(diagnostic))
         unknown = batch.safe_response_failure(secret, {"reason": secret, "detail": secret})
         self.assertEqual(unknown, {"http_status": "invalid", "reason": "other", "detail_category": "other"})
         with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
