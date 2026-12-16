@@ -1,0 +1,89 @@
+name: swiftra-certificate-metadata-only
+
+on:
+  push:
+    branches: ["verify/swiftra-cert"]
+
+permissions:
+  contents: read
+
+jobs:
+  public-certificate-inspection:
+    if: github.repository == 'deepsilence10161-source/Fast-and-advanced-browser-' && github.ref == 'refs/heads/verify/swiftra-cert'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Inspect authorized signer without exporting key or passwords
+        shell: bash
+        env:
+          SWIFTRA_KS_B64: ${{ secrets.SWIFTRA_KS_B64 }}
+          SWIFTRA_KS_PASS: ${{ secrets.SWIFTRA_KS_PASS }}
+        run: |
+          set -eu
+          umask 077
+          KEY_FILE="$RUNNER_TEMP/swiftra-certificate-check.ks"
+          JAVA_FILE="$RUNNER_TEMP/CertProbe.java"
+          trap 'rm -f "$KEY_FILE" "$JAVA_FILE"' EXIT
+          if [ -z "${SWIFTRA_KS_B64:-}" ]; then echo 'SWIFTRA_KS_B64=missing'; exit 1; fi
+          if [ -z "${SWIFTRA_KS_PASS:-}" ]; then echo 'SWIFTRA_KS_PASS=missing'; exit 1; fi
+          export KEY_FILE
+          python3 - <<'PY'
+          import base64, os, pathlib, sys
+          try:
+              data = ''.join(os.environ['SWIFTRA_KS_B64'].split())
+              raw = base64.b64decode(data, validate=True)
+              if not raw or len(raw) > 4_000_000: raise ValueError()
+              pathlib.Path(os.environ['KEY_FILE']).write_bytes(raw)
+          except Exception:
+              print('keystore_decode=FAILED (no content displayed)')
+              sys.exit(1)
+          PY
+          cat > "$JAVA_FILE" <<'JAVA'
+          import java.io.*;
+          import java.security.*;
+          import java.security.cert.Certificate;
+          import java.util.*;
+          public class CertProbe {
+            public static void main(String[] args) {
+              final String expected="683e16a7815311d2dbefbfede7396d1c1a43846f6cad49eb02c810b65ae0fce5";
+              char[] password=System.getenv("SWIFTRA_KS_PASS").toCharArray();
+              try {
+                KeyStore ks=null;
+                for (String type : new String[]{"PKCS12", "JKS"}) {
+                  try {
+                    KeyStore candidate=KeyStore.getInstance(type);
+                    try (InputStream in=new FileInputStream(System.getenv("KEY_FILE"))) { candidate.load(in,password); }
+                    ks=candidate; break;
+                  } catch (Exception ignored) { }
+                }
+                if (ks==null) { System.out.println("keystore_load=FAILED (type/password unavailable)"); System.exit(1); }
+                ArrayList<String> aliases=new ArrayList<>();
+                Enumeration<String> names=ks.aliases();
+                while(names.hasMoreElements()) {
+                  String alias=names.nextElement();
+                  if(ks.isKeyEntry(alias) && ks.getCertificate(alias)!=null) aliases.add(alias);
+                }
+                System.out.println("private_key_entries="+aliases.size());
+                for(int i=0;i<aliases.size();i++) {
+                  Certificate cert=ks.getCertificate(aliases.get(i));
+                  String fp=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+                  System.out.println("certificate_"+(i+1)+"_sha256="+fp);
+                  System.out.println("certificate_"+(i+1)+"_vs_drive="+(fp.equals(expected)?"MATCH":"MISMATCH"));
+                }
+                if(aliases.size()!=1) {
+                  System.out.println("signing_alias=missing_or_ambiguous_owner_selection_required");
+                  System.out.println("key_password=NOT_CHECKED");
+                  return;
+                }
+                System.out.println("signing_alias=unique_entry_resolved_without_disclosure");
+                boolean unlocked=false;
+                try { unlocked=ks.getKey(aliases.get(0),password) instanceof PrivateKey; } catch(Exception ignored) { }
+                System.out.println("key_unlock_with_authorized_store_password="+(unlocked?"AVAILABLE":"UNAVAILABLE_owner_key_password_required"));
+              } catch (Exception e) {
+                System.out.println("certificate_inspection=FAILED (no key contents displayed)");
+                System.exit(1);
+              } finally { Arrays.fill(password, '\0'); }
+            }
+          }
+          JAVA
+          java "$JAVA_FILE"
