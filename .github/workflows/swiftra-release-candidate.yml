@@ -1,7 +1,8 @@
 name: authorized-swiftra-release-candidate
 
-# Owner authorized SWIFTRA_KS_* for this candidate only. This workflow does not
-# install anything, use the legacy debug key, or claim upgrade compatibility.
+# Owner authorized SWIFTRA_KS_* for the completed candidate only. Subsequent
+# branch pushes must not automatically sign other commits; a future signing
+# decision requires explicit owner review. No installation is performed.
 on:
   push:
     branches: ["release/gf-live-p0"]
@@ -11,7 +12,8 @@ permissions:
 
 jobs:
   build-unsigned:
-    if: github.repository == 'deepsilence10161-source/Fast-and-advanced-browser-' && github.ref == 'refs/heads/release/gf-live-p0'
+    # This fixed historical SHA makes future branch pushes a no-op for signing.
+    if: github.repository == 'deepsilence10161-source/Fast-and-advanced-browser-' && github.ref == 'refs/heads/release/gf-live-p0' && github.sha == '093f7f74e74d17a4aa0e4b29f4b044d9273c72ae'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
