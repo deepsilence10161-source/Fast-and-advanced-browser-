@@ -34,6 +34,48 @@ MIXED_OPS = [op for i in range(6) for op in MIXED_FAST[i * 4:(i + 1) * 4] + ["sc
 WARMUPS = ["health", "tabs", "evaluate", "type", "click"]
 STAGES: list[dict] = []  # Fixed stage names and booleans only; never credentials.
 SENSITIVE_VISIBLE = False  # On failure never dump a visible one-time token to disk.
+# Fixed app-owned codes only: never persist arbitrary response text, page data,
+# IDs, bearer tokens, or exception messages in diagnostics.
+SAFE_REASONS = frozenset({
+    "screenshot_interrupted", "screenshot_restore_failed", "screenshot_cleanup_pending_not_started",
+    "screenshot_timeout", "queue_full_not_started", "queue_stopping_not_started",
+    "queue_expired_not_started", "queue_cancelled_not_started", "tab_change_pending_not_started",
+    "result_unknown", "page_safety_unavailable", "paused_by_user", "manual_intervention",
+    "forbidden", "not_found", "duplicate_command", "unauthorized", "rate_limited",
+})
+SAFE_DETAILS = {
+    "The browser must be visible for PixelCopy capture.": "browser_not_visible",
+    "The touch gesture is no longer active.": "touch_gesture_inactive",
+}
+
+
+def safe_response_failure(status, body) -> dict:
+    """Return bounded diagnostics without reflecting untrusted values."""
+    clean_status = status if type(status) is int and 100 <= status <= 599 else "invalid"
+    body = body if isinstance(body, dict) else {}
+    reason = body.get("reason")
+    if not isinstance(reason, str) or reason not in SAFE_REASONS:
+        reason = "unspecified" if reason is None else "other"
+    detail = body.get("detail")
+    category = SAFE_DETAILS.get(detail, "other") if isinstance(detail, str) else "none"
+    return {"http_status": clean_status, "reason": reason, "detail_category": category}
+
+
+class SafeBenchmarkFailure(AssertionError):
+    """Only fixed, explicitly sanitized fields may be passed to this exception."""
+    def __init__(self, diagnostic: dict):
+        self.diagnostic = diagnostic
+        super().__init__("Benchmark failure: " + json.dumps(diagnostic, sort_keys=True))
+
+
+def clear_previous_relay_results(directory: Path) -> None:
+    """A failed rerun must not leave a previous successful report in its folder."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json",
+                 "relay-failure.txt", "relay-failure-control.json", "relay-failure-hierarchy.xml"):
+        (directory / name).unlink(missing_ok=True)
+
+
 SEGMENT_FIELDS = {
     "receive_to_processing_ms": "received_to_processing_start_ms",
     "processing_to_accepted_ms": "processing_start_to_accepted_ms",
@@ -90,7 +132,7 @@ def recv_response(connection, pending: set[str], timeout: float = 30) -> dict:
 
 def check_response(response: dict, *, require_scheduler_fields: bool = True) -> dict[str, float]:
     if response.get("status") != 200:
-        raise AssertionError("A loopback relay operation was rejected (HTTP %s)" % response.get("status"))
+        raise SafeBenchmarkFailure({"stage": "relay_response", **safe_response_failure(response.get("status"), response)})
     timing = response.get("timing")
     if not isinstance(timing, dict) or timing.get("clock") != "monotonic_on_device":
         raise AssertionError("On-device timing fields were not returned")
@@ -232,6 +274,13 @@ def run_burst(connection, key: str, label: str, ops: list[str]) -> tuple[dict, i
         response = recv_response(connection, set(outstanding))
         received_at = time.perf_counter_ns()
         index, op, sent_at = outstanding.pop(response["id"])
+        if response.get("status") != 200:
+            raise SafeBenchmarkFailure({
+                "stage": label if label in {"idle", "mixed", "http-loaded"} else "other",
+                "index": index if type(index) is int and 0 <= index < 30 else "invalid",
+                "operation": op if op in {"health", "tabs", "evaluate", "type", "click", "screenshot"} else "other",
+                **safe_response_failure(response.get("status"), response),
+            })
         timing = check_response(response)
         validate_result(op, response)
         sample = {"index": index, "op": op, **timing}
@@ -507,7 +556,7 @@ class ScreenshotLoad:
         self.stop = threading.Event()
         self.ready = threading.Event()
         self.intervals: list[tuple[int, int]] = []
-        self.error: str | None = None
+        self.error: dict | None = None
         self.thread = threading.Thread(target=self.run, name="gf-screenshot-load", daemon=True)
 
     def run(self) -> None:
@@ -516,27 +565,38 @@ class ScreenshotLoad:
                 started = time.perf_counter_ns()
                 status, body = ui.post_profile(self.token, "screenshot", args_for("screenshot"))
                 finished = time.perf_counter_ns()
-                image = body.get("image_b64")
-                if status != 200 or not isinstance(image, str) or not image.startswith("/9j/"):
-                    raise AssertionError("Independent screenshot load failed")
+                if status != 200:
+                    self.error = {"issue": "request_rejected", **safe_response_failure(status, body)}
+                    return
+                image = body.get("image_b64") if isinstance(body, dict) else None
+                if not isinstance(image, str) or not image.startswith("/9j/"):
+                    self.error = {"issue": "invalid_jpeg"}
+                    return
                 self.intervals.append((started, finished))
                 self.ready.set()
                 # Never retain the image beyond this request.
                 del image, body
         except Exception as error:
-            self.error = type(error).__name__
+            name = type(error).__name__
+            safe_names = {"TimeoutError", "ConnectionError", "ConnectionResetError", "URLError", "HTTPError", "JSONDecodeError", "OSError"}
+            self.error = {"issue": "request_exception", "exception": name if name in safe_names else "other"}
+        finally:
             self.ready.set()
 
     def start(self) -> None:
         self.thread.start()
-        if not self.ready.wait(30) or self.error or not self.intervals:
-            raise AssertionError("Independent screenshot load did not start")
+        ready = self.ready.wait(30)
+        if not ready or self.error or not self.intervals:
+            raise SafeBenchmarkFailure({"stage": "independent_http_start", "ready": ready,
+                                        "request": self.error or {"issue": "no_successful_request"}})
 
     def finish(self, burst_start: int, burst_end: int) -> dict:
         self.stop.set()
         self.thread.join(30)
-        if self.thread.is_alive() or self.error:
-            raise AssertionError("Independent screenshot load did not finish cleanly")
+        alive = self.thread.is_alive()
+        if alive or self.error:
+            raise SafeBenchmarkFailure({"stage": "independent_http_finish", "thread_alive": alive,
+                                        "request": self.error or {"issue": "unfinished_request"}})
         overlap = [(a, b) for a, b in self.intervals if a < burst_end and b > burst_start]
         if not overlap:
             raise AssertionError("No screenshot HTTP request overlapped the burst")
@@ -655,6 +715,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
     global SENSITIVE_VISIBLE
     STAGES.clear()
     SENSITIVE_VISIBLE = False
+    clear_previous_relay_results(RESULTS)
     if not apk.is_file() or not cert.is_file() or not key_file.is_file():
         raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
     if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
@@ -731,6 +792,17 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             raise AssertionError("Scoped screenshot-load token did not survive process restart")
         time.sleep(1)
         semantics = semantics_probe(connection, ephemeral_hmac)
+        # Preserve valid early observations even if a later burst fails. These
+        # are explicitly partial, not proof that the workflow passed.
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        partial_path = RESULTS / "relay-batch-partial.json"
+        partial = {"complete": False, "scope": "isolated emulator loopback only; later checks may have failed",
+                   "cold_first_command": cold, "semantics_probe": semantics}
+
+        def save_partial() -> None:
+            partial_path.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
+
+        save_partial()
         if semantics.get("fixture_tab_cleanup") == "FAIL":
             raise AssertionError("Fixture tab cleanup failed")
         if any(semantics.get(key) == "FAIL" for key in ("same_tab_read_waits", "same_tab_write_waits", "full_page_scroll_restored")):
@@ -738,9 +810,13 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         ui.wait_url("/one")
         idle_warmup = warmup(connection, ephemeral_hmac, "idle")
         idle, _, _ = run_burst(connection, ephemeral_hmac, "idle", FAST_OPS)
+        partial["idle_warmups_excluded"], partial["idle_burst"] = idle_warmup, idle
+        save_partial()
 
         mixed_warmup = warmup(connection, ephemeral_hmac, "mixed")
         mixed, _, _ = run_burst(connection, ephemeral_hmac, "mixed", MIXED_OPS)
+        partial["mixed_warmups_excluded"], partial["mixed_burst"] = mixed_warmup, mixed
+        save_partial()
 
         # Preserve the independent HTTP-load control as a separate third burst.
         # Host overlap does not by itself prove PixelCopy execution overlap.
@@ -749,7 +825,12 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             load.start()
             loaded_warmup = warmup(connection, ephemeral_hmac, "http-loaded")
             loaded, burst_start, burst_end = run_burst(connection, ephemeral_hmac, "http-loaded", FAST_OPS)
+            # The burst itself may complete even if the independent load later fails.
+            partial["http_loaded_warmups_excluded"], partial["http_loaded_burst"] = loaded_warmup, loaded
+            save_partial()
             load_measurement = load.finish(burst_start, burst_end)
+            partial["independent_http_screenshot_load"] = load_measurement
+            save_partial()
         finally:
             load.stop.set()
             load.thread.join(30)
@@ -790,6 +871,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         }
         RESULTS.mkdir(parents=True, exist_ok=True)
         (RESULTS / "relay-batch.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        partial_path.unlink(missing_ok=True)
         print("PASS: cold and three 30-command bursts collected, five warmups excluded per burst; emulator only", flush=True)
         for label, sample in (("idle", idle), ("mixed", mixed), ("http-loaded", loaded)):
             print("MEASURE:", label, "fast accept<10 all=", sample["target_receive_to_accepted_all_below_10_ms"],
@@ -810,6 +892,8 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             control = {"stages": STAGES, "benchmark_app_fatal_count": len(crashes),
                        "benchmark_crashes": crashes,
                        "benchmark_process_alive": bool(ui.adb("shell", "pidof", PACKAGE, check=False).strip())}
+            if isinstance(error, SafeBenchmarkFailure):
+                control["diagnostic"] = error.diagnostic
             (RESULTS / "relay-failure-control.json").write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
         except Exception:
             pass

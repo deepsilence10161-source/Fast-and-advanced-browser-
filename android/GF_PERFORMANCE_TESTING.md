@@ -65,10 +65,13 @@ cryptography.
    sequential local WSS screenshot round trips. These are local controls, not
    real-relay screenshot E2E.
 
-The report is collected even when performance targets are missed. Report every
-miss, not just retries or selected samples. A functional test can be green while
-any performance target is false. Never substitute emulator numbers for phone or
-real-relay measurements.
+The report is collected even when performance targets are missed. If a later
+operation fails, `relay-batch-partial.json` preserves completed stages and is
+explicitly marked incomplete; fixed, allowlisted rejection categories are saved
+without response text or credentials. Partial observations do not make the
+workflow a pass. Report every miss, not just retries or selected samples. A
+functional test can be green while any performance target is false. Never
+substitute emulator numbers for phone or real-relay measurements.
 
 ## Compatibility and safety
 

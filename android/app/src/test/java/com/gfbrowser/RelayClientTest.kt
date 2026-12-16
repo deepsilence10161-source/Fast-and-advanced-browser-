@@ -8,9 +8,14 @@ import com.gfbrowser.core.HmacEnvelope
 import com.gfbrowser.net.RelayClient
 import com.gfbrowser.net.HttpApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import java.net.HttpURLConnection
@@ -300,6 +305,52 @@ class RelayClientTest {
                 assertTrue(replies.getValue("shot-3").getJSONObject("timing").getBoolean("screenshot_coalesced"))
             } finally { pixels.complete(Unit); encode.complete(Unit) }
         }
+    }
+
+    @Test fun nativePreviewSharesSnapshotBarrierAndCancellation() = runBlocking {
+        val captureBegan = CountDownLatch(1)
+        val pixels = CompletableDeferred<Unit>()
+        val encode = CompletableDeferred<Unit>()
+        val cancelledPreviewBegan = CountDownLatch(1)
+        val previewBegan = CountDownLatch(1)
+        val attempted = CountDownLatch(1)
+        val delegate = CoreLogicTest.FakeEngine()
+        val engine = object : EngineBridge by delegate {
+            override suspend fun screenshotJpegWithBarrier(quality: Int, maxWidth: Int, fullPage: Boolean,
+                pixelsSecured: () -> Unit, encodingNanos: (Long) -> Unit, captureStarted: () -> Unit,
+                captureMutationStarted: () -> Unit, captureMutationRestored: () -> Unit): ByteArray {
+                captureStarted(); captureBegan.countDown(); pixels.await(); pixelsSecured(); encode.await()
+                return byteArrayOf(1)
+            }
+        }
+        Fixture(engine).use { f ->
+            try {
+                f.send("preview-shot", "screenshot")
+                assertTrue(captureBegan.await(5, TimeUnit.SECONDS))
+                val cancelled = async(Dispatchers.Default) {
+                    attempted.countDown()
+                    f.layer.coordinator.scheduleFrame("main") { secured, started ->
+                        cancelledPreviewBegan.countDown(); started(); secured(); byteArrayOf(2)
+                    }
+                }
+                assertTrue(attempted.await(5, TimeUnit.SECONDS))
+                cancelled.cancelAndJoin()
+                val preview = async(Dispatchers.Default) {
+                    f.layer.coordinator.scheduleFrame("main") { secured, started ->
+                        started(); previewBegan.countDown(); secured(); byteArrayOf(3)
+                    }
+                }
+                assertFalse("Native preview crossed an unfinished snapshot", previewBegan.await(150, TimeUnit.MILLISECONDS))
+                pixels.complete(Unit)
+                assertTrue(previewBegan.await(5, TimeUnit.SECONDS))
+                assertArrayEquals(byteArrayOf(3), withTimeout(5_000) { preview.await() })
+                assertEquals("Cancelled preview must not start", 1L, cancelledPreviewBegan.count)
+                assertFalse("Preview must not wait for prior JPEG encoding", encode.isCompleted)
+                encode.complete(Unit)
+                assertEquals(200, f.response("preview-shot").getInt("status"))
+            } finally { pixels.complete(Unit); encode.complete(Unit) }
+        }
+        Unit
     }
 
     @Test fun independentExplicitTabReadCanRunDuringCaptureOnAnotherTab() {

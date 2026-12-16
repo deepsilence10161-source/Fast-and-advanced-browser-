@@ -1,8 +1,10 @@
 import hashlib
 import hmac
 import json
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch
 
 import emulator_relay_batch as batch
@@ -230,6 +232,50 @@ class RelayBatchMathTest(unittest.TestCase):
             self.assertTrue(batch.SENSITIVE_VISIBLE)
         finally:
             batch.SENSITIVE_VISIBLE = False
+
+    def test_rerun_clears_old_relay_results_but_preserves_ui_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json", "relay-failure.txt", "report.txt"):
+                (root / name).write_text("old", encoding="utf-8")
+            batch.clear_previous_relay_results(root)
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["report.txt"])
+
+    def test_response_diagnostics_allow_only_fixed_codes_and_no_private_text(self):
+        secret = "private-value-not-for-reporting"
+        safe = batch.safe_response_failure(503, {"reason": "screenshot_interrupted", "detail": secret})
+        self.assertEqual(safe, {"http_status": 503, "reason": "screenshot_interrupted", "detail_category": "other"})
+        unknown = batch.safe_response_failure(secret, {"reason": secret, "detail": secret})
+        self.assertEqual(unknown, {"http_status": "invalid", "reason": "other", "detail_category": "other"})
+        with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
+            batch.check_response({"status": 503, "reason": secret, "detail": secret})
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertNotIn(secret, json.dumps(caught.exception.diagnostic))
+
+    def test_mixed_burst_failure_records_only_safe_operation_and_reason(self):
+        class Connection:
+            def send(self, data):
+                pass
+        response = {"id": "mixed-batch-4", "status": 503,
+                    "reason": "screenshot_interrupted", "detail": "private-detail"}
+        with patch.object(batch, "recv_response", return_value=response):
+            with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
+                batch.run_burst(Connection(), "nonsecret-test-key", "mixed", batch.MIXED_OPS)
+        diagnostic = caught.exception.diagnostic
+        self.assertEqual((diagnostic["stage"], diagnostic["index"], diagnostic["operation"]), ("mixed", 4, "screenshot"))
+        self.assertEqual(diagnostic["reason"], "screenshot_interrupted")
+        self.assertNotIn("private-detail", json.dumps(diagnostic))
+
+    def test_screenshot_load_reports_a_safe_rejection_and_never_retains_response(self):
+        load = batch.ScreenshotLoad("private-token")
+        with patch.object(batch.ui, "post_profile", return_value=(503, {"reason": "screenshot_interrupted", "detail": "private-detail"})):
+            load.run()
+        self.assertEqual(load.error, {"issue": "request_rejected", "http_status": 503,
+                                      "reason": "screenshot_interrupted", "detail_category": "other"})
+        with patch.object(load.thread, "join"), patch.object(load.thread, "is_alive", return_value=False):
+            with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
+                load.finish(10, 20)
+        self.assertNotIn("private", json.dumps(caught.exception.diagnostic))
 
     def test_screenshot_load_requires_real_successful_host_interval_overlap(self):
         load = batch.ScreenshotLoad("synthetic-not-a-token")

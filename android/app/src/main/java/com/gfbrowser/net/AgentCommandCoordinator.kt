@@ -135,7 +135,8 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
         }
     }
 
-    private suspend fun scheduleFrame(tabId: String, capture: FrameCapture): ByteArray? {
+    /** Shared by agent streams and the native activity-panel preview. */
+    internal suspend fun scheduleFrame(tabId: String, capture: FrameCapture): ByteArray? {
         currentCoroutineContext().ensureActive()
         val key = "frame-${frameId.incrementAndGet()}"
         val ticket = synchronized(admissionLock) {

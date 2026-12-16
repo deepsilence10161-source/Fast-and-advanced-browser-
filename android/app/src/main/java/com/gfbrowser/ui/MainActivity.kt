@@ -58,8 +58,10 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -101,6 +103,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentFilter: String? = null
     private var currentTab: Int = 0
+    private var thumbnailJob: Job? = null
     private val browserUiObserver: () -> Unit = { syncBrowserChrome() }
     private val activityListener: (ActivityEvent) -> Unit = {
         handler.post {
@@ -440,6 +443,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTab(index: Int) {
+        // A preview requested for the old section must not run or appear later.
+        thumbnailJob?.cancel()
         app.engine.invalidateVisibleCapture()
         currentTab = index.coerceIn(0, 2)
         if (currentTab == 2) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -588,8 +593,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun captureLiveThumbnail() {
-        scope.launch {
-            val frame = runCatching { app.engine.screencastFrame(45, 240) }.getOrNull() ?: return@launch
+        if (thumbnailJob?.isActive == true) return
+        val tabId = app.engine.activeTabIdSnapshot()
+        val modeGeneration = app.state.modeGeneration.get()
+        thumbnailJob = scope.launch {
+            // The native preview must obey the same tab barrier and two-pipeline
+            // memory bound as relay/HTTP frames, including stop cancellation.
+            val frame = try {
+                app.layer.coordinator.scheduleFrame(tabId) { secured, started ->
+                    if (!app.state.gfMode || app.state.paused || app.state.modeGeneration.get() != modeGeneration) null
+                    else app.engine.screencastFrameWithBarrier(45, 240, secured, started)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } ?: return@launch
+            if (currentTab != 1 || !app.state.gfMode || app.state.paused ||
+                app.state.modeGeneration.get() != modeGeneration || app.engine.activeTabIdSnapshot() != tabId) return@launch
             val bitmap = BitmapFactory.decodeByteArray(frame, 0, frame.size) ?: return@launch
             livePlaceholder.visibility = View.GONE
             val image = ImageView(this@MainActivity).apply {
