@@ -58,6 +58,14 @@ interface EngineBridge {
     /** Element box in CSS pixels: x, y, width, height, or null. */
     suspend fun elementBox(selector: String): Map<String, Double>?
 
+    /** Re-check the selected point immediately before human touch; fail closed if unsupported. */
+    suspend fun validateHumanClickTarget(selector: String, x: Double, y: Double) {
+        throw ApiError(501, "not_implemented", "This engine cannot verify a click target.", "target_validation_unsupported")
+    }
+
+    /** A comparable, bounded description of scroll offsets; null means unavailable. */
+    suspend fun scrollObservation(): String? = null
+
     suspend fun viewport(): Map<String, Double>
     suspend fun currentUrl(): String
     suspend fun currentTitle(): String

@@ -5,7 +5,7 @@ class ApiError(
     val status: Int,
     val error: String,
     val detail: String,
-    val reason: String? = null,
+    val reason: String? = error,
     val retryAfterSeconds: Int? = null,
 ) : Exception(detail) {
     fun toJsonObject(): String {

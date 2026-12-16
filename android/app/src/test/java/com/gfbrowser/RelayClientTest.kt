@@ -494,6 +494,54 @@ class RelayClientTest {
         }
     }
 
+    @Test fun liveScreencastDeliversEachFrameBeforeTheFinalResponse() {
+        val secondFrameStarted = CountDownLatch(1)
+        val releaseSecond = CompletableDeferred<Unit>()
+        val frameCount = AtomicInteger()
+        val delegate = CoreLogicTest.FakeEngine()
+        val engine = object : EngineBridge by delegate {
+            override suspend fun screencastFrameWithBarrier(quality: Int, maxWidth: Int, pixelsSecured: () -> Unit, captureStarted: () -> Unit): ByteArray? {
+                assertEquals(65, quality)
+                assertEquals(720, maxWidth)
+                captureStarted()
+                if (frameCount.incrementAndGet() == 2) { secondFrameStarted.countDown(); releaseSecond.await() }
+                pixelsSecured()
+                return byteArrayOf(1, 2, 3)
+            }
+        }
+        Fixture(engine).use { f ->
+            try {
+                f.send("live", "screencast", JSONObject().put("stream", true).put("durationMs", 1000).put("fps", 5))
+                val first = f.messages.poll(5, TimeUnit.SECONDS) ?: error("No live frame")
+                assertEquals("screencast_frame", first.getString("type"))
+                assertEquals("live", first.getString("id"))
+                assertEquals(1, first.getInt("sequence"))
+                assertEquals("AQID", first.getString("data_b64"))
+                assertTrue(secondFrameStarted.await(5, TimeUnit.SECONDS))
+                // The second capture is held open: the first frame has already arrived,
+                // the final response cannot yet exist, and global work remains usable.
+                f.send("live-health", "health")
+                assertEquals(200, f.response("live-health").getInt("status"))
+                assertFalse(releaseSecond.isCompleted)
+                releaseSecond.complete(Unit)
+                var frames = 1
+                var finalResponse: JSONObject? = null
+                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+                while (finalResponse == null && System.nanoTime() < end) {
+                    val msg = f.messages.poll(2, TimeUnit.SECONDS) ?: continue
+                    if (msg.optString("id") != "live") continue
+                    if (msg.optString("type") == "screencast_frame") frames++
+                    if (msg.optString("type") == "response") finalResponse = msg
+                }
+                val response = finalResponse ?: error("Live final response missing")
+                assertEquals(200, response.getInt("status"))
+                assertTrue(frames >= 2)
+                assertEquals(frames, response.getJSONObject("result").getInt("frame_count"))
+                assertFalse(response.getJSONObject("result").has("frames"))
+            } finally { releaseSecond.complete(Unit) }
+        }
+    }
+
     @Test fun hungCaptureReturnsOperationTimeoutAndUnblocksSameTab() {
         val captureBegan = CountDownLatch(1)
         val delegate = CoreLogicTest.FakeEngine()

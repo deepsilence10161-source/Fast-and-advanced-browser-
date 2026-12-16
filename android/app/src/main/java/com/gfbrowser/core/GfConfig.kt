@@ -12,6 +12,9 @@ data class GfConfig(
     val evalTimeoutMs: Long = 10_000,
     val fileChunkMaxBytes: Int = 1024 * 1024,
     val screencastMaxFrames: Int = 240,
+    // A live stream is bounded in time/frames; a client may start a fresh one.
+    val liveStreamMaxFrames: Int = 1800,
+    val liveStreamMaxDurationMs: Int = 300_000,
     val screenshotDefaultQuality: Int = 75,
     val screenshotDefaultMaxWidth: Int = 720,
     val mediaDownloadMaxBytes: Long = 52_428_800,

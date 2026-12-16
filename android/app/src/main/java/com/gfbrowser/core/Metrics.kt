@@ -14,6 +14,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
     private val relaySchedulerQueueSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayBarrierSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayAdjustedDispatchSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayPredecessorSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayExcludingPredecessorSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayPickupSamples = LinkedHashMap<String, ArrayDeque<Double>>()
+    private val relayMainHopSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val relayExecutionSamples = LinkedHashMap<String, ArrayDeque<Double>>()
     private val egressByEndpoint = LinkedHashMap<String, Long>()
     private val callsByEndpoint = LinkedHashMap<String, Long>()
@@ -50,6 +54,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
         add(relaySchedulerQueueSamples, sample.schedulerQueueWaitMs)
         add(relayBarrierSamples, sample.snapshotBarrierWaitMs)
         add(relayAdjustedDispatchSamples, sample.dispatchExcludingBarrierMs)
+        sample.predecessorWaitMs?.takeIf { it >= 0 && it.isFinite() }?.let { add(relayPredecessorSamples, it) }
+        sample.dispatchExcludingPredecessorMs?.takeIf { it >= 0 && it.isFinite() }?.let { add(relayExcludingPredecessorSamples, it) }
+        sample.dequeueToPickupMs?.takeIf { it >= 0 && it.isFinite() }?.let { add(relayPickupSamples, it) }
+        sample.firstMainHopQueueMs?.takeIf { it >= 0 && it.isFinite() }?.let { add(relayMainHopSamples, it) }
         add(relayExecutionSamples, sample.executionMs)
     }
 
@@ -74,6 +82,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
         relaySchedulerQueueSamples.clear()
         relayBarrierSamples.clear()
         relayAdjustedDispatchSamples.clear()
+        relayPredecessorSamples.clear()
+        relayExcludingPredecessorSamples.clear()
+        relayPickupSamples.clear()
+        relayMainHopSamples.clear()
         relayExecutionSamples.clear()
         egressByEndpoint.clear()
         callsByEndpoint.clear()
@@ -93,7 +105,9 @@ class MetricsTracker(private val capacity: Int = 2000) {
                 relayAcceptSamples.mapValues { it.value.toList() }, relayWaitSamples.mapValues { it.value.toList() },
                 relayQueueSamples.mapValues { it.value.toList() }, relayPostDequeueSamples.mapValues { it.value.toList() },
                 relaySchedulerQueueSamples.mapValues { it.value.toList() }, relayBarrierSamples.mapValues { it.value.toList() },
-                relayAdjustedDispatchSamples.mapValues { it.value.toList() }, relayExecutionSamples.mapValues { it.value.toList() })
+                relayAdjustedDispatchSamples.mapValues { it.value.toList() }, relayExecutionSamples.mapValues { it.value.toList() },
+                relayPredecessorSamples.mapValues { it.value.toList() }, relayExcludingPredecessorSamples.mapValues { it.value.toList() },
+                relayPickupSamples.mapValues { it.value.toList() }, relayMainHopSamples.mapValues { it.value.toList() })
         }
         val latency = LinkedHashMap<String, Any?>()
         for ((endpoint, samples) in copy.latency) {
@@ -116,7 +130,7 @@ class MetricsTracker(private val capacity: Int = 2000) {
             "top_endpoints" to top.map { linkedMapOf("endpoint" to it.key, "bytes" to it.value) },
             "latency" to latency,
             "relay_timing" to linkedMapOf(
-                "definition" to "actual receive-to-operation-start includes all waits; adjusted dispatch subtracts only measured snapshot-barrier overlap; execution separate",
+                "definition" to "receive is the complete-message callback; raw dispatch includes all waits. Predecessor adjustment covers registered dependencies only while enqueued. Mixed/burst samples are diagnostic, not an idle single-command SLA.",
                 "dispatch" to summarize(copy.relayDispatch),
                 "dispatch_excluding_snapshot_barrier" to summarize(copy.relayAdjustedDispatch),
                 "receive_to_accepted" to summarize(copy.relayAccept),
@@ -125,6 +139,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
                 "dequeue_to_start" to summarize(copy.relayPostDequeue),
                 "scheduler_queue_wait" to summarize(copy.relaySchedulerQueue),
                 "snapshot_barrier_wait" to summarize(copy.relayBarrier),
+                "predecessor_wait" to summarize(copy.relayPredecessor),
+                "dispatch_excluding_predecessor_all_workloads" to summarize(copy.relayExcludingPredecessor),
+                "dequeue_to_worker_pickup" to summarize(copy.relayPickup),
+                "first_main_hop_queue" to summarize(copy.relayMainHop),
                 "execution" to summarize(copy.relayExecution),
             ),
         )
@@ -145,6 +163,10 @@ class MetricsTracker(private val capacity: Int = 2000) {
         val relayBarrier: Map<String, List<Double>>,
         val relayAdjustedDispatch: Map<String, List<Double>>,
         val relayExecution: Map<String, List<Double>>,
+        val relayPredecessor: Map<String, List<Double>>,
+        val relayExcludingPredecessor: Map<String, List<Double>>,
+        val relayPickup: Map<String, List<Double>>,
+        val relayMainHop: Map<String, List<Double>>,
     )
 
     private fun summarize(samples: Map<String, List<Double>>): Map<String, Any?> = samples.mapValues { (_, values) ->
@@ -162,7 +184,7 @@ class MetricsTracker(private val capacity: Int = 2000) {
         private val profilePaths = setOf(
             "/health", "/tabs", "/goto", "/back", "/forward", "/reload", "/stop", "/click", "/type",
             "/scroll", "/keyboard", "/select", "/check", "/hover", "/human/click", "/human/type",
-            "/human/scroll", "/screenshot", "/snapshot", "/console", "/errors", "/dialogs", "/evaluate",
+            "/human/scroll", "/screenshot", "/snapshot", "/snapshot_delta", "/console", "/errors", "/dialogs", "/evaluate",
             "/network", "/media", "/media/download", "/screencast", "/downloads", "/file/push", "/file/pull",
             "/intervention", "/clear-intervention", "/activity/note", "/upload",
         )

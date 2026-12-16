@@ -48,6 +48,8 @@ internal class RelayCaptureGroup<T>(val key: String) {
 
 internal class RelayOrdering<T>(val capture: RelayCaptureGroup<T>?) {
     val released = CompletableDeferred<Unit>()
+    // Observation only; scheduling decisions still use released above.
+    @Volatile var releasedAtNs: Long? = null
 }
 
 internal class RelayTaskEntry<T>(
@@ -73,6 +75,8 @@ internal class RelayTaskEntry<T>(
     var directBarrierWaitNs = 0L // guarded by scheduler lock
     @Volatile var dequeuedAtNs = 0L
     @Volatile var workerReadyAtNs = 0L
+    @Volatile var enqueuedAtNs = 0L
+    @Volatile var workerPickupAtNs = 0L
     @Volatile var job: Job? = null
 }
 
@@ -91,7 +95,19 @@ internal class RelayTaskGate<T> internal constructor(
 ) {
     val dequeuedAtNs: Long get() = entry.dequeuedAtNs
     val workerReadyAtNs: Long get() = entry.workerReadyAtNs
+    val enqueuedAtNs: Long get() = entry.enqueuedAtNs
+    val workerPickupAtNs: Long get() = entry.workerPickupAtNs
     val coalesced: Boolean get() = entry.follower
+
+    /** Only dependencies registered on this task; does not infer hidden earlier waits. */
+    fun predecessorReadyAtNs(): Long? {
+        var ready = entry.enqueuedAtNs
+        for (predecessor in entry.prior) {
+            val released = predecessor.releasedAtNs ?: return null // incomplete attribution is not zero
+            ready = max(ready, released)
+        }
+        return ready
+    }
 
     suspend fun sharedResult(): T {
         check(entry.follower) { "Only a coalesced screenshot may await a shared result" }
@@ -248,6 +264,7 @@ internal class RelayLaneScheduler<T>(
                 it.lastAccountedNs = max(acceptedAtNs, registeredAt)
                 live.add(it)
                 if (spec.lane == RelayLane.FAST) fast.addLast(it) else slow.addLast(it)
+                it.enqueuedAtNs = clock()
             }
         }
         wake.trySend(Unit)
@@ -318,6 +335,7 @@ internal class RelayLaneScheduler<T>(
     }
 
     private suspend fun execute(entry: RelayTaskEntry<T>) {
+        entry.workerPickupAtNs = clock()
         val gate = RelayTaskGate(this, entry)
         var watchdog: ScheduledFuture<*>? = null
         try {
@@ -402,7 +420,10 @@ internal class RelayLaneScheduler<T>(
         if (entry.holdsPageSlot) { pageSlots--; entry.holdsPageSlot = false }
         if (entry.holdsSlowSlot) { slowSlots--; entry.holdsSlowSlot = false }
         if (entry.holdsControl) { controlActive = false; entry.holdsControl = false }
-        entry.ordering?.released?.complete(Unit)
+        entry.ordering?.let { ordering ->
+            ordering.releasedAtNs = now
+            ordering.released.complete(Unit)
+        }
         if (entry.spec.kind == RelayWorkKind.CONTROL && controlTail === entry.ordering) controlTail = null
         val tabId = entry.spec.tabId ?: return
         val state = tabs[tabId] ?: return

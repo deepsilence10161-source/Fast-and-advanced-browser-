@@ -31,6 +31,30 @@ class RelayLaneSchedulerTest {
         RelayWorkSpec(RelayLane.SLOW, RelayWorkKind.SNAPSHOT, tab, options)
     private val global = RelayWorkSpec(RelayLane.FAST, RelayWorkKind.GLOBAL)
 
+    @Test fun registeredPredecessorWaitIsObservedWithoutChangingFifo() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val clock = AtomicLong(1_000_000_000L)
+        val scheduler = RelayLaneScheduler<Long>(scope, clock = clock::get)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val first = scheduler.submit(fast("a"), clock.get()) {
+                entered.complete(Unit); release.await(); 1L
+            }!!
+            withTimeout(2_000) { entered.await() }
+            clock.set(1_010_000_000L)
+            val second = scheduler.submit(fast("a"), clock.get()) { gate ->
+                val ready = gate.predecessorReadyAtNs() ?: error("missing predecessor timestamp")
+                ready - gate.enqueuedAtNs
+            }!!
+            assertFalse(second.result.isCompleted)
+            clock.set(1_040_000_000L)
+            release.complete(Unit)
+            assertEquals(1L, withTimeout(2_000) { first.result.await() })
+            assertEquals(30_000_000L, withTimeout(2_000) { second.result.await() })
+        } finally { release.complete(Unit); scheduler.close(); scope.cancel() }
+    }
+
     @Test fun sameTabReadsAndWritesWaitForPixelsButNotEncoding() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val scheduler = RelayLaneScheduler<String>(scope)

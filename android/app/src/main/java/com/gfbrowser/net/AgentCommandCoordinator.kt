@@ -6,6 +6,7 @@ import com.gfbrowser.core.AuthPrincipal
 import com.gfbrowser.core.CommandLayer
 import com.gfbrowser.core.FrameCapture
 import com.gfbrowser.core.Json
+import com.gfbrowser.core.LiveFrameSink
 import com.gfbrowser.core.RelayOperationTrace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +65,7 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
         body: JSONObject?,
         principal: AuthPrincipal?,
         relayTiming: RelayAdmissionTiming? = null,
+        liveFrameSink: LiveFrameSink? = null,
     ): CoordinatedCommand {
         val path = rawPath.trimEnd('/').ifEmpty { "/" }
         layer.validateAdmission(path, principal)
@@ -111,6 +113,7 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
                     RelayOperationTrace(timing.receivedAtNs, timing.processingAtNs, acceptedAtNs,
                         gate.dequeuedAtNs, timing.receivedOnMain, timing.processingOnMain).also {
                         it.recordSchedulerWait(gate.workerReadyAtNs, gate::barrierWaitNanos)
+                        it.recordSchedulerBreakdown(gate.enqueuedAtNs, gate.predecessorReadyAtNs(), gate.workerPickupAtNs)
                         if (gate.coalesced) it.markCoalesced()
                         traceRef.set(it)
                     }
@@ -118,7 +121,12 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
                 val elapsed = ((System.nanoTime() - acceptedAtNs) / 1_000_000L).coerceAtLeast(0L)
                 val remaining = 30_000L - elapsed
                 if (remaining <= 0L) throw notStarted("queue_expired_not_started")
-                val duration = if (relative == "/evaluate") minOf(remaining, 10_000L) else remaining
+                val duration = when {
+                    relative == "/evaluate" -> minOf(remaining, 10_000L)
+                    relative == "/screencast" && Json.bool(body, "stream", false) ->
+                        Json.int(body, "durationMs", 30_000).coerceIn(100, layer.config.liveStreamMaxDurationMs).toLong() + 10_000L
+                    else -> remaining
+                }
                 val hooks = AgentExecutionHooks(
                     pixelsSecured = if (kind == RelayWorkKind.SNAPSHOT && !gate.coalesced) gate::pixelsSecured else null,
                     captureStarted = if (kind == RelayWorkKind.SNAPSHOT && !gate.coalesced) gate::captureStarted else null,
@@ -128,6 +136,7 @@ internal class AgentCommandCoordinator(private val layer: CommandLayer) {
                     scheduleFrame = if (kind == RelayWorkKind.STREAM) ({ capture ->
                         scheduleFrame(requireNotNull(tabId), capture)
                     }) else null,
+                    liveFrameSink = if (kind == RelayWorkKind.STREAM) liveFrameSink else null,
                 )
                 withTimeout(duration) { layer.dispatchCoordinated(method, path, query, body, principal, trace, tabId, hooks) }
             } ?: throw notStarted("queue_full_not_started")

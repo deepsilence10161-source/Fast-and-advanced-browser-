@@ -40,6 +40,7 @@ import com.gfbrowser.core.RateLimiter
 import com.gfbrowser.core.PrivateNetworkRoutes
 import com.gfbrowser.core.TabBudget
 import com.gfbrowser.core.ApiError
+import com.gfbrowser.core.RelayTraceContext
 import com.gfbrowser.core.EngineBridge
 import com.gfbrowser.core.FileRefPolicy
 import com.gfbrowser.core.GfConfig
@@ -237,7 +238,10 @@ class WebViewEngine(
         if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post(block)
     }
 
-    private suspend fun <T> onMainResult(block: () -> T): T = withContext(Dispatchers.Main) { block() }
+    private suspend fun <T> onMainResult(block: () -> T): T {
+        val hop = currentCoroutineContext()[RelayTraceContext]?.trace?.beginMainHop()
+        return withContext(Dispatchers.Main) { hop?.entered(); block() }
+    }
 
     fun attachContainer(frame: FrameLayout) {
         check(Looper.myLooper() == Looper.getMainLooper())
@@ -746,7 +750,9 @@ class WebViewEngine(
         try {
             return withTimeout(config.evalTimeoutMs) {
                 val deferred = CompletableDeferred<String?>()
+                val hop = currentCoroutineContext()[RelayTraceContext]?.trace?.beginMainHop()
                 onMain {
+                    hop?.entered()
                     if (!deferred.isActive) return@onMain
                     when {
                         captureGuard != null && (captureContextEpoch != captureGuard || tabs[activeTabId]?.webView !== webView ||
@@ -930,11 +936,17 @@ class WebViewEngine(
         val focusScript = """
             (function () {
               ${credentialDetectorJs}
-              var el = document.querySelector(${SnapshotScripts.jsonString(selector)});
+              var el;
+              try { el = document.querySelector(${SnapshotScripts.jsonString(selector)}); } catch (e) { return 'selector-invalid'; }
               if (!el) return 'missing';
               if (gfIsCredential(document.activeElement) || gfIsCredential(el)) return 'credential';
+              if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+              if (!el.isContentEditable && (!('value' in el) || /^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/i.test(el.type || ''))) return 'unsupported-target';
               el.scrollIntoView({ block: 'center' });
+              var r = el.getBoundingClientRect(), style = getComputedStyle(el);
+              if (!r.width || !r.height || style.visibility === 'hidden' || style.display === 'none') return 'not-visible';
               el.focus();
+              if (document.activeElement !== el && !(el.isContentEditable && el.contains(document.activeElement))) return 'focus-failed';
               if (${clear}) {
                 // Do not overwrite textContent: rich editors such as ProseMirror
                 // own their DOM and must observe the browser's editing command.
@@ -953,41 +965,49 @@ class WebViewEngine(
             })()
         """.trimIndent()
         when (decodeJsResult(evalAgentInput(tab.webView, focusScript))) {
-            "missing" -> throw ApiError.notFound("Element not found: $selector")
+            "missing" -> throw ApiError.notFound("The target element was not found.", "target_not_found")
+            "selector-invalid" -> throw ApiError(400, "bad_request", "The selector is invalid.", "selector_invalid")
             "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
+            "disabled" -> throw ApiError(409, "conflict", "The target is disabled or read-only.", "target_disabled")
+            "not-visible" -> throw ApiError(409, "conflict", "The target is not visible.", "target_not_interactable")
+            "focus-failed" -> throw ApiError(409, "conflict", "The target could not be focused.", "target_focus_failed")
             "ok" -> Unit
-            "unsupported-target" -> throw ApiError.badRequest("The target is not an editable field.")
-            "clear-failed" -> throw ApiError.upstream("The browser could not clear the target through its editing command.")
-            else -> throw ApiError.upstream("Could not verify the target input field.")
+            "unsupported-target" -> throw ApiError(400, "bad_request", "The target is not an editable field.", "target_not_editable")
+            "clear-failed" -> throw ApiError(502, "upstream_error", "The target could not be cleared.", "input_clear_failed")
+            else -> throw ApiError(502, "upstream_error", "Could not verify the target input field.", "target_inspection_failed")
         }
         if (clear) kotlinx.coroutines.delay(20) // allow editor mutation observers to reconcile
         if (perKeyDelayMs <= 0) {
-            insertTextChecked(tab.webView, text)
+            insertTextChecked(tab.webView, selector, text)
             return
         }
         for (codePoint in text.codePoints().toArray()) {
-            insertTextChecked(tab.webView, String(Character.toChars(codePoint)))
+            insertTextChecked(tab.webView, selector, String(Character.toChars(codePoint)))
             kotlinx.coroutines.delay(perKeyDelayMs)
         }
     }
 
-    private suspend fun insertTextChecked(webView: WebView, value: String) {
-        when (decodeJsResult(evalAgentInput(webView, insertScript(value)))) {
+    private suspend fun insertTextChecked(webView: WebView, selector: String, value: String) {
+        when (decodeJsResult(evalAgentInput(webView, insertScript(selector, value)))) {
             "credential" -> throw ApiError.forbidden("Credential field focused or targeted.", "credential_field_focused")
+            "focus-lost" -> throw ApiError(409, "conflict", "The target lost focus; input stopped.", "target_focus_lost")
+            "disabled" -> throw ApiError(409, "conflict", "The target became disabled; input stopped.", "target_disabled")
             "ok" -> Unit
-            else -> throw ApiError.upstream("The target input was no longer available.")
+            else -> throw ApiError(502, "upstream_error", "The target input was no longer available.", "input_insert_failed")
         }
     }
 
-    private fun insertScript(value: String): String = """
+    private fun insertScript(selector: String, value: String): String = """
         (function (ch) {
           ${credentialDetectorJs}
-          var el = document.activeElement || document.querySelector('input, textarea');
-          if (!el) return 'no-target';
-          if (gfIsCredential(el)) return 'credential';
+          var el;
+          try { el = document.querySelector(${SnapshotScripts.jsonString(selector)}); } catch (e) { return 'focus-lost'; }
+          if (!el || (document.activeElement !== el && !(el.isContentEditable && el.contains(document.activeElement)))) return 'focus-lost';
+          if (el.disabled || el.readOnly || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+          if (gfIsCredential(el) || gfIsCredential(document.activeElement)) return 'credential';
           var inserted = false;
           try {
-            if (document.activeElement === el) { inserted = document.execCommand('insertText', false, ch); }
+            if (document.activeElement === el || (el.isContentEditable && el.contains(document.activeElement))) { inserted = document.execCommand('insertText', false, ch); }
           } catch (e) { inserted = false; }
           if (!inserted && el.isContentEditable) return 'insert-failed';
           if (!inserted) {
@@ -1318,15 +1338,47 @@ class WebViewEngine(
     }
 
     override suspend fun elementBox(selector: String): Map<String, Double>? {
-        val raw = evalRaw(selectedTab().webView, SnapshotScripts.locate(selector))
-        if (raw == null || raw == "null") return null
-        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrNull() ?: return null
+        val raw = evalAgentInput(selectedTab().webView, SnapshotScripts.locate(selector))
+        if (raw == null || raw == "null") throw ApiError(502, "upstream_error", "Could not inspect the target element.", "target_inspection_failed")
+        val json = runCatching { JSONObject(decodeJsResult(raw)?.toString() ?: "{}") }.getOrNull()
+            ?: throw ApiError(502, "upstream_error", "Could not inspect the target element.", "target_inspection_failed")
+        when (json.optString("error", "")) {
+            "selector_invalid" -> throw ApiError(400, "bad_request", "The selector is invalid.", "selector_invalid")
+            "target_not_found" -> return null
+            "target_disabled" -> throw ApiError(409, "conflict", "The target is disabled.", "target_disabled")
+            "target_not_interactable" -> throw ApiError(409, "conflict", "The target is not interactable.", "target_not_interactable")
+        }
         return linkedMapOf(
-            "x" to json.optDouble("x", 0.0),
-            "y" to json.optDouble("y", 0.0),
-            "width" to json.optDouble("width", 0.0),
-            "height" to json.optDouble("height", 0.0),
+            "x" to json.optDouble("x", Double.NaN), "y" to json.optDouble("y", Double.NaN),
+            "width" to json.optDouble("width", Double.NaN), "height" to json.optDouble("height", Double.NaN),
         )
+    }
+
+    override suspend fun validateHumanClickTarget(selector: String, x: Double, y: Double) {
+        val result = decodeJsResult(evalAgentInput(selectedTab().webView, SnapshotScripts.verifyClick(selector, x, y)))
+        if (result == "ok") return
+        val reason = when (result) {
+            "selector_invalid", "target_not_found", "target_disabled", "target_not_interactable", "target_moved", "target_obscured" -> result.toString()
+            else -> "target_inspection_failed"
+        }
+        val status = when (reason) { "selector_invalid" -> 400; "target_not_found" -> 404; "target_inspection_failed" -> 502; else -> 409 }
+        val error = when (status) { 400 -> "bad_request"; 404 -> "not_found"; 502 -> "upstream_error"; else -> "conflict" }
+        throw ApiError(status, error, "The click target could not be verified.", reason)
+    }
+
+    override suspend fun scrollObservation(): String? {
+        val script = """
+            (function () {
+              var out = [[Math.round(window.scrollX), Math.round(window.scrollY)]], all = document.querySelectorAll('*');
+              for (var i = 0; i < all.length && i < 1000 && out.length < 101; i++) {
+                var e = all[i];
+                if (e.scrollHeight > e.clientHeight + 1 || e.scrollWidth > e.clientWidth + 1)
+                  out.push([i, Math.round(e.scrollLeft), Math.round(e.scrollTop)]);
+              }
+              return JSON.stringify(out);
+            })()
+        """.trimIndent()
+        return decodeJsResult(evalRaw(selectedTab().webView, script))?.toString()
     }
 
     override suspend fun viewport(): Map<String, Double> {

@@ -14,6 +14,7 @@ import hmac
 import http.server
 import json
 import math
+import os
 import queue
 import re
 import secrets
@@ -77,7 +78,7 @@ class SafeBenchmarkFailure(AssertionError):
 def clear_previous_relay_results(directory: Path) -> None:
     """A failed rerun must not leave a previous successful report in its folder."""
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json",
+    for name in ("relay-batch.json", "relay-batch-partial.json", "relay-bootstrap.json", "p0-live.json", "p0-live-partial.json",
                  "relay-failure.txt", "relay-failure-control.json", "relay-failure-hierarchy.xml"):
         (directory / name).unlink(missing_ok=True)
 
@@ -219,6 +220,8 @@ def burst_summary(samples: list[dict], elapsed_ms: float, ops: list[str]) -> dic
     barriers = [s["snapshot_barrier_wait_ms"] for s in fast]
     return {"sample_count": 30, "fast_count": len(fast), "screenshot_count": len(shots),
             "batch_total_ms": round(elapsed_ms, 3),
+            "p0_throughput_target_30_commands_below_1000_ms": elapsed_ms < 1000,
+            "legacy_dispatch_targets_note": "diagnostic only; superseded by P0 sequential idle-tab SLA",
             "target_raw_dispatch_p95_below_40_ms": raw_p95 < 40,
             "target_all_raw_dispatch_below_60_ms": all(s["dispatch_ms"] < 60 for s in fast),
             "raw_dispatch_at_or_above_60_count": sum(s["dispatch_ms"] >= 60 for s in fast),
@@ -753,6 +756,26 @@ def bootstrap_startup_test(accepted, tls, key: str) -> None:
         ui.adb("reverse", "--remove", "tcp:18998", check=False)
 
 
+def require_disposable_ci_emulator(apk: Path) -> None:
+    """Reject phones, other APK IDs and debuggable APKs before any installation."""
+    if os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise AssertionError('Installation requires a disposable GitHub Actions emulator')
+    devices = [line.split() for line in ui.adb('devices').splitlines()[1:] if line.strip()]
+    if len(devices) != 1 or len(devices[0]) != 2 or not devices[0][0].startswith('emulator-') or devices[0][1] != 'device':
+        raise AssertionError('Exactly one running emulator and no other ADB device are required')
+    if ui.adb('shell', 'getprop', 'ro.kernel.qemu').strip() != '1':
+        raise AssertionError('Refusing a non-emulator device')
+    sdk = Path(os.environ.get('ANDROID_HOME', ''))
+    tools = sdk / 'build-tools' / '36.0.0'
+    badging = ui.command(str(tools / 'aapt'), 'dump', 'badging', str(apk), timeout=30)
+    lines = badging.splitlines()
+    if not lines or not lines[0].startswith("package: name='com.gfbrowser.cibench' "):
+        raise AssertionError('APK must have the isolated benchmark application ID')
+    if any(line.strip().startswith('application-debuggable') for line in lines):
+        raise AssertionError('Refusing a debuggable APK')
+    ui.command(str(tools / 'apksigner'), 'verify', str(apk), timeout=30)
+
+
 def run(apk: Path, cert: Path, key_file: Path) -> None:
     from websockets.sync.server import serve
     global SENSITIVE_VISIBLE
@@ -761,6 +784,9 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
     clear_previous_relay_results(RESULTS)
     if not apk.is_file() or not cert.is_file() or not key_file.is_file():
         raise AssertionError("CI benchmark APK or one-run TLS fixture is missing")
+    require_disposable_ci_emulator(apk)
+    # Never write UI hierarchy to emulator storage, even during setup/failure.
+    ui.hierarchy = memory_hierarchy
     if ui.adb("shell", "getprop", "ro.build.type").strip() != "user":
         raise AssertionError("Benchmark requires the same Android user emulator class")
     ui.PACKAGE = PACKAGE
@@ -834,6 +860,14 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
         if ui.protected_status(read_token) != 200:
             raise AssertionError("Scoped screenshot-load token did not survive process restart")
         time.sleep(1)
+        # Collect P0 single-command, screenshot and incremental-frame evidence
+        # before later independent fixture/bootstrap checks can fail.
+        from p0_live_probe import run_p0
+        p0_partial = RESULTS / "p0-live-partial.json"
+        p0 = run_p0(connection, ephemeral_hmac, envelope=envelope, recv_response=recv_response,
+                    check_response=check_response, validate_result=validate_result, stats=stats, output=p0_partial)
+        p0_partial.replace(RESULTS / "p0-live.json")
+        print("PASS: P0 functional measurements collected; performance targets are reported separately", flush=True)
         semantics = semantics_probe(connection, ephemeral_hmac)
         # Preserve valid early observations even if a later burst fails. These
         # are explicitly partial, not proof that the workflow passed.
@@ -901,6 +935,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             "spike_definition": "fast raw/adjusted lists and a separate all-command raw list include every corresponding dispatch >=40 ms or receive-to-accepted >=10 ms; largest measured segment is not a proven root cause",
             "batch_definition": "each burst sends 30 frames without awaiting replies; idle and independent-HTTP-loaded have 30 fast, mixed has 24 fast and 6 screenshots; responses may be out of order",
             "cold_first_command": cold,
+            "p0_sequential_and_live_measurements": p0,
             "semantics_probe": semantics,
             "idle_warmups_excluded": idle_warmup, "idle_burst": idle,
             "mixed_warmups_excluded": mixed_warmup, "mixed_burst": mixed,
@@ -937,12 +972,7 @@ def run(apk: Path, cert: Path, key_file: Path) -> None:
             (RESULTS / "relay-failure-control.json").write_text(json.dumps(control, indent=2) + "\n", encoding="utf-8")
         except Exception:
             pass
-        if not SENSITIVE_VISIBLE:
-            try:
-                tree = sanitized_hierarchy(ui.hierarchy())
-                (RESULTS / "relay-failure-hierarchy.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
-            except Exception:
-                pass
+        # Do not save any UI hierarchy on failure: a one-time token or key may be visible.
         raise
     finally:
         finished.set()

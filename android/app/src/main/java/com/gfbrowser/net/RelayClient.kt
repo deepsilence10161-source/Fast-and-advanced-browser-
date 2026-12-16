@@ -9,6 +9,8 @@ import com.gfbrowser.core.Json
 import com.gfbrowser.core.RelayUrlPolicy
 import com.gfbrowser.core.OriginPolicy
 import com.gfbrowser.core.RelayOperationTrace
+import com.gfbrowser.core.LiveFrame
+import com.gfbrowser.core.LiveFrameDelivery
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -334,7 +336,9 @@ class RelayClient(
                             stopping = true
                         } else {
                             accepted = layer.coordinator.submit(method, path, emptyMap(), args, relayPrincipal,
-                                RelayAdmissionTiming(receivedAtNs, processingAtNs, receivedOnMain, processingOnMain))
+                                RelayAdmissionTiming(receivedAtNs, processingAtNs, receivedOnMain, processingOnMain),
+                                liveFrameSink = if (method == "POST" && path == "${layer.config.endpointProfiles}/screencast" &&
+                                    Json.bool(args, "stream", false)) ({ frame -> sendLiveFrame(webSocket, id, frame, endpoint) }) else null)
                             activeCommands[id] = ActiveRelayCommand(webSocket, requireNotNull(accepted))
                         }
                     } catch (error: ApiError) {
@@ -412,10 +416,14 @@ class RelayClient(
     }
 
     private companion object {
+        // Keep this well below OkHttp's 16 MiB close-on-overflow threshold.
+        const val LIVE_QUEUE_BYTES = 2 * 1024 * 1024L
+        const val LIVE_MAX_JPEG_BYTES = 1_000_000
         private val SHORTHANDS = mapOf(
             "health" to "GET /health",
             "tabs" to "GET /v1/profiles/default/tabs",
             "snapshot" to "GET /v1/profiles/default/snapshot",
+            "snapshot_delta" to "POST /v1/profiles/default/snapshot_delta",
             "media" to "GET /v1/profiles/default/media",
             "screenshot" to "POST /v1/profiles/default/screenshot",
             "goto" to "POST /v1/profiles/default/goto",
@@ -432,6 +440,26 @@ class RelayClient(
             "evaluate" to "POST /v1/profiles/default/evaluate",
             "screencast" to "POST /v1/profiles/default/screencast",
         )
+    }
+
+    private fun sendLiveFrame(webSocket: WebSocket, id: String, frame: LiveFrame, endpoint: String): LiveFrameDelivery {
+        if (frame.jpeg.size > LIVE_MAX_JPEG_BYTES) return LiveFrameDelivery.DROPPED
+        val payload = Json.obj("type" to "screencast_frame", "id" to id, "sequence" to frame.sequence,
+            "elapsed_ms" to frame.elapsedMs, "capture_to_encoded_ms" to frame.captureToEncodedMs,
+            "capture_process_offset_ms" to frame.captureProcessOffsetMs,
+            "mime" to "image/jpeg", "bytes" to frame.jpeg.size,
+            "data_b64" to java.util.Base64.getEncoder().encodeToString(frame.jpeg)).toString()
+        val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+        val delivery = synchronized(socketLock) {
+            when {
+                !scope.isActive || !connected.get() || socket !== webSocket || !layer.state.gfMode -> LiveFrameDelivery.DISCONNECTED
+                payloadBytes.toLong() + webSocket.queueSize() > LIVE_QUEUE_BYTES -> LiveFrameDelivery.DROPPED
+                !runCatching { webSocket.send(payload) }.getOrDefault(false) -> LiveFrameDelivery.DISCONNECTED
+                else -> LiveFrameDelivery.SENT
+            }
+        }
+        if (delivery == LiveFrameDelivery.SENT) layer.metrics.recordEgress(endpoint, payloadBytes.toLong())
+        return delivery
     }
 
     private fun sendMeasured(webSocket: WebSocket, payload: String, endpoint: String) {

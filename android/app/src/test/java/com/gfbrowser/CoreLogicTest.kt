@@ -206,6 +206,7 @@ class CoreLogicTest {
         override suspend fun touchCancel(x: Double, y: Double) { touches += "cancel" }
         override suspend fun wheelAt(x: Double, y: Double, dy: Double) {}
         override suspend fun elementBox(selector: String): Map<String, Double>? = mapOf("x" to 10.0, "y" to 20.0, "width" to 100.0, "height" to 40.0)
+        override suspend fun validateHumanClickTarget(selector: String, x: Double, y: Double) = Unit
         override suspend fun viewport(): Map<String, Double> = mapOf("width" to 390.0, "height" to 800.0, "dpr" to 2.0)
         override suspend fun currentUrl(): String = lastUrl
         override suspend fun currentTitle(): String = "Fake"
@@ -399,7 +400,8 @@ class CoreLogicTest {
         layer.dispatch("POST", "/v1/profiles/default/click", emptyMap(), JSONObject().put("selector", "[data-private='$marker']"), master)
         layer.dispatch("POST", "/v1/profiles/default/type", emptyMap(), JSONObject().put("selector", "#$marker").put("text", marker), master)
         layer.dispatch("POST", "/v1/profiles/default/keyboard", emptyMap(), JSONObject().put("key", marker), master)
-        layer.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(), JSONObject().put("kind", marker), master)
+        val invalidScroll = runCatching { layer.dispatch("POST", "/v1/profiles/default/human/scroll", emptyMap(), JSONObject().put("kind", marker), master) }.exceptionOrNull() as ApiError
+        assertEquals("scroll_kind_invalid", invalidScroll.reason)
         runCatching { layer.dispatch("GET", "/unknown/$marker", emptyMap(), null, master) }
         assertTrue(rows.any { it.contains("https://example.org") })
         assertFalse(rows.toString().contains(marker))

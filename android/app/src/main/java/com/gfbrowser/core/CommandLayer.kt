@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Side-channel events (Kartoot Panel feed, activity notes). */
 interface ActivitySink {
@@ -24,6 +25,10 @@ object NullActivitySink : ActivitySink {
 
 internal typealias FrameCapture = suspend (pixelsSecured: () -> Unit, captureStarted: () -> Unit) -> ByteArray?
 internal typealias FrameScheduler = suspend (capture: FrameCapture) -> ByteArray?
+internal data class LiveFrame(val sequence: Int, val elapsedMs: Long, val captureToEncodedMs: Double?,
+                              val captureProcessOffsetMs: Double?, val jpeg: ByteArray)
+internal enum class LiveFrameDelivery { SENT, DROPPED, DISCONNECTED }
+internal typealias LiveFrameSink = (LiveFrame) -> LiveFrameDelivery
 internal data class AgentExecutionHooks(
     val pixelsSecured: (() -> Unit)? = null,
     val captureStarted: (() -> Unit)? = null,
@@ -32,6 +37,7 @@ internal data class AgentExecutionHooks(
     val jpegEncodingNanos: ((Long) -> Unit)? = null,
     val sharedSnapshot: (suspend () -> Map<String, Any?>)? = null,
     val scheduleFrame: FrameScheduler? = null,
+    val liveFrameSink: LiveFrameSink? = null,
 )
 
 data class AuthPrincipal(
@@ -62,6 +68,10 @@ class CommandLayer(
     private val commandLog = ArrayDeque<String>()
     // A single WebView touch stream cannot safely interleave multiple gestures.
     private val gestureMutex = Mutex()
+    // One live producer at a time avoids multiplying PixelCopy and JPEG buffers.
+    private val liveStreamActive = AtomicBoolean(false)
+    private data class SnapshotSafety(val id: String, val metadata: Map<String, Any?>)
+    private val snapshotSafety = LinkedHashMap<String, SnapshotSafety>()
     val workTracker = AgentWorkTracker()
     private val coordinatorLazy = lazy { AgentCommandCoordinator(this) }
     internal val coordinator: AgentCommandCoordinator get() = coordinatorLazy.value
@@ -91,7 +101,10 @@ class CommandLayer(
     internal suspend fun dispatchCoordinated(
         method: String, rawPath: String, query: Map<String, String>, body: JSONObject?,
         principal: AuthPrincipal?, trace: RelayOperationTrace?, tabId: String?, hooks: AgentExecutionHooks,
-    ): Map<String, Any?> = withTarget(tabId) { dispatchImpl(method, rawPath, query, body, principal, trace, hooks) }
+    ): Map<String, Any?> = withTarget(tabId) {
+        if (trace == null) dispatchImpl(method, rawPath, query, body, principal, null, hooks)
+        else withContext(RelayTraceContext(trace)) { dispatchImpl(method, rawPath, query, body, principal, trace, hooks) }
+    }
 
     private suspend fun targetIsActive(): Boolean {
         val target = currentCoroutineContext()[CommandTarget]?.id ?: return true
@@ -196,7 +209,7 @@ class CommandLayer(
 
     private fun isReadOnlyEndpoint(endpoint: String): Boolean {
         return endpoint in setOf(
-            "tabs_get", "snapshot", "console", "errors", "dialogs", "media", "downloads",
+            "tabs_get", "snapshot", "snapshot_delta", "console", "errors", "dialogs", "media", "downloads",
             "screenshot", "metrics", "access_list", "network",
         )
     }
@@ -286,7 +299,8 @@ class CommandLayer(
                 authorize(principal, "screenshot")
                 measuredOperation(trace) { hooks.sharedSnapshot.invoke() }
             } else screenshot(body, principal, trace, hooks)
-            rest == "/snapshot" && method == "GET" -> snapshot(principal, query)
+            rest == "/snapshot" && method == "GET" -> snapshot(principal, query, body)
+            rest == "/snapshot_delta" && method == "POST" -> snapshotDelta(principal, body)
             rest == "/console" && method == "GET" -> mapOf("entries" to state.consoleLog.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/errors" && method == "GET" -> mapOf("entries" to state.errors.takeLast(query["limit"]?.toIntOrNull() ?: 200))
             rest == "/dialogs" && method == "GET" -> mapOf("entries" to state.dialogs.takeLast(query["limit"]?.toIntOrNull() ?: 100))
@@ -491,14 +505,14 @@ class CommandLayer(
 
     private suspend fun humanType(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
         requireClean(principal, "human_type")
-        val selector = Json.str(body, "selector") ?: throw ApiError.badRequest("selector is required")
+        val selector = Json.str(body, "selector") ?: throw ApiError(400, "bad_request", "selector is required.", "target_required")
         val text = Json.str(body, "text") ?: ""
         val seed = if (Json.exists(body, "seed")) Json.long(body, "seed", 0L) else null
         val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
         val delay = Json.long(body, "perKeyDelayMs", -1L).let { if (it >= 0) it.toDouble() else humanizer.keyDelayMs() }
         engine.typeText(selector, text, delay.toLong(), Json.bool(body, "clear", true))
         activity.publish(ActivityKinds.INPUT, "GF typed ${text.length} chars (humanized)")
-        return Responses.ok(linkedMapOf("humanized" to true, "delay_ms" to delay.toLong()))
+        return Responses.ok(linkedMapOf("humanized" to true, "delay_ms" to delay.toLong(), "verification" to "input_dispatched"))
     }
 
     private suspend fun humanClick(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
@@ -518,6 +532,9 @@ class CommandLayer(
             sleeper(humanizer.moveDelayMs())
         }
         checkMode()
+        // The page may have changed during the humanized movement delay.
+        if (selector != null) engine.validateHumanClickTarget(selector, targetX, targetY)
+        checkMode()
         engine.touchDown(targetX, targetY)
         var pointerDown = true
         try {
@@ -529,20 +546,34 @@ class CommandLayer(
             if (pointerDown) withContext(NonCancellable) { runCatching { engine.touchCancel(targetX, targetY) } }
         }
         activity.publish(ActivityKinds.INPUT, "GF clicked (humanized)")
-        return Responses.ok(linkedMapOf("humanized" to true, "steps" to steps))
+        return Responses.ok(linkedMapOf("humanized" to true, "steps" to steps,
+            "verification" to if (selector != null) "hit_test_before_touch" else "coordinates_only"))
     }
 
     private suspend fun clickTargets(body: JSONObject?, humanizer: Humanizer, selector: String?): Pair<Double, Double> {
-        if (selector != null) {
+        val point = if (selector != null) {
             val box = engine.elementBox(selector)
-                ?: throw ApiError.notFound("Element not found for selector: $selector")
-            val point = humanizer.clickPoint(box["x"] ?: 0.0, box["y"] ?: 0.0, box["width"] ?: 0.0, box["height"] ?: 0.0)
-            return point.x to point.y
+                ?: throw ApiError.notFound("The target element was not found.", "target_not_found")
+            val x = box["x"] ?: Double.NaN
+            val y = box["y"] ?: Double.NaN
+            val width = box["width"] ?: Double.NaN
+            val height = box["height"] ?: Double.NaN
+            if (!listOf(x, y, width, height).all { it.isFinite() } || width <= 0.0 || height <= 0.0)
+                throw ApiError(409, "conflict", "The target has no usable visible box.", "target_not_interactable")
+            humanizer.clickPoint(x, y, width, height)
+        } else {
+            val x = Json.double(body, "x", Double.NaN)
+            val y = Json.double(body, "y", Double.NaN)
+            if (!x.isFinite() || !y.isFinite()) throw ApiError(400, "bad_request", "selector or finite x/y is required.", "target_required")
+            Point(x, y)
         }
-        val x = Json.double(body, "x", Double.NaN)
-        val y = Json.double(body, "y", Double.NaN)
-        if (x.isNaN() || y.isNaN()) throw ApiError.badRequest("selector or x/y is required")
-        return x to y
+        val viewport = engine.viewport()
+        val width = viewport["width"] ?: Double.NaN
+        val height = viewport["height"] ?: Double.NaN
+        if (!width.isFinite() || !height.isFinite() || width <= 0 || height <= 0 ||
+            point.x < 0 || point.y < 0 || point.x >= width || point.y >= height)
+            throw ApiError(409, "conflict", "The click point is outside the viewport.", "target_outside_viewport")
+        return point.x to point.y
     }
 
     private suspend fun scroll(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
@@ -557,7 +588,10 @@ class CommandLayer(
     private suspend fun humanScroll(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
         requireClean(principal, "human_scroll")
         val kind = Json.str(body, "kind", "reel") ?: "reel"
+        if (kind !in setOf("reel", "wheel")) throw ApiError(400, "bad_request", "kind must be reel or wheel.", "scroll_kind_invalid")
         val direction = Json.int(body, "direction", 1)
+        if (direction != -1 && direction != 1) throw ApiError(400, "bad_request", "direction must be -1 or 1.", "scroll_direction_invalid")
+        val beforeScroll = engine.scrollObservation()
         val seed = if (Json.exists(body, "seed")) Json.long(body, "seed", 0L) else null
         val humanizer = if (seed != null) Humanizer(config, seed) else this.humanizer
         val viewport = engine.viewport()
@@ -594,8 +628,12 @@ class CommandLayer(
             }
         }
         if (plan.dwellMs > 0) sleeper(plan.dwellMs)
+        val afterScroll = engine.scrollObservation()
+        if (beforeScroll != null && afterScroll != null && beforeScroll == afterScroll)
+            throw ApiError(409, "conflict", "No scroll offset change was observed; the page may be at a boundary.", "scroll_no_movement")
         activity.publish(ActivityKinds.INPUT, if (kind == "reel") "GF swiped (humanized reel)" else "GF scrolled (humanized wheel)")
-        return linkedMapOf("humanized" to true, "kind" to kind, "steps" to plan.steps, "total_dy" to plan.totalDy, "dwell_ms" to plan.dwellMs)
+        return linkedMapOf("humanized" to true, "kind" to kind, "steps" to plan.steps, "total_dy" to plan.totalDy,
+            "dwell_ms" to plan.dwellMs, "verification" to if (beforeScroll != null && afterScroll != null) "scroll_state_changed" else "gesture_dispatched_unverified")
     }
 
     private suspend fun keyboard(body: JSONObject?, principal: AuthPrincipal?): Map<String, Any?> {
@@ -661,23 +699,68 @@ class CommandLayer(
         )
     }
 
-    private suspend fun snapshot(principal: AuthPrincipal?, query: Map<String, String>): Map<String, Any?> {
+    private suspend fun snapshot(principal: AuthPrincipal?, query: Map<String, String>, body: JSONObject?): Map<String, Any?> {
         authorize(principal, "snapshot")
-        val limit = (query["max_nodes"] ?: query["maxNodes"])?.toIntOrNull()?.coerceIn(1, 5000) ?: 2000
-        val raw = engine.evaluate(SnapshotScripts.snapshot(limit)) ?: "{}"
-        val parsed = runCatching { JSONObject(raw.toString()) }.getOrElse { JSONObject() }
-        val result: MutableMap<String, Any?> = Responses.from(parsed).toMutableMap()
+        val limit = ((query["max_nodes"] ?: query["maxNodes"])?.toIntOrNull()
+            ?: Json.int(body, "max_nodes", Json.int(body, "maxNodes", 2000))).coerceIn(1, 5000)
+        val parsed = parseSnapshot(engine.evaluate(SnapshotScripts.snapshot(limit)))
+        val safety = snapshotSafetyMetadata()
+        for ((key, value) in safety) Json.put(parsed, key, value)
+        val id = parsed.optString("snapshot_id", "")
+        if (id.isNotEmpty()) rememberSnapshotSafety(snapshotTab(), id, safety)
+        return Responses.from(parsed)
+    }
+
+    private suspend fun snapshotDelta(principal: AuthPrincipal?, body: JSONObject?): Map<String, Any?> {
+        authorize(principal, "snapshot_delta")
+        val base = Json.str(body, "base_snapshot_id")
+            ?: throw ApiError(400, "bad_request", "base_snapshot_id is required.", "snapshot_base_required")
+        if (base.length > 256) throw ApiError(400, "bad_request", "base_snapshot_id is too long.", "snapshot_base_invalid")
+        val limit = Json.int(body, "max_nodes", Json.int(body, "maxNodes", 2000)).coerceIn(1, 5000)
+        val parsed = parseSnapshot(engine.evaluate(SnapshotScripts.snapshotDelta(limit, base)))
+        val id = parsed.optString("snapshot_id", "")
+        if (id.isEmpty() || !parsed.has("reset")) throw ApiError(502, "upstream_error", "The page returned an invalid snapshot delta.", "snapshot_unavailable")
+        val tab = snapshotTab()
+        val safety = snapshotSafetyMetadata()
+        if (parsed.optBoolean("reset", false)) {
+            val full = parsed.optJSONObject("snapshot") ?: throw ApiError(502, "upstream_error", "The snapshot reset was incomplete.", "snapshot_unavailable")
+            for ((key, value) in safety) Json.put(full, key, value)
+        } else {
+            val changes = parsed.optJSONObject("metadata_changes") ?: JSONObject().also { parsed.put("metadata_changes", it) }
+            val previous = synchronized(snapshotSafety) { snapshotSafety[tab] }
+            // Safety metadata comes from the engine, not from untrusted page JS.
+            for ((key, value) in safety) {
+                if (previous?.id != base || previous.metadata[key] != value) Json.put(changes, key, value)
+            }
+        }
+        rememberSnapshotSafety(tab, id, safety)
+        return Responses.from(parsed)
+    }
+
+    private fun parseSnapshot(raw: Any?): JSONObject {
+        val parsed = runCatching { JSONObject(raw?.toString() ?: "") }.getOrNull()
+            ?: throw ApiError(502, "upstream_error", "The page returned an invalid snapshot.", "snapshot_unavailable")
+        if (parsed.has("snapshot_error")) throw ApiError(503, "unavailable", "Snapshot state is unavailable in this page.", "snapshot_unavailable")
+        return parsed
+    }
+
+    private suspend fun snapshotTab(): String = currentCoroutineContext()[CommandTarget]?.id ?: engine.activeTabIdSnapshot()
+
+    private fun rememberSnapshotSafety(tab: String, id: String, metadata: Map<String, Any?>) = synchronized(snapshotSafety) {
+        snapshotSafety.remove(tab)
+        snapshotSafety[tab] = SnapshotSafety(id, metadata)
+        while (snapshotSafety.size > 16) snapshotSafety.remove(snapshotSafety.keys.first())
+    }
+
+    private suspend fun snapshotSafetyMetadata(): Map<String, Any?> {
         val url = engine.currentUrl()
         val title = engine.currentTitle()
         val verdict = Intervention.detect(url, title, engine.pageText())
         val visibleGuard = targetIsActive() && state.intervention
-        result["url"] = url
-        result["title"] = title
-        result["intervention"] = linkedMapOf(
+        return linkedMapOf("url" to url, "title" to title, "intervention" to linkedMapOf(
             "required" to (verdict.required || visibleGuard),
             "markers" to (verdict.markers + if (visibleGuard) state.interventionMarkers else emptyList()).distinct(),
-        )
-        return result
+        ))
     }
 
     private suspend fun evaluate(body: JSONObject?, principal: AuthPrincipal?, trace: RelayOperationTrace?): Map<String, Any?> {
@@ -733,6 +816,7 @@ class CommandLayer(
 
     private suspend fun screencast(body: JSONObject?, principal: AuthPrincipal?, hooks: AgentExecutionHooks?): Map<String, Any?> {
         authorize(principal, "screencast")
+        if (Json.bool(body, "stream", false)) return liveScreencast(body, hooks)
         val durationMs = Json.int(body, "durationMs", 3000).coerceIn(100, 30_000)
         val fps = Json.double(body, "fps", 1.0).coerceIn(0.1, 2.0)
         val quality = Json.int(body, "quality", 60).coerceIn(10, 100)
@@ -759,6 +843,72 @@ class CommandLayer(
         }
         activity.publish(ActivityKinds.PERCEPTION, "GF streamed ${frames.size} screencast frames")
         return linkedMapOf("duration_ms" to durationMs, "fps" to fps, "frame_count" to frames.size, "total_bytes" to totalBytes, "frames" to frames)
+    }
+
+    /**
+     * WS-only incremental delivery. Only one JPEG is retained at a time; a
+     * slow transport drops new frames instead of buffering a delayed batch.
+     * Per-frame captures still enter the existing per-tab snapshot barrier.
+     */
+    private suspend fun liveScreencast(body: JSONObject?, hooks: AgentExecutionHooks?): Map<String, Any?> {
+        if (hooks?.liveFrameSink == null) throw ApiError(400, "bad_request",
+            "Live frames require a streaming-capable relay connection.", "stream_transport_unavailable")
+        if (!liveStreamActive.compareAndSet(false, true)) throw ApiError(429, "rate_limited",
+            "Only one live stream can run at a time.", "stream_limit", 1)
+        return try { runLiveScreencast(body, hooks) } finally { liveStreamActive.set(false) }
+    }
+
+    private suspend fun runLiveScreencast(body: JSONObject?, hooks: AgentExecutionHooks): Map<String, Any?> {
+        val sink = requireNotNull(hooks.liveFrameSink)
+        val durationMs = Json.int(body, "durationMs", 30_000).coerceIn(100, config.liveStreamMaxDurationMs)
+        val fps = Json.double(body, "fps", 5.0).takeIf { it.isFinite() }?.coerceIn(4.0, 6.0) ?: 5.0
+        val quality = Json.int(body, "quality", 65).coerceIn(60, 70)
+        val maxWidth = Json.int(body, "maxWidth", 720).coerceIn(160, 720)
+        val intervalNs = (1_000_000_000.0 / fps).toLong()
+        val startNs = System.nanoTime()
+        val deadlineNs = startNs + durationMs * 1_000_000L
+        var nextNs = startNs
+        var attempts = 0
+        var sent = 0
+        var dropped = 0
+        var bytes = 0L
+        while (attempts < config.liveStreamMaxFrames && System.nanoTime() < deadlineNs) {
+            checkMode()
+            val waitNs = nextNs - System.nanoTime()
+            if (waitNs > 0) delay((waitNs + 999_999L) / 1_000_000L)
+            if (System.nanoTime() >= deadlineNs) break
+            // PixelCopy's request callback can run on the main thread.
+            val captureRequestedNs = AtomicLong(0L)
+            val frame = if (hooks.scheduleFrame != null) {
+                hooks.scheduleFrame.invoke { secured, started ->
+                    engine.screencastFrameWithBarrier(quality, maxWidth, secured, {
+                        captureRequestedNs.compareAndSet(0L, System.nanoTime())
+                        started()
+                    })
+                }
+            } else engine.screencastFrameWithBarrier(quality, maxWidth, {}, {
+                captureRequestedNs.compareAndSet(0L, System.nanoTime())
+            })
+            checkMode()
+            if (frame == null) throw ApiError(503, "unavailable", "A live frame could not be captured.", "stream_capture_failed")
+            attempts++
+            val afterCaptureNs = System.nanoTime()
+            val captureMs = captureRequestedNs.get().takeIf { it > 0L && it <= afterCaptureNs }
+                ?.let { (afterCaptureNs - it) / 1_000_000.0 }
+            val captureOffset = captureRequestedNs.get().takeIf { it > 0L }?.let { RelayOperationTrace.processOffsetMs(it) }
+            when (sink(LiveFrame(attempts, (afterCaptureNs - startNs) / 1_000_000L, captureMs, captureOffset, frame))) {
+                LiveFrameDelivery.SENT -> { sent++; bytes += frame.size }
+                LiveFrameDelivery.DROPPED -> dropped++
+                LiveFrameDelivery.DISCONNECTED -> throw ApiError(503, "unavailable", "The live stream disconnected.", "stream_disconnected")
+            }
+            // Don't accumulate missed ticks or emit a catch-up burst.
+            nextNs = maxOf(nextNs + intervalNs, System.nanoTime())
+        }
+        activity.publish(ActivityKinds.PERCEPTION, "GF streamed $sent live frames", "$dropped dropped")
+        return linkedMapOf("stream" to true, "duration_ms" to durationMs, "fps_requested" to fps,
+            "quality" to quality, "max_width" to maxWidth, "frame_count" to sent,
+            "frames_dropped" to dropped, "frames_attempted" to attempts, "total_bytes" to bytes,
+            "delivery" to "websocket_queue_accepted_not_agent_acknowledged")
     }
 
     // ---------------- routes: files ----------------
