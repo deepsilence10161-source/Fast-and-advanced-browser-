@@ -1419,7 +1419,7 @@ class WebViewEngine(
                         }
                     }
                     // Scale each viewport at PixelCopy time to bound full-page bitmap memory too.
-                    frames += captureView(tab.webView, maxWidth, captureStarted, contextEpoch)
+                    frames += captureStableFrame { captureView(tab.webView, maxWidth, captureStarted, contextEpoch) }
                     if (fullPage && pageHeight > viewportHeight * 1.05) {
                         val steps = ((pageHeight / viewportHeight).toInt() + 1).coerceAtMost(12)
                         val step = viewportHeight * 0.95
@@ -1442,7 +1442,7 @@ class WebViewEngine(
                             }
                             if (moved != true) throw ApiError(503, "unavailable", "The page changed during capture.", "screenshot_interrupted")
                             kotlinx.coroutines.delay(180)
-                            frames += captureView(tab.webView, maxWidth, requiredContextEpoch = contextEpoch)
+                            frames += captureStableFrame { captureView(tab.webView, maxWidth, requiredContextEpoch = contextEpoch) }
                         }
                     }
                 }
@@ -1521,14 +1521,21 @@ class WebViewEngine(
                     view.getLocationInWindow(currentLocation)
                     val sameGeometry = currentLocation[0] == rect.left && currentLocation[1] == rect.top &&
                         view.width == rect.width() && view.height == rect.height()
-                    if (result == PixelCopy.SUCCESS && epoch == captureEpoch && captureWindow?.get() === window && sameGeometry &&
-                        allowed() && view.isShown && view.isAttachedToWindow) {
+                    val sameEpoch = epoch == captureEpoch
+                    val sameWindow = captureWindow?.get() === window
+                    val targetAllowed = allowed()
+                    val viewVisible = view.isShown && view.isAttachedToWindow
+                    if (result == PixelCopy.SUCCESS && sameEpoch && sameWindow && sameGeometry && targetAllowed && viewVisible) {
                         // Cancellation can win between the callback and completion.
                         if (!deferred.complete(bitmap)) bitmap.recycle()
                     } else {
                         bitmap.recycle()
-                        val error = if (result == PixelCopy.SUCCESS) ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
-                            else ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                        val error = when {
+                            canRetryMovedCapture(result == PixelCopy.SUCCESS, requiredContextEpoch != null, sameWindow,
+                                targetAllowed, viewVisible, sameGeometry, sameEpoch) -> CaptureFrameMoved()
+                            result == PixelCopy.SUCCESS -> ApiError(503, "unavailable", "The visible browser changed during capture.", "screenshot_interrupted")
+                            else -> ApiError.upstream("PixelCopy could not capture the browser view (code $result).")
+                        }
                         deferred.completeExceptionally(error)
                     }
                 }, main)

@@ -45,6 +45,9 @@ SAFE_REASONS = frozenset({
 })
 SAFE_DETAILS = {
     "The browser must be visible for PixelCopy capture.": "browser_not_visible",
+    "The visible browser changed during capture.": "copy_context_changed_or_unsettled",
+    "The visible browser or agent mode changed during capture.": "capture_mutation_context_changed",
+    "The page changed during capture.": "capture_page_changed",
     "The touch gesture is no longer active.": "touch_gesture_inactive",
 }
 
@@ -306,6 +309,7 @@ def semantics_probe(connection, key: str) -> dict:
               "cross_tab_execution_during_capture": "NOT VERIFIED", "full_page_scroll_restored": "NOT VERIFIED",
               "global_health_during_capture": "NOT VERIFIED", "screencast_per_frame": "JVM fake-engine test only"}
     tab_b = None
+    stage = "tabs"
 
     def request(identifier: str, op: str, args: dict) -> dict:
         connection.send(envelope(key, identifier, op, args))
@@ -318,6 +322,7 @@ def semantics_probe(connection, key: str) -> dict:
         tab_a = tabs.get("result", {}).get("active")
         if not isinstance(tab_a, str) or not tab_a:
             raise AssertionError("Fixture active tab missing")
+        stage = "open"
         opened = request("sem-open", "POST /v1/profiles/default/tabs",
                          {"action": "open", "url": "http://127.0.0.1:18765/two"})
         if opened.get("status") != 200:
@@ -325,6 +330,7 @@ def semantics_probe(connection, key: str) -> dict:
         tab_b = opened.get("result", {}).get("tab", {}).get("id")
         if not isinstance(tab_b, str) or not tab_b or tab_b == tab_a:
             raise AssertionError("Fixture second tab ID invalid")
+        stage = "ready"
         end = time.monotonic() + 25
         for attempt in range(100):
             ready = request(f"sem-ready-{attempt}", "evaluate", {"tab_id": tab_b, "js": "document.readyState"})
@@ -335,13 +341,18 @@ def semantics_probe(connection, key: str) -> dict:
             time.sleep(.1)
         else:
             raise AssertionError("Fixture tab did not finish loading")
+        stage = "initial_scroll"
         scrolled = request("sem-scroll", "evaluate", {"tab_id": tab_b,
                            "js": "(function(){window.scrollTo(0,300);return window.scrollY})()"})
         before = scrolled.get("result", {}).get("result")
+        report["initial_scroll_status"] = safe_response_failure(scrolled.get("status"), scrolled)["http_status"]
+        if not isinstance(before, bool) and isinstance(before, (int, float)) and math.isfinite(before):
+            report["initial_scroll_y"] = before
         if (scrolled.get("status") != 200 or isinstance(before, bool) or not isinstance(before, (int, float))
                 or not math.isfinite(before) or before < 100):
             raise AssertionError("Fixture initial scroll was unavailable")
 
+        stage = "capture_and_order"
         connection.send(envelope(key, "sem-shot", "screenshot", {"tab_id": tab_b, "quality": 45,
                         "maxWidth": 320, "fullPage": True}))
         # The multi-frame capture has deliberate scroll-settle pauses. Wait a
@@ -361,7 +372,9 @@ def semantics_probe(connection, key: str) -> dict:
             pending.remove(item["id"])
             replies[item["id"]] = item
         if any(item.get("status") != 200 for item in replies.values()):
-            report["response_statuses"] = {name: item.get("status") for name, item in replies.items()}
+            report["response_statuses"] = {name: safe_response_failure(item.get("status"), item)["http_status"] for name, item in replies.items()}
+            report["response_failures"] = {name: safe_response_failure(item.get("status"), item)
+                                           for name, item in replies.items() if item.get("status") != 200}
             raise AssertionError("One fixture operation returned an error")
         validate_result("screenshot", replies["sem-shot"])
         shot_timing = replies["sem-shot"].get("timing", {})
@@ -389,6 +402,7 @@ def semantics_probe(connection, key: str) -> dict:
         report["same_tab_read_barrier_credit_ms"] = replies["sem-read"].get("timing", {}).get("snapshot_barrier_wait_ms")
     except Exception as error:
         report["probe_error"] = type(error).__name__
+        report["probe_stage"] = stage
     finally:
         if tab_b is not None:
             try:

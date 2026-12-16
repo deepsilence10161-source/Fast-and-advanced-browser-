@@ -7,6 +7,8 @@ import com.gfbrowser.core.GfConfig
 import com.gfbrowser.core.HmacEnvelope
 import com.gfbrowser.net.RelayClient
 import com.gfbrowser.net.HttpApi
+import com.gfbrowser.web.CaptureFrameMoved
+import com.gfbrowser.web.captureStableFrame
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -304,6 +306,40 @@ class RelayClientTest {
                 assertTrue(replies.getValue("shot-2").getJSONObject("timing").getBoolean("screenshot_coalesced"))
                 assertTrue(replies.getValue("shot-3").getJSONObject("timing").getBoolean("screenshot_coalesced"))
             } finally { pixels.complete(Unit); encode.complete(Unit) }
+        }
+    }
+
+    @Test fun transientPixelCopyRetryKeepsSameTabBarrier() {
+        val retryWaiting = CountDownLatch(1)
+        val releaseRetry = CompletableDeferred<Unit>()
+        val readStarted = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val delegate = CoreLogicTest.FakeEngine()
+        val engine = object : EngineBridge by delegate {
+            override suspend fun screenshotJpegWithBarrier(quality: Int, maxWidth: Int, fullPage: Boolean,
+                pixelsSecured: () -> Unit, encodingNanos: (Long) -> Unit, captureStarted: () -> Unit,
+                captureMutationStarted: () -> Unit, captureMutationRestored: () -> Unit): ByteArray {
+                captureStarted()
+                return captureStableFrame(wait = { retryWaiting.countDown(); releaseRetry.await() }) {
+                    if (attempts.incrementAndGet() == 1) throw CaptureFrameMoved()
+                    pixelsSecured()
+                    byteArrayOf(1, 2, 3)
+                }
+            }
+            override suspend fun evaluate(expression: String): Any? { readStarted.countDown(); return 2 }
+        }
+        Fixture(engine).use { f ->
+            try {
+                f.send("retry-shot", "screenshot")
+                assertTrue(retryWaiting.await(5, TimeUnit.SECONDS))
+                f.send("retry-read", "evaluate", JSONObject().put("js", "1+1"))
+                assertFalse("Read crossed the snapshot while its retry waited", readStarted.await(150, TimeUnit.MILLISECONDS))
+                releaseRetry.complete(Unit)
+                assertEquals(200, f.response("retry-shot").getInt("status"))
+                assertTrue(readStarted.await(5, TimeUnit.SECONDS))
+                assertEquals(200, f.response("retry-read").getInt("status"))
+                assertEquals(2, attempts.get())
+            } finally { releaseRetry.complete(Unit) }
         }
     }
 

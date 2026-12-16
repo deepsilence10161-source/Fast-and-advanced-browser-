@@ -185,6 +185,19 @@ class RelayBatchMathTest(unittest.TestCase):
         self.assertEqual(unsafe["same_tab_read_waits"], "FAIL")
         self.assertEqual(unsafe["full_page_scroll_restored"], "FAIL")
 
+        class FailingCapture(FakeConnection):
+            def send(self, text):
+                super().send(text)
+                if json.loads(text)["id"] == "sem-shot":
+                    reply = json.loads(self.items[-1])
+                    reply.update(status=503, reason="screenshot_interrupted", detail="private-detail")
+                    self.items[-1] = json.dumps(reply)
+        with patch.object(batch.time, "sleep"):
+            rejected = batch.semantics_probe(FailingCapture(300), "nonsecret")
+        self.assertEqual(rejected["probe_stage"], "capture_and_order")
+        self.assertEqual(rejected["response_failures"]["sem-shot"]["reason"], "screenshot_interrupted")
+        self.assertNotIn("private-detail", json.dumps(rejected))
+
     def test_barrier_credit_is_subtracted_only_once_and_must_fit_actual_wait(self):
         timing = self.timing_wire(a=1, b=2, queue=12, after=4)
         timing["snapshot_barrier_wait_ms"] = 7.0
@@ -245,6 +258,8 @@ class RelayBatchMathTest(unittest.TestCase):
         secret = "private-value-not-for-reporting"
         safe = batch.safe_response_failure(503, {"reason": "screenshot_interrupted", "detail": secret})
         self.assertEqual(safe, {"http_status": 503, "reason": "screenshot_interrupted", "detail_category": "other"})
+        classified = batch.safe_response_failure(503, {"reason": "screenshot_interrupted", "detail": "The visible browser changed during capture."})
+        self.assertEqual(classified["detail_category"], "copy_context_changed_or_unsettled")
         unknown = batch.safe_response_failure(secret, {"reason": secret, "detail": secret})
         self.assertEqual(unknown, {"http_status": "invalid", "reason": "other", "detail_category": "other"})
         with self.assertRaises(batch.SafeBenchmarkFailure) as caught:
