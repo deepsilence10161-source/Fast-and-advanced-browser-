@@ -444,21 +444,32 @@ class RelayClient(
 
     private fun sendLiveFrame(webSocket: WebSocket, id: String, frame: LiveFrame, endpoint: String): LiveFrameDelivery {
         if (frame.jpeg.size > LIVE_MAX_JPEG_BYTES) return LiveFrameDelivery.DROPPED
+        // Avoid Base64/JSON allocation when even the encoded JPEG alone cannot
+        // fit. This is only a conservative early reject: recheck actual queue
+        // occupancy and the complete UTF-8 payload under the lock before send.
+        val early = synchronized(socketLock) {
+            when {
+                !scope.isActive || !connected.get() || socket !== webSocket || !layer.state.gfMode -> LiveFrameDelivery.DISCONNECTED
+                !LiveFrameWire.mayFit(frame.jpeg.size, webSocket.queueSize(), LIVE_QUEUE_BYTES) -> LiveFrameDelivery.DROPPED
+                else -> null
+            }
+        }
+        if (early != null) return early
         val payload = Json.obj("type" to "screencast_frame", "id" to id, "sequence" to frame.sequence,
             "elapsed_ms" to frame.elapsedMs, "capture_to_encoded_ms" to frame.captureToEncodedMs,
             "capture_process_offset_ms" to frame.captureProcessOffsetMs,
             "mime" to "image/jpeg", "bytes" to frame.jpeg.size,
             "data_b64" to java.util.Base64.getEncoder().encodeToString(frame.jpeg)).toString()
-        val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+        val payloadBytes = LiveFrameWire.utf8Size(payload)
         val delivery = synchronized(socketLock) {
             when {
                 !scope.isActive || !connected.get() || socket !== webSocket || !layer.state.gfMode -> LiveFrameDelivery.DISCONNECTED
-                payloadBytes.toLong() + webSocket.queueSize() > LIVE_QUEUE_BYTES -> LiveFrameDelivery.DROPPED
+                payloadBytes + webSocket.queueSize() > LIVE_QUEUE_BYTES -> LiveFrameDelivery.DROPPED
                 !runCatching { webSocket.send(payload) }.getOrDefault(false) -> LiveFrameDelivery.DISCONNECTED
                 else -> LiveFrameDelivery.SENT
             }
         }
-        if (delivery == LiveFrameDelivery.SENT) layer.metrics.recordEgress(endpoint, payloadBytes.toLong())
+        if (delivery == LiveFrameDelivery.SENT) layer.metrics.recordEgress(endpoint, payloadBytes)
         return delivery
     }
 

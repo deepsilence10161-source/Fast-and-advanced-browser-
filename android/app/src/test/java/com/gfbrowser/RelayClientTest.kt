@@ -542,6 +542,32 @@ class RelayClientTest {
         }
     }
 
+    @Test fun liveFrameByteMetricsMatchWireWithUnicodeRequestId() {
+        Fixture(CoreLogicTest.FakeEngine()).use { f ->
+            val id = "live-नमस्ते-😀"
+            f.send(id, "screencast", JSONObject().put("stream", true).put("durationMs", 500).put("fps", 5))
+            var frames = 0
+            var result: JSONObject? = null
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+            while (result == null && System.nanoTime() < deadline) {
+                val item = f.messages.poll(1, TimeUnit.SECONDS) ?: continue
+                if (item.optString("id") != id) continue
+                when (item.optString("type")) {
+                    "screencast_frame" -> frames++
+                    "response" -> result = item
+                }
+            }
+            val finalResponse = result ?: error("Live response missing")
+            assertEquals(200, finalResponse.getInt("status"))
+            assertTrue(frames > 0)
+            assertEquals(frames, finalResponse.getJSONObject("result").getInt("frame_count"))
+            val expected = f.outboundBytes.get()
+            val metricDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (f.layer.metrics.totalEgressBytes < expected && System.nanoTime() < metricDeadline) Thread.yield()
+            assertEquals(expected, f.layer.metrics.totalEgressBytes)
+        }
+    }
+
     @Test fun hungCaptureReturnsOperationTimeoutAndUnblocksSameTab() {
         val captureBegan = CountDownLatch(1)
         val delegate = CoreLogicTest.FakeEngine()
